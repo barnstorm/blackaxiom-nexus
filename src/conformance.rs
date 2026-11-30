@@ -49,3 +49,27 @@ pub fn check_submission_contract(p: &mut dyn Provider, intent: &Intent) -> Resul
     }
     Ok(())
 }
+
+/// Checks stale-cursor detection: reading beyond the provider head must return `StaleCursor`.
+pub fn check_stale_cursor(p: &dyn Provider) -> Result<(), String> {
+    let obs = Observer::unrestricted("conformance");
+    let head = p.get_frontier("world").map_err(|e| e.to_string())?.cursor;
+    match p.read_events(head + 100, 10, &obs) {
+        Err(e) if e.code == ErrorCode::StaleCursor => Ok(()),
+        other => Err(format!("expected STALE_CURSOR beyond head {head}, got {other:?}")),
+    }
+}
+
+/// Checks that an unauthorised observer cannot read restricted events and that its cursor still advances (I-06, I-16).
+pub fn check_filtered_cursor(p: &dyn Provider, restricted_policy: &str) -> Result<(), String> {
+    let head = p.get_frontier("world").map_err(|e| e.to_string())?.cursor;
+    let restricted = Observer::scoped("conformance:unauthorised", &[]);
+    let page = p.read_events(0, (head as usize).saturating_add(1), &restricted).map_err(|e| e.to_string())?;
+    if page.next_cursor != head {
+        return Err(format!("filtered cursor must advance to head {head}, got {}", page.next_cursor));
+    }
+    if page.events.iter().any(|e| e.visibility == restricted_policy) {
+        return Err(format!("restricted event with policy {restricted_policy:?} leaked to unauthorised observer"));
+    }
+    Ok(())
+}

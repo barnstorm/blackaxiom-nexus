@@ -17,6 +17,10 @@ pub mod cap {
     pub const CHECKPOINT_RESTORE: &str = "checkpoint.restore";
     pub const BRANCH_CLONE: &str = "branch.clone";
     pub const DECISION_COLLECT: &str = "decision.collect";
+    pub const EXECUTION_CHECKPOINT: &str = "execution.checkpoint";
+    pub const EXECUTION_FENCING: &str = "execution.fencing";
+    pub const NARRATIVE_EPOCH: &str = "narrative.epoch";
+    pub const PRESENTATION_DISCLOSE: &str = "presentation.disclose";
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -59,6 +63,66 @@ impl ServiceDescriptor {
 
     pub fn has(&self, capability: &str) -> bool {
         self.capabilities.contains(capability)
+    }
+
+    pub fn to_value(&self) -> Value {
+        let clock = match self.clock_mode {
+            ClockMode::HostDriven => "host_driven",
+            ClockMode::OwnClock => "own_clock",
+            ClockMode::Observed => "observed",
+        };
+        Value::map([
+            ("instance_id", self.instance_id.as_str().into()),
+            ("engine_type", self.engine_type.as_str().into()),
+            ("engine_version", self.engine_version.as_str().into()),
+            ("protocol_min", Value::map([("major", (self.protocol_min.major as i64).into()), ("minor", (self.protocol_min.minor as i64).into())])),
+            ("protocol_max", Value::map([("major", (self.protocol_max.major as i64).into()), ("minor", (self.protocol_max.minor as i64).into())])),
+            ("schemas", Value::List(self.schemas.iter().map(|s| s.as_str().into()).collect())),
+            ("authority_scopes", Value::List(self.authority_scopes.iter().map(|s| s.as_str().into()).collect())),
+            ("clock_mode", clock.into()),
+            ("capabilities", Value::List(self.capabilities.iter().map(|s| s.as_str().into()).collect())),
+            ("required_capabilities", Value::List(self.required_capabilities.iter().map(|s| s.as_str().into()).collect())),
+        ])
+    }
+
+    pub fn from_value(v: &Value) -> Result<Self> {
+        let pver = |k: &str| -> Result<ProtocolVersion> {
+            match v.get(k) {
+                None => Ok(PROTOCOL),
+                Some(o) => Ok(ProtocolVersion {
+                    major: u32::try_from(crate::message::req_int(o, "major")?).map_err(|_| NexusError::new(ErrorCode::InvalidSchema, "bad major"))?,
+                    minor: u32::try_from(crate::message::req_int(o, "minor")?).map_err(|_| NexusError::new(ErrorCode::InvalidSchema, "bad minor"))?,
+                }),
+            }
+        };
+        let list = |k: &str| -> Result<Vec<String>> {
+            match v.get(k) {
+                None => Ok(Vec::new()),
+                Some(Value::List(l)) => l
+                    .iter()
+                    .map(|x| x.as_str().map(str::to_string).ok_or_else(|| NexusError::new(ErrorCode::InvalidSchema, format!("{k} must hold strings"))))
+                    .collect(),
+                _ => Err(NexusError::new(ErrorCode::InvalidSchema, format!("{k} must be a list"))),
+            }
+        };
+        let clock_mode = match v.get("clock_mode").and_then(Value::as_str).unwrap_or("host_driven") {
+            "host_driven" => ClockMode::HostDriven,
+            "own_clock" => ClockMode::OwnClock,
+            "observed" => ClockMode::Observed,
+            other => return Err(NexusError::new(ErrorCode::InvalidSchema, format!("unknown clock_mode {other:?}"))),
+        };
+        Ok(ServiceDescriptor {
+            instance_id: crate::message::req_str(v, "instance_id")?,
+            engine_type: crate::message::req_str(v, "engine_type")?,
+            engine_version: crate::message::req_str(v, "engine_version")?,
+            protocol_min: pver("protocol_min")?,
+            protocol_max: pver("protocol_max")?,
+            schemas: list("schemas")?,
+            authority_scopes: list("authority_scopes")?,
+            clock_mode,
+            capabilities: list("capabilities")?.into_iter().collect(),
+            required_capabilities: list("required_capabilities")?.into_iter().collect(),
+        })
     }
 }
 
@@ -136,16 +200,106 @@ pub trait Provider {
     }
 }
 
-/// A profile declares required and optional capabilities per engine type.
+/// Deployment profile kind (spec 3).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum ProfileKind {
+    SingleLibrary,
+    #[default]
+    InProcess,
+    ExternalWorld,
+    Remote,
+    /// Read-only profile: world-changing requests are rejected.
+    Observation,
+    /// Isolated analysis profile: live dispatch is forbidden (I-19).
+    Analysis,
+}
+
+/// A profile declares deployment mode and required capabilities per engine type.
 #[derive(Clone, Debug, Default)]
 pub struct Profile {
+    pub kind: ProfileKind,
     pub required: BTreeMap<String, BTreeSet<String>>,
 }
 
 impl Profile {
+    pub fn of(kind: ProfileKind) -> Self {
+        Profile { kind, required: BTreeMap::new() }
+    }
+
     pub fn require(mut self, engine_type: &str, caps: &[&str]) -> Self {
         self.required.entry(engine_type.into()).or_default().extend(caps.iter().map(|c| c.to_string()));
         self
+    }
+}
+
+/// Revocable execution lease with monotonic fencing epoch (spec 4, 7, 13, I-14).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Lease {
+    pub scope: String,
+    pub holder: String,
+    pub epoch: u64,
+    pub active: bool,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct LeaseManager {
+    leases: BTreeMap<String, Lease>,
+}
+
+impl LeaseManager {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Grants a new lease for `scope` if no active lease exists, incrementing the fencing epoch.
+    pub fn grant(&mut self, scope: &str, holder: &str) -> Result<Lease> {
+        let next_epoch = match self.leases.get(scope) {
+            Some(l) if l.active => {
+                return Err(NexusError::new(
+                    ErrorCode::DuplicateConflict,
+                    format!("scope {scope} already leased to {} at epoch {}", l.holder, l.epoch),
+                ));
+            }
+            Some(l) => l.epoch + 1,
+            None => 1,
+        };
+        let lease = Lease { scope: scope.into(), holder: holder.into(), epoch: next_epoch, active: true };
+        self.leases.insert(scope.into(), lease.clone());
+        Ok(lease)
+    }
+
+    /// Revokes the active lease for `scope`.
+    pub fn revoke(&mut self, scope: &str) -> Result<Lease> {
+        let l = self.leases.get_mut(scope).ok_or_else(|| NexusError::new(ErrorCode::UnknownReference, format!("no lease for {scope}")))?;
+        if !l.active {
+            return Err(NexusError::new(ErrorCode::InvalidTransition, format!("lease for {scope} is already revoked")));
+        }
+        l.active = false;
+        Ok(l.clone())
+    }
+
+    /// Transfers authority at a barrier: revokes the old lease and grants a higher epoch (AUTH-006).
+    pub fn transfer(&mut self, scope: &str, new_holder: &str) -> Result<Lease> {
+        if self.leases.get(scope).map_or(false, |l| l.active) {
+            self.revoke(scope)?;
+        }
+        self.grant(scope, new_holder)
+    }
+
+    /// Validates that `holder` holds the current active lease for `scope` at `epoch` (I-14).
+    pub fn validate(&self, scope: &str, holder: &str, epoch: u64) -> Result<()> {
+        let l = self.leases.get(scope).ok_or_else(|| NexusError::new(ErrorCode::NotAuthorised, format!("no lease for {scope}")))?;
+        if !l.active || l.holder != holder || l.epoch != epoch {
+            return Err(NexusError::new(
+                ErrorCode::NotAuthorised,
+                format!("stale or revoked lease for {scope}: expected {}@e{} active={}, got {holder}@e{epoch}", l.holder, l.epoch, l.active),
+            ));
+        }
+        Ok(())
+    }
+
+    pub fn current(&self, scope: &str) -> Option<&Lease> {
+        self.leases.get(scope)
     }
 }
 
@@ -196,7 +350,7 @@ impl Registry {
             for cap in caps {
                 if !self.services.values().any(|d| &d.engine_type == engine && d.has(cap)) {
                     return Err(NexusError::new(
-                        ErrorCode::PreconditionFailed,
+                        ErrorCode::MissingCapability,
                         format!("profile requires {engine} capability {cap}"),
                     ));
                 }
@@ -210,12 +364,22 @@ impl Registry {
 #[derive(Default)]
 pub struct LocalBus {
     pub registry: Registry,
+    pub leases: LeaseManager,
+    profile_kind: ProfileKind,
     providers: BTreeMap<String, Box<dyn Provider>>,
 }
 
 impl LocalBus {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    pub fn with_profile(kind: ProfileKind) -> Self {
+        LocalBus { profile_kind: kind, ..Self::default() }
+    }
+
+    pub fn profile_kind(&self) -> ProfileKind {
+        self.profile_kind
     }
 
     pub fn attach(&mut self, p: Box<dyn Provider>) -> Result<()> {
@@ -240,9 +404,35 @@ impl LocalBus {
     }
 
     pub fn submit(&mut self, destination: &str, intent: &Intent) -> Result<Receipt> {
+        match self.profile_kind {
+            ProfileKind::Observation => {
+                return Err(NexusError::new(ErrorCode::NotAuthorised, "observation profile cannot issue world-changing requests"));
+            }
+            ProfileKind::Analysis => {
+                return Err(NexusError::new(ErrorCode::NotAuthorised, "analysis profile cannot dispatch to live services"));
+            }
+            _ => {}
+        }
+        if let Some(epoch) = intent.execution_epoch {
+            if let Some(scope) = intent.actor_ref.as_deref() {
+                if self.leases.current(scope).is_some() {
+                    self.leases.validate(scope, &intent.issuer_id, epoch)?;
+                }
+            }
+        }
         if !self.registry.get(destination).map_or(false, |d| d.has(cap::ACTION_SUBMIT)) {
-            return Err(NexusError::new(ErrorCode::Unsupported, format!("{destination} does not advertise action.submit")));
+            return Err(NexusError::new(ErrorCode::MissingCapability, format!("{destination} does not advertise action.submit")));
         }
         self.provider_mut(destination)?.submit(intent)
+    }
+
+    pub fn cancel(&mut self, destination: &str, operation_id: &str, reason: &str) -> Result<Receipt> {
+        if matches!(self.profile_kind, ProfileKind::Observation | ProfileKind::Analysis) {
+            return Err(NexusError::new(ErrorCode::NotAuthorised, "profile forbids live mutation"));
+        }
+        if !self.registry.get(destination).map_or(false, |d| d.has(cap::ACTION_CANCEL)) {
+            return Err(NexusError::new(ErrorCode::MissingCapability, format!("{destination} does not advertise action.cancel")));
+        }
+        self.provider_mut(destination)?.cancel(operation_id, reason)
     }
 }

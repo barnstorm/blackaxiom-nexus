@@ -87,3 +87,329 @@ pub unsafe extern "C" fn nx_buffer_free(buf: *mut NxBuffer) {
     }
     *b = NxBuffer::empty();
 }
+
+// ---------------------------------------------------------------- Spec 16: Session C ABI
+
+use crate::error::ErrorCode;
+use crate::message::{Envelope, PROTOCOL};
+use crate::provider::{Registry, ServiceDescriptor};
+use crate::value::Value;
+use std::collections::VecDeque;
+
+#[repr(C)]
+pub struct SimView {
+    pub data: *const u8,
+    pub len: usize,
+}
+
+#[repr(C)]
+pub struct SimBuffer {
+    pub data: *mut u8,
+    pub len: usize,
+}
+
+impl SimBuffer {
+    fn empty() -> SimBuffer {
+        SimBuffer { data: std::ptr::null_mut(), len: 0 }
+    }
+
+    fn from_string(s: String) -> SimBuffer {
+        let mut b = s.into_bytes().into_boxed_slice();
+        let len = b.len();
+        let data = b.as_mut_ptr();
+        std::mem::forget(b);
+        SimBuffer { data, len }
+    }
+}
+
+/// Opaque host session handle coordinating descriptors, message queues, logical time, and checkpoints.
+pub struct SimSession {
+    pub session_id: String,
+    pub started: bool,
+    pub tick: i64,
+    pub registry: Registry,
+    pub outbox: VecDeque<String>,
+    pub received: Vec<Envelope>,
+}
+
+impl SimSession {
+    fn to_value(&self) -> Value {
+        Value::map([
+            ("session_id", self.session_id.as_str().into()),
+            ("started", self.started.into()),
+            ("tick", self.tick.into()),
+            ("outbox", Value::List(self.outbox.iter().map(|s| s.as_str().into()).collect())),
+            ("received", Value::List(self.received.iter().map(Envelope::to_value).collect())),
+        ])
+    }
+
+    fn from_value(v: &Value) -> crate::Result<SimSession> {
+        let session_id = crate::message::req_str(v, "session_id")?;
+        let started = v.get("started").and_then(Value::as_bool).unwrap_or(false);
+        let tick = crate::message::req_int(v, "tick")?;
+        let mut outbox = VecDeque::new();
+        if let Some(Value::List(l)) = v.get("outbox") {
+            for x in l {
+                if let Some(s) = x.as_str() {
+                    outbox.push_back(s.to_string());
+                }
+            }
+        }
+        let mut received = Vec::new();
+        if let Some(Value::List(l)) = v.get("received") {
+            for x in l {
+                received.push(Envelope::from_value(x)?);
+            }
+        }
+        Ok(SimSession { session_id, started, tick, registry: Registry::new(), outbox, received })
+    }
+}
+
+unsafe fn view_bytes<'a>(v: SimView) -> Result<&'a [u8], i32> {
+    if v.data.is_null() && v.len != 0 {
+        return Err(NX_NULL_ARGUMENT);
+    }
+    Ok(if v.len == 0 { &[] } else { std::slice::from_raw_parts(v.data, v.len) })
+}
+
+#[no_mangle]
+pub extern "C" fn sim_abi_version() -> u32 {
+    NX_ABI_VERSION
+}
+
+/// Creates a new opaque session from a JSON config object (optional `session_id`).
+///
+/// # Safety
+/// `config` must be a valid buffer view and `out` must be a non-null pointer.
+#[no_mangle]
+pub unsafe extern "C" fn sim_create(config: SimView, out: *mut *mut SimSession) -> i32 {
+    if out.is_null() {
+        return NX_NULL_ARGUMENT;
+    }
+    *out = std::ptr::null_mut();
+    let bytes = match view_bytes(config) {
+        Ok(b) => b,
+        Err(c) => return c,
+    };
+    match catch_unwind(AssertUnwindSafe(|| -> crate::Result<SimSession> {
+        let v = if bytes.is_empty() { Value::map([]) } else { json::parse_bytes(bytes)? };
+        let session_id = v.get("session_id").and_then(Value::as_str).unwrap_or("session:1").to_string();
+        Ok(SimSession { session_id, started: false, tick: 0, registry: Registry::new(), outbox: VecDeque::new(), received: Vec::new() })
+    })) {
+        Ok(Ok(s)) => {
+            *out = Box::into_raw(Box::new(s));
+            NX_OK
+        }
+        Ok(Err(e)) => e.code.abi_status(),
+        Err(_) => NX_PANIC,
+    }
+}
+
+/// Registers a service descriptor JSON into the session's registry.
+///
+/// # Safety
+/// `s` must be a valid session pointer and `descriptor` a valid buffer view.
+#[no_mangle]
+pub unsafe extern "C" fn sim_register(s: *mut SimSession, descriptor: SimView) -> i32 {
+    if s.is_null() {
+        return NX_NULL_ARGUMENT;
+    }
+    let bytes = match view_bytes(descriptor) {
+        Ok(b) => b,
+        Err(c) => return c,
+    };
+    match catch_unwind(AssertUnwindSafe(|| -> crate::Result<()> {
+        let v = json::parse_bytes(bytes)?;
+        let d = ServiceDescriptor::from_value(&v)?;
+        (*s).registry.register(d)
+    })) {
+        Ok(Ok(())) => NX_OK,
+        Ok(Err(e)) => e.code.abi_status(),
+        Err(_) => NX_PANIC,
+    }
+}
+
+/// Starts a session so it can process messages and advance logical time.
+///
+/// # Safety
+/// `s` must be a valid session pointer.
+#[no_mangle]
+pub unsafe extern "C" fn sim_start(s: *mut SimSession) -> i32 {
+    if s.is_null() {
+        return NX_NULL_ARGUMENT;
+    }
+    match catch_unwind(AssertUnwindSafe(|| {
+        (*s).started = true;
+    })) {
+        Ok(()) => NX_OK,
+        Err(_) => NX_PANIC,
+    }
+}
+
+/// Validates and queues an incoming protocol envelope.
+///
+/// # Safety
+/// `s` must be a valid session pointer and `message` a valid buffer view.
+#[no_mangle]
+pub unsafe extern "C" fn sim_receive(s: *mut SimSession, message: SimView) -> i32 {
+    if s.is_null() {
+        return NX_NULL_ARGUMENT;
+    }
+    let bytes = match view_bytes(message) {
+        Ok(b) => b,
+        Err(c) => return c,
+    };
+    match catch_unwind(AssertUnwindSafe(|| -> crate::Result<()> {
+        let sess = &mut *s;
+        if !sess.started {
+            return Err(crate::NexusError::new(ErrorCode::InvalidTransition, "session has not started"));
+        }
+        let v = json::parse_bytes(bytes)?;
+        let env = Envelope::from_value(&v)?;
+        let ack = Envelope {
+            protocol: PROTOCOL,
+            schema_id: "sim:message.ack".into(),
+            schema_version: 1,
+            message_id: format!("ack:{}", env.message_id),
+            session_id: sess.session_id.clone(),
+            source: "nexus:session".into(),
+            destination: env.source.clone(),
+            sequence: (sess.received.len() + 1) as u64,
+            logical_tick: sess.tick,
+            correlation_id: env.correlation_id.clone(),
+            causation_refs: vec![env.message_id.clone()],
+            payload: Value::map([("accepted", true.into()), ("destination", env.destination.as_str().into())]),
+        };
+        sess.received.push(env);
+        sess.outbox.push_back(ack.encode());
+        Ok(())
+    })) {
+        Ok(Ok(())) => NX_OK,
+        Ok(Err(e)) => e.code.abi_status(),
+        Err(_) => NX_PANIC,
+    }
+}
+
+/// Polls the next outbound message from the session. Writes an empty buffer when no message is pending.
+///
+/// # Safety
+/// `s` and `out` must be valid non-null pointers.
+#[no_mangle]
+pub unsafe extern "C" fn sim_poll(s: *mut SimSession, out: *mut SimBuffer) -> i32 {
+    if s.is_null() || out.is_null() {
+        return NX_NULL_ARGUMENT;
+    }
+    *out = SimBuffer::empty();
+    match catch_unwind(AssertUnwindSafe(|| {
+        if let Some(msg) = (*s).outbox.pop_front() {
+            *out = SimBuffer::from_string(msg);
+        }
+    })) {
+        Ok(()) => NX_OK,
+        Err(_) => NX_PANIC,
+    }
+}
+
+/// Advances the session logical tick toward `target`, bounded by `budget` ticks (0 = unlimited).
+///
+/// # Safety
+/// `s` must be a valid session pointer.
+#[no_mangle]
+pub unsafe extern "C" fn sim_advance(s: *mut SimSession, target: i64, budget: u32) -> i32 {
+    if s.is_null() {
+        return NX_NULL_ARGUMENT;
+    }
+    match catch_unwind(AssertUnwindSafe(|| -> crate::Result<()> {
+        let sess = &mut *s;
+        if !sess.started {
+            return Err(crate::NexusError::new(ErrorCode::InvalidTransition, "session has not started"));
+        }
+        if target < sess.tick {
+            return Err(crate::NexusError::new(ErrorCode::PreconditionFailed, "target tick is in the past"));
+        }
+        let delta = target - sess.tick;
+        let step = if budget == 0 { delta } else { delta.min(budget as i64) };
+        sess.tick += step;
+        Ok(())
+    })) {
+        Ok(Ok(())) => NX_OK,
+        Ok(Err(e)) => e.code.abi_status(),
+        Err(_) => NX_PANIC,
+    }
+}
+
+/// Exports a canonical JSON checkpoint of the session with checksum.
+///
+/// # Safety
+/// `s` and `out` must be valid non-null pointers.
+#[no_mangle]
+pub unsafe extern "C" fn sim_checkpoint(s: *mut SimSession, out: *mut SimBuffer) -> i32 {
+    if s.is_null() || out.is_null() {
+        return NX_NULL_ARGUMENT;
+    }
+    *out = SimBuffer::empty();
+    match catch_unwind(AssertUnwindSafe(|| {
+        let body = (*s).to_value();
+        let checksum = json::hash(&body);
+        let cp = Value::map([("version", 1.into()), ("state", body), ("checksum", checksum.as_str().into())]);
+        *out = SimBuffer::from_string(json::encode(&cp));
+    })) {
+        Ok(()) => NX_OK,
+        Err(_) => NX_PANIC,
+    }
+}
+
+/// Restores a session from a checkpoint exported by `sim_checkpoint`.
+///
+/// # Safety
+/// `checkpoint` must be a valid buffer view and `out` must be a non-null pointer.
+#[no_mangle]
+pub unsafe extern "C" fn sim_restore(checkpoint: SimView, out: *mut *mut SimSession) -> i32 {
+    if out.is_null() {
+        return NX_NULL_ARGUMENT;
+    }
+    *out = std::ptr::null_mut();
+    let bytes = match view_bytes(checkpoint) {
+        Ok(b) => b,
+        Err(c) => return c,
+    };
+    match catch_unwind(AssertUnwindSafe(|| -> crate::Result<SimSession> {
+        let cp = json::parse_bytes(bytes)?;
+        let state = crate::message::req(&cp, "state")?;
+        let checksum = crate::message::req_str(&cp, "checksum")?;
+        if json::hash(state) != checksum {
+            return Err(crate::NexusError::new(ErrorCode::InvalidSchema, "session checkpoint checksum mismatch"));
+        }
+        SimSession::from_value(state)
+    })) {
+        Ok(Ok(sess)) => {
+            *out = Box::into_raw(Box::new(sess));
+            NX_OK
+        }
+        Ok(Err(e)) => e.code.abi_status(),
+        Err(_) => NX_PANIC,
+    }
+}
+
+/// Destroys a session created by `sim_create` or `sim_restore`. Safe on null.
+///
+/// # Safety
+/// `s` must be null or a valid session pointer not yet destroyed.
+#[no_mangle]
+pub unsafe extern "C" fn sim_destroy(s: *mut SimSession) {
+    if !s.is_null() {
+        drop(Box::from_raw(s));
+    }
+}
+
+/// Frees a `SimBuffer` produced by `sim_poll` or `sim_checkpoint`. Safe on empty buffers.
+///
+/// # Safety
+/// `buffer` must have been returned by this library and not yet freed.
+#[no_mangle]
+pub unsafe extern "C" fn sim_buffer_free(buffer: SimBuffer) {
+    if !buffer.data.is_null() {
+        let slice = std::ptr::slice_from_raw_parts_mut(buffer.data, buffer.len);
+        drop(Box::from_raw(slice));
+    }
+}

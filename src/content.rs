@@ -1,0 +1,150 @@
+//! Shared content package manifests, dependency resolution, and lockfile hashes (spec 15).
+
+use crate::error::{ErrorCode, NexusError, Result};
+use crate::id::QualifiedId;
+use crate::json;
+use crate::message::{req_str};
+use crate::value::Value;
+use std::collections::{BTreeMap, BTreeSet};
+
+/// Metadata and capability requirements for a shared content package.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ContentManifest {
+    pub pack_id: String,
+    pub version: String,
+    pub schema_versions: BTreeMap<String, i64>,
+    /// Pinned dependencies: pack_id -> required version.
+    pub dependencies: BTreeMap<String, String>,
+    pub content_hash: String,
+    pub required_capabilities: BTreeSet<String>,
+    pub extensions: Vec<String>,
+}
+
+impl ContentManifest {
+    pub fn new(pack_id: &str, version: &str, content_hash: &str) -> Result<Self> {
+        QualifiedId::parse(pack_id)?;
+        if version.is_empty() || content_hash.is_empty() {
+            return Err(NexusError::new(ErrorCode::InvalidSchema, "version and content_hash must not be empty"));
+        }
+        Ok(ContentManifest {
+            pack_id: pack_id.into(),
+            version: version.into(),
+            schema_versions: BTreeMap::new(),
+            dependencies: BTreeMap::new(),
+            content_hash: content_hash.into(),
+            required_capabilities: BTreeSet::new(),
+            extensions: Vec::new(),
+        })
+    }
+
+    pub fn to_value(&self) -> Value {
+        Value::map([
+            ("pack_id", self.pack_id.as_str().into()),
+            ("version", self.version.as_str().into()),
+            ("schema_versions", Value::Map(self.schema_versions.iter().map(|(k, v)| (k.clone(), Value::Int(*v))).collect())),
+            ("dependencies", Value::Map(self.dependencies.iter().map(|(k, v)| (k.clone(), v.as_str().into())).collect())),
+            ("content_hash", self.content_hash.as_str().into()),
+            ("required_capabilities", Value::List(self.required_capabilities.iter().map(|s| s.as_str().into()).collect())),
+            ("extensions", Value::List(self.extensions.iter().map(|s| s.as_str().into()).collect())),
+        ])
+    }
+
+    pub fn from_value(v: &Value) -> Result<Self> {
+        let mut m = Self::new(&req_str(v, "pack_id")?, &req_str(v, "version")?, &req_str(v, "content_hash")?)?;
+        if let Some(Value::Map(sv)) = v.get("schema_versions") {
+            for (k, val) in sv {
+                let n = val.as_int().ok_or_else(|| NexusError::new(ErrorCode::InvalidSchema, "schema_version must be int"))?;
+                m.schema_versions.insert(k.clone(), n);
+            }
+        }
+        if let Some(Value::Map(deps)) = v.get("dependencies") {
+            for (k, val) in deps {
+                let s = val.as_str().ok_or_else(|| NexusError::new(ErrorCode::InvalidSchema, "dependency version must be string"))?;
+                m.dependencies.insert(k.clone(), s.to_string());
+            }
+        }
+        if let Some(Value::List(caps)) = v.get("required_capabilities") {
+            for c in caps {
+                let s = c.as_str().ok_or_else(|| NexusError::new(ErrorCode::InvalidSchema, "capability must be string"))?;
+                m.required_capabilities.insert(s.to_string());
+            }
+        }
+        if let Some(Value::List(exts)) = v.get("extensions") {
+            for e in exts {
+                let s = e.as_str().ok_or_else(|| NexusError::new(ErrorCode::InvalidSchema, "extension must be string"))?;
+                m.extensions.push(s.to_string());
+            }
+        }
+        Ok(m)
+    }
+}
+
+/// Resolves and validates a set of content packages into a deterministic dependency order and lockfile hash.
+#[derive(Clone, Debug, Default)]
+pub struct ContentRegistry {
+    packs: BTreeMap<String, ContentManifest>,
+}
+
+impl ContentRegistry {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Registers a content manifest; rejects duplicate pack IDs.
+    pub fn add(&mut self, manifest: ContentManifest) -> Result<()> {
+        if self.packs.contains_key(&manifest.pack_id) {
+            return Err(NexusError::new(
+                ErrorCode::DuplicateConflict,
+                format!("content pack {} already registered", manifest.pack_id),
+            ));
+        }
+        self.packs.insert(manifest.pack_id.clone(), manifest);
+        Ok(())
+    }
+
+    /// Resolves the dependency graph in canonical topological order.
+    /// Rejects missing dependencies, version mismatches, and dependency cycles.
+    pub fn resolve(&self) -> Result<Vec<&ContentManifest>> {
+        for (id, m) in &self.packs {
+            for (dep, req_ver) in &m.dependencies {
+                let target = self.packs.get(dep).ok_or_else(|| {
+                    NexusError::new(ErrorCode::UnknownReference, format!("pack {id} depends on missing pack {dep}"))
+                })?;
+                if &target.version != req_ver {
+                    return Err(NexusError::new(
+                        ErrorCode::IncompatibleVersion,
+                        format!("pack {id} requires {dep}@{req_ver}, found {}", target.version),
+                    ));
+                }
+            }
+        }
+        let mut done: BTreeSet<String> = BTreeSet::new();
+        let mut order: Vec<&ContentManifest> = Vec::new();
+        while done.len() < self.packs.len() {
+            let mut ready: Vec<&ContentManifest> = self
+                .packs
+                .values()
+                .filter(|m| !done.contains(&m.pack_id) && m.dependencies.keys().all(|d| done.contains(d)))
+                .collect();
+            if ready.is_empty() {
+                let stuck: Vec<&str> = self.packs.keys().filter(|k| !done.contains(*k)).map(String::as_str).collect();
+                return Err(NexusError::new(
+                    ErrorCode::InvalidSchema,
+                    format!("content dependency cycle among {}", stuck.join(", ")),
+                ));
+            }
+            ready.sort_by(|a, b| a.pack_id.cmp(&b.pack_id));
+            let next = ready[0];
+            done.insert(next.pack_id.clone());
+            order.push(next);
+        }
+        Ok(order)
+    }
+
+    /// Canonical lockfile hash over all resolved packages.
+    pub fn lockfile_hash(&self) -> Result<String> {
+        let resolved = self.resolve()?;
+        let v = Value::List(resolved.into_iter().map(ContentManifest::to_value).collect());
+        Ok(json::hash(&v))
+    }
+}

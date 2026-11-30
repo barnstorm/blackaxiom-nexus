@@ -86,6 +86,7 @@ fn intent_hash_ignores_operation_id_only() {
         schema_version: 1,
         effective_tick: Some(3),
         expected_revision: None,
+        execution_epoch: Some(4),
         parameters: Value::map([("q", 5.into())]),
     };
     let h = i.payload_hash();
@@ -125,5 +126,152 @@ fn abi_round_trip() {
         assert!(out.ptr.is_null());
         assert_eq!(nx_hash(std::ptr::null(), 3, &mut out), NX_NULL_ARGUMENT);
         assert_eq!(nx_hash(src.as_ptr(), 1, std::ptr::null_mut()), NX_NULL_ARGUMENT);
+    }
+}
+
+#[test]
+fn record_ref_and_error_details() {
+    let r = RecordRef::new("edict:1", "example", "person:7").unwrap();
+    assert_eq!(RecordRef::from_value(&r.to_value()).unwrap(), r);
+    assert!(RecordRef::new("", "example", "x").is_err());
+
+    let e = NexusError::new(ErrorCode::HistoryGap, "gap at cursor 12")
+        .with_details(Value::map([("cursor", 12.into())]));
+    assert_eq!(ErrorCode::parse("HISTORY_GAP"), Some(ErrorCode::HistoryGap));
+    assert_eq!(ErrorCode::parse("PROVIDER_UNAVAILABLE"), Some(ErrorCode::ProviderUnavailable));
+    assert_eq!(ErrorCode::parse("MISSING_CAPABILITY"), Some(ErrorCode::MissingCapability));
+    let rec = Receipt::rejected("op:1", &e);
+    assert_eq!(rec.details.get("cursor"), Some(&Value::Int(12)));
+    let mut rec2 = Receipt::new("op:2", Status::Running);
+    rec2.external_task_id = Some("task:9".into());
+    assert_eq!(Receipt::from_value(&rec2.to_value()).unwrap().external_task_id.as_deref(), Some("task:9"));
+}
+
+#[test]
+fn lease_fencing_and_profile_isolation() {
+    let mut lm = LeaseManager::new();
+    let l1 = lm.grant("agent:1", "alife:1").unwrap();
+    assert_eq!(l1.epoch, 1);
+    assert!(lm.validate("agent:1", "alife:1", 1).is_ok());
+    assert!(lm.grant("agent:1", "alife:2").is_err());
+    // Transfer revokes old epoch and grants epoch 2 (AUTH-006, I-14)
+    let l2 = lm.transfer("agent:1", "alife:2").unwrap();
+    assert_eq!(l2.epoch, 2);
+    assert_eq!(lm.validate("agent:1", "alife:1", 1).unwrap_err().code, ErrorCode::NotAuthorised);
+    assert!(lm.validate("agent:1", "alife:2", 2).is_ok());
+
+    // Observation & Analysis profiles reject live mutations (spec 3, I-19)
+    let intent = Intent {
+        operation_id: "op:live".into(),
+        issuer_id: "host:1".into(),
+        actor_ref: None,
+        action_type: "core:emit".into(),
+        schema_version: 1,
+        effective_tick: None,
+        expected_revision: None,
+        execution_epoch: None,
+        parameters: Value::map([]),
+    };
+    let mut obs_bus = LocalBus::with_profile(ProfileKind::Observation);
+    assert_eq!(obs_bus.submit("edict:1", &intent).unwrap_err().code, ErrorCode::NotAuthorised);
+    let mut ana_bus = LocalBus::with_profile(ProfileKind::Analysis);
+    assert_eq!(ana_bus.submit("edict:1", &intent).unwrap_err().code, ErrorCode::NotAuthorised);
+}
+
+#[test]
+fn content_manifest_dependency_resolution_and_lockfile() {
+    let mut reg = ContentRegistry::new();
+    let base = ContentManifest::new("core:base", "1.0.0", "hash_base").unwrap();
+    let mut ext = ContentManifest::new("example:settlement", "1.0.0", "hash_ext").unwrap();
+    ext.dependencies.insert("core:base".into(), "1.0.0".into());
+    ext.required_capabilities.insert(cap::STATE_QUERY.into());
+    assert_eq!(ContentManifest::from_value(&ext.to_value()).unwrap(), ext);
+
+    reg.add(ext).unwrap();
+    // Missing dependency rejected
+    assert_eq!(reg.resolve().unwrap_err().code, ErrorCode::UnknownReference);
+    reg.add(base).unwrap();
+    let order: Vec<&str> = reg.resolve().unwrap().into_iter().map(|m| m.pack_id.as_str()).collect();
+    assert_eq!(order, vec!["core:base", "example:settlement"]);
+    assert_eq!(reg.lockfile_hash().unwrap().len(), 64);
+
+    // Cycle rejected
+    let mut cyc = ContentRegistry::new();
+    let mut a = ContentManifest::new("pack:a", "1", "ha").unwrap();
+    a.dependencies.insert("pack:b".into(), "1".into());
+    let mut b = ContentManifest::new("pack:b", "1", "hb").unwrap();
+    b.dependencies.insert("pack:a".into(), "1".into());
+    cyc.add(a).unwrap();
+    cyc.add(b).unwrap();
+    assert_eq!(cyc.resolve().unwrap_err().code, ErrorCode::InvalidSchema);
+}
+
+#[test]
+fn session_c_abi_lifecycle_and_checkpoint() {
+    unsafe {
+        assert_eq!(sim_abi_version(), NX_ABI_VERSION);
+        let cfg = br#"{"session_id":"session:abi"}"#;
+        let mut sess: *mut SimSession = std::ptr::null_mut();
+        assert_eq!(sim_create(SimView { data: cfg.as_ptr(), len: cfg.len() }, &mut sess), NX_OK);
+        assert!(!sess.is_null());
+
+        let mut d = ServiceDescriptor::new("edict:1", "edict", "0.1.0");
+        d.authority_scopes = vec!["edict:1.entities".into()];
+        d.capabilities.insert(cap::STATE_QUERY.into());
+        let d_json = json::encode(&d.to_value());
+        assert_eq!(sim_register(sess, SimView { data: d_json.as_ptr(), len: d_json.len() }), NX_OK);
+        // Overlapping authority rejected via ABI
+        assert_eq!(
+            sim_register(sess, SimView { data: d_json.as_ptr(), len: d_json.len() }),
+            ErrorCode::DuplicateConflict.abi_status()
+        );
+
+        let env = Envelope {
+            protocol: PROTOCOL,
+            schema_id: "sim:action.submit".into(),
+            schema_version: 1,
+            message_id: "m:1".into(),
+            session_id: "session:abi".into(),
+            source: "host:1".into(),
+            destination: "edict:1".into(),
+            sequence: 1,
+            logical_tick: 0,
+            correlation_id: "op:1".into(),
+            causation_refs: vec![],
+            payload: Value::map([("k", 1.into())]),
+        };
+        let env_json = env.encode();
+        // Receiving before start fails with InvalidTransition
+        assert_eq!(
+            sim_receive(sess, SimView { data: env_json.as_ptr(), len: env_json.len() }),
+            ErrorCode::InvalidTransition.abi_status()
+        );
+
+        assert_eq!(sim_start(sess), NX_OK);
+        assert_eq!(sim_advance(sess, 10, 4), NX_OK);
+        assert_eq!((*sess).tick, 4);
+        assert_eq!(sim_advance(sess, 10, 0), NX_OK);
+        assert_eq!((*sess).tick, 10);
+
+        assert_eq!(sim_receive(sess, SimView { data: env_json.as_ptr(), len: env_json.len() }), NX_OK);
+        let mut polled = SimBuffer { data: std::ptr::null_mut(), len: 0 };
+        assert_eq!(sim_poll(sess, &mut polled), NX_OK);
+        assert!(!polled.data.is_null());
+        let ack_str = std::str::from_utf8(std::slice::from_raw_parts(polled.data, polled.len)).unwrap();
+        let ack = Envelope::decode(ack_str).unwrap();
+        assert_eq!(ack.schema_id, "sim:message.ack");
+        sim_buffer_free(polled);
+
+        // Checkpoint & restore
+        let mut cp = SimBuffer { data: std::ptr::null_mut(), len: 0 };
+        assert_eq!(sim_checkpoint(sess, &mut cp), NX_OK);
+        let mut restored: *mut SimSession = std::ptr::null_mut();
+        assert_eq!(sim_restore(SimView { data: cp.data, len: cp.len }, &mut restored), NX_OK);
+        assert_eq!((*restored).tick, 10);
+        assert_eq!((*restored).session_id, "session:abi");
+        assert_eq!((*restored).received.len(), 1);
+        sim_buffer_free(cp);
+        sim_destroy(restored);
+        sim_destroy(sess);
     }
 }

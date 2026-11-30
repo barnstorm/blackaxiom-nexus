@@ -1,0 +1,241 @@
+//! Phase barrier coordinator, durable transaction decisions, operational backpressure,
+//! failure isolation, and coordinated multi-engine persistence manifests (spec 11, 18, 20, I-07..I-23).
+
+use crate::error::{ErrorCode, NexusError, Result};
+use crate::id::{Cursor, Frontier, Revision, Tick};
+use crate::json;
+use crate::message::{req, req_int, req_str};
+use crate::value::Value;
+use std::collections::{BTreeMap, BTreeSet};
+
+/// Coordinated tick processing barriers B0–B7 (spec 11).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+#[repr(u8)]
+pub enum Barrier {
+    B0FreezeInputs = 0,
+    B1WorldPreDecision = 1,
+    B2DecisionCollect = 2,
+    B3WorldCommit = 3,
+    B4DeliverEvents = 4,
+    B5NarrativeEpoch = 5,
+    B6RouteNarrative = 6,
+    B7PublishHost = 7,
+}
+
+/// Durable transaction decision record for same-tick provisional commits (spec 11, I-07, I-08).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TxDecision {
+    Prepared,
+    Committed,
+    Aborted,
+}
+
+#[derive(Clone, Debug)]
+pub struct CoordinatorLimits {
+    pub max_in_flight: usize,
+    pub max_queue_depth: usize,
+}
+
+impl Default for CoordinatorLimits {
+    fn default() -> Self {
+        CoordinatorLimits { max_in_flight: 1024, max_queue_depth: 4096 }
+    }
+}
+
+/// Optional protocol-only coordinator: owns no gameplay rules, agent policies, or narrative rules (ARC-002).
+#[derive(Clone, Debug)]
+pub struct Coordinator {
+    pub session_id: String,
+    pub limits: CoordinatorLimits,
+    tick: Tick,
+    barrier: Barrier,
+    tx_decisions: BTreeMap<String, TxDecision>,
+    in_flight: BTreeSet<String>,
+    suspended_scopes: BTreeSet<String>,
+}
+
+impl Coordinator {
+    pub fn new(session_id: &str, limits: CoordinatorLimits) -> Self {
+        Coordinator {
+            session_id: session_id.into(),
+            limits,
+            tick: 0,
+            barrier: Barrier::B7PublishHost,
+            tx_decisions: BTreeMap::new(),
+            in_flight: BTreeSet::new(),
+            suspended_scopes: BTreeSet::new(),
+        }
+    }
+
+    pub fn tick(&self) -> Tick {
+        self.tick
+    }
+
+    pub fn barrier(&self) -> Barrier {
+        self.barrier
+    }
+
+    /// Starts a new coordinated tick at B0 and records a Prepared transaction decision.
+    pub fn begin_tick(&mut self, target_tick: Tick, tx_id: &str) -> Result<()> {
+        if target_tick < self.tick {
+            return Err(NexusError::new(ErrorCode::PreconditionFailed, "target tick is in the past"));
+        }
+        self.tick = target_tick;
+        self.barrier = Barrier::B0FreezeInputs;
+        self.tx_decisions.insert(tx_id.into(), TxDecision::Prepared);
+        Ok(())
+    }
+
+    /// Advances monotonically from the current barrier to `next` (spec 11).
+    pub fn advance_barrier(&mut self, next: Barrier) -> Result<()> {
+        if (next as u8) <= (self.barrier as u8) {
+            return Err(NexusError::new(
+                ErrorCode::InvalidTransition,
+                format!("cannot move barrier backwards from {:?} to {:?}", self.barrier, next),
+            ));
+        }
+        self.barrier = next;
+        Ok(())
+    }
+
+    pub fn record_tx_decision(&mut self, tx_id: &str, decision: TxDecision) {
+        self.tx_decisions.insert(tx_id.into(), decision);
+    }
+
+    pub fn tx_decision(&self, tx_id: &str) -> Option<TxDecision> {
+        self.tx_decisions.get(tx_id).copied()
+    }
+
+    /// Tracks an in-flight operation with backpressure enforcement (spec 20, I-20).
+    pub fn track_in_flight(&mut self, operation_id: &str) -> Result<()> {
+        if self.in_flight.len() >= self.limits.max_in_flight && !self.in_flight.contains(operation_id) {
+            return Err(NexusError::new(ErrorCode::WorkLimitReached, "coordinator in-flight backpressure limit reached"));
+        }
+        self.in_flight.insert(operation_id.into());
+        Ok(())
+    }
+
+    pub fn complete_in_flight(&mut self, operation_id: &str) {
+        self.in_flight.remove(operation_id);
+    }
+
+    /// Suspends a failed provider scope while allowing independent scopes to continue (spec 20, I-23).
+    pub fn suspend_scope(&mut self, scope: &str) {
+        self.suspended_scopes.insert(scope.into());
+    }
+
+    pub fn resume_scope(&mut self, scope: &str) {
+        self.suspended_scopes.remove(scope);
+    }
+
+    pub fn is_scope_suspended(&self, scope: &str) -> bool {
+        self.suspended_scopes.contains(scope)
+    }
+}
+
+/// One component's entry inside a coordinated persistence manifest (spec 18, I-17, I-22).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ComponentCheckpoint {
+    pub instance_id: String,
+    pub engine_type: String,
+    pub engine_version: String,
+    pub content_hash: String,
+    pub state_hash: String,
+    pub frontier: Frontier,
+    /// Cursor identifying unread event suffix for dependent consumers (I-17).
+    pub unread_suffix_start: Cursor,
+    pub payload: Value,
+}
+
+impl ComponentCheckpoint {
+    pub fn to_value(&self) -> Value {
+        Value::map([
+            ("instance_id", self.instance_id.as_str().into()),
+            ("engine_type", self.engine_type.as_str().into()),
+            ("engine_version", self.engine_version.as_str().into()),
+            ("content_hash", self.content_hash.as_str().into()),
+            ("state_hash", self.state_hash.as_str().into()),
+            ("revision", self.frontier.revision.0.as_str().into()),
+            ("cursor", (self.frontier.cursor as i64).into()),
+            ("tick", self.frontier.tick.into()),
+            ("unread_suffix_start", (self.unread_suffix_start as i64).into()),
+            ("payload", self.payload.clone()),
+        ])
+    }
+
+    pub fn from_value(v: &Value) -> Result<Self> {
+        Ok(ComponentCheckpoint {
+            instance_id: req_str(v, "instance_id")?,
+            engine_type: req_str(v, "engine_type")?,
+            engine_version: req_str(v, "engine_version")?,
+            content_hash: req_str(v, "content_hash")?,
+            state_hash: req_str(v, "state_hash")?,
+            frontier: Frontier {
+                revision: Revision(req_str(v, "revision")?),
+                cursor: req_int(v, "cursor")? as u64,
+                tick: req_int(v, "tick")?,
+            },
+            unread_suffix_start: req_int(v, "unread_suffix_start")? as u64,
+            payload: req(v, "payload")?.clone(),
+        })
+    }
+}
+
+/// Atomic composite manifest across all participating engines (spec 18, I-17, I-22).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CoordinatedCheckpoint {
+    pub session_id: String,
+    pub tick: Tick,
+    pub components: BTreeMap<String, ComponentCheckpoint>,
+}
+
+impl CoordinatedCheckpoint {
+    pub fn new(session_id: &str, tick: Tick) -> Self {
+        CoordinatedCheckpoint { session_id: session_id.into(), tick, components: BTreeMap::new() }
+    }
+
+    pub fn add_component(&mut self, c: ComponentCheckpoint) {
+        self.components.insert(c.instance_id.clone(), c);
+    }
+
+    pub fn encode(&self) -> String {
+        let comps: BTreeMap<String, Value> = self.components.iter().map(|(k, v)| (k.clone(), v.to_value())).collect();
+        let body = Value::map([
+            ("manifest_version", 1.into()),
+            ("session_id", self.session_id.as_str().into()),
+            ("tick", self.tick.into()),
+            ("components", Value::Map(comps)),
+        ]);
+        let checksum = json::hash(&body);
+        json::encode(&Value::map([("body", body), ("checksum", checksum.as_str().into())]))
+    }
+
+    /// Validates manifest checksum and content-hash lock across all expected components (I-22).
+    pub fn decode_and_verify(encoded: &str, expected_content_hashes: &BTreeMap<String, String>) -> Result<Self> {
+        let v = json::parse(encoded)?;
+        let body = req(&v, "body")?;
+        let checksum = req_str(&v, "checksum")?;
+        if json::hash(body) != checksum {
+            return Err(NexusError::new(ErrorCode::InvalidSchema, "coordinated checkpoint checksum mismatch"));
+        }
+        let session_id = req_str(body, "session_id")?;
+        let tick = req_int(body, "tick")?;
+        let comps_map = req(body, "components")?
+            .as_map()
+            .ok_or_else(|| NexusError::new(ErrorCode::InvalidSchema, "components must be an object"))?;
+        let mut components = BTreeMap::new();
+        for (id, cv) in comps_map {
+            let cc = ComponentCheckpoint::from_value(cv)?;
+            if let Some(exp_hash) = expected_content_hashes.get(id) {
+                if &cc.content_hash != exp_hash {
+                    return Err(NexusError::new(
+                        ErrorCode::IncompatibleVersion,
+                        format!("content hash mismatch for {id}: expected {exp_hash}, got {}", cc.content_hash),
+                    ));
+                }
+            }
+            components.insert(id.clone(), cc);
+        }
+        Ok(CoordinatedCheckpoint { session_id, tick, components })
+    }
+}

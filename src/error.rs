@@ -14,11 +14,14 @@ pub enum ErrorCode {
     IncompatibleVersion,
     WorkLimitReached,
     StaleCursor,
+    HistoryGap,
+    ProviderUnavailable,
+    MissingCapability,
     Unsupported,
     Internal,
 }
 
-const ALL_CODES: [ErrorCode; 13] = [
+const ALL_CODES: [ErrorCode; 16] = [
     ErrorCode::InvalidSchema,
     ErrorCode::UnknownReference,
     ErrorCode::NotAuthorised,
@@ -30,6 +33,9 @@ const ALL_CODES: [ErrorCode; 13] = [
     ErrorCode::IncompatibleVersion,
     ErrorCode::WorkLimitReached,
     ErrorCode::StaleCursor,
+    ErrorCode::HistoryGap,
+    ErrorCode::ProviderUnavailable,
+    ErrorCode::MissingCapability,
     ErrorCode::Unsupported,
     ErrorCode::Internal,
 ];
@@ -48,6 +54,9 @@ impl ErrorCode {
             ErrorCode::IncompatibleVersion => "INCOMPATIBLE_VERSION",
             ErrorCode::WorkLimitReached => "WORK_LIMIT_REACHED",
             ErrorCode::StaleCursor => "STALE_CURSOR",
+            ErrorCode::HistoryGap => "HISTORY_GAP",
+            ErrorCode::ProviderUnavailable => "PROVIDER_UNAVAILABLE",
+            ErrorCode::MissingCapability => "MISSING_CAPABILITY",
             ErrorCode::Unsupported => "UNSUPPORTED",
             ErrorCode::Internal => "INTERNAL",
         }
@@ -76,11 +85,17 @@ impl fmt::Display for ErrorCode {
 pub struct NexusError {
     pub code: ErrorCode,
     pub message: String,
+    pub details: crate::value::Value,
 }
 
 impl NexusError {
     pub fn new(code: ErrorCode, message: impl Into<String>) -> Self {
-        NexusError { code, message: message.into() }
+        NexusError { code, message: message.into(), details: crate::value::Value::Null }
+    }
+
+    pub fn with_details(mut self, details: crate::value::Value) -> Self {
+        self.details = details;
+        self
     }
 }
 

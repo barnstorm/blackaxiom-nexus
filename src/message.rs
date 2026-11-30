@@ -152,6 +152,7 @@ pub struct Intent {
     pub schema_version: u32,
     pub effective_tick: Option<Tick>,
     pub expected_revision: Option<String>,
+    pub execution_epoch: Option<u64>,
     pub parameters: Value,
 }
 
@@ -172,10 +173,18 @@ impl Intent {
         if let Some(r) = &self.expected_revision {
             m.insert("expected_revision".into(), r.as_str().into());
         }
+        if let Some(ep) = self.execution_epoch {
+            m.insert("execution_epoch".into(), (ep as i64).into());
+        }
         Value::Map(m)
     }
 
     pub fn from_value(v: &Value) -> Result<Intent> {
+        let execution_epoch = match v.get("execution_epoch") {
+            None | Some(Value::Null) => None,
+            Some(Value::Int(i)) if *i >= 0 => Some(*i as u64),
+            _ => return Err(NexusError::new(ErrorCode::InvalidSchema, "execution_epoch must be a non-negative integer")),
+        };
         Ok(Intent {
             operation_id: req_str(v, "operation_id")?,
             issuer_id: req_str(v, "issuer_id")?,
@@ -185,6 +194,7 @@ impl Intent {
                 .map_err(|_| NexusError::new(ErrorCode::InvalidSchema, "schema_version out of range"))?,
             effective_tick: v.get("effective_tick").and_then(Value::as_int),
             expected_revision: opt_str(v, "expected_revision"),
+            execution_epoch,
             parameters: v.get("parameters").cloned().unwrap_or(Value::Map(BTreeMap::new())),
         })
     }
@@ -248,6 +258,7 @@ pub struct Receipt {
     pub details: Value,
     pub authority_revision: Option<String>,
     pub event_refs: Vec<String>,
+    pub external_task_id: Option<String>,
 }
 
 impl Receipt {
@@ -260,11 +271,17 @@ impl Receipt {
             details: Value::Null,
             authority_revision: None,
             event_refs: Vec::new(),
+            external_task_id: None,
         }
     }
 
     pub fn rejected(operation_id: &str, e: &NexusError) -> Receipt {
-        Receipt { code: Some(e.code), message: e.message.clone(), ..Receipt::new(operation_id, Status::Rejected) }
+        Receipt {
+            code: Some(e.code),
+            message: e.message.clone(),
+            details: e.details.clone(),
+            ..Receipt::new(operation_id, Status::Rejected)
+        }
     }
 
     pub fn from_value(v: &Value) -> Result<Receipt> {
@@ -281,6 +298,7 @@ impl Receipt {
             details: v.get("details").cloned().unwrap_or(Value::Null),
             authority_revision: opt_str(v, "authority_revision"),
             event_refs: str_list(v, "event_refs")?,
+            external_task_id: opt_str(v, "external_task_id"),
         })
     }
 
@@ -296,6 +314,9 @@ impl Receipt {
         }
         if let Some(r) = &self.authority_revision {
             m.insert("authority_revision".into(), r.as_str().into());
+        }
+        if let Some(tid) = &self.external_task_id {
+            m.insert("external_task_id".into(), tid.as_str().into());
         }
         Value::Map(m)
     }

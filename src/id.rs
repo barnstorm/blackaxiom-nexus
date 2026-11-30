@@ -58,6 +58,46 @@ impl fmt::Display for Revision {
 /// Stream-specific cursor: the sequence number of the last event consumed (0 = start).
 pub type Cursor = u64;
 
+/// Record identifier triple: (instance_id, namespace, local_id) (spec 4).
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct RecordRef {
+    pub instance_id: String,
+    pub namespace: String,
+    pub local_id: String,
+}
+
+impl RecordRef {
+    pub fn new(instance_id: impl Into<String>, namespace: impl Into<String>, local_id: impl Into<String>) -> Result<Self> {
+        let r = RecordRef { instance_id: instance_id.into(), namespace: namespace.into(), local_id: local_id.into() };
+        if r.instance_id.is_empty() || r.namespace.is_empty() || r.local_id.is_empty() {
+            return Err(NexusError::new(ErrorCode::InvalidSchema, "record ref segments must not be empty"));
+        }
+        QualifiedId::parse(&format!("{}:{}", r.namespace, r.local_id))?;
+        Ok(r)
+    }
+
+    pub fn to_value(&self) -> crate::value::Value {
+        crate::value::Value::map([
+            ("instance_id", self.instance_id.as_str().into()),
+            ("namespace", self.namespace.as_str().into()),
+            ("local_id", self.local_id.as_str().into()),
+        ])
+    }
+
+    pub fn from_value(v: &crate::value::Value) -> Result<Self> {
+        let inst = crate::message::req_str(v, "instance_id")?;
+        let ns = crate::message::req_str(v, "namespace")?;
+        let local = crate::message::req_str(v, "local_id")?;
+        Self::new(inst, ns, local)
+    }
+}
+
+impl fmt::Display for RecordRef {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}/{}:{}", self.instance_id, self.namespace, self.local_id)
+    }
+}
+
 /// Committed position of a provider.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Frontier {
