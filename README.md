@@ -1,5 +1,7 @@
 # BlackAxiom NEXUS
 
+**What it is for.** NEXUS is the shared protocol every other package speaks. It contains no simulation logic. How the packages divide the work, and how to tell a missing capability from a missing example: [ARCHITECTURE.md](ARCHITECTURE.md).
+
 Shared protocol, identifiers, canonical JSON/SHA-256 codec, `Provider` contract, `LocalBus`, `LeaseManager`, `ContentRegistry`, `Coordinator` (B0–B7 barriers & `CoordinatedCheckpoint`), C Session ABI (`include/nexus.h`), and cross-engine conformance checks. Depends on **no** simulation engine.
 
 ## Build & Test
