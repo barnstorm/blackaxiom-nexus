@@ -6,6 +6,28 @@ missing: most requirements are covered by combining what already exists.
 
 This page lives in NEXUS because NEXUS is the one package every other package depends on.
 
+## What it adds up to
+
+Used together, the packages are three things at once:
+
+| | What it means | Where it comes from |
+|---|---|---|
+| **A nemesis-like system** | Actors and their standing persist and are changed by what actually happened: who did what to whom is recorded, remembered and acted on later. | EDICT's event history and directional relationships; ANIMUS beliefs and memory |
+| **Artificial life** | Actors keep living whether or not anyone is watching: needs build, goals are chosen, plans are made and carried out, at whatever level of detail is affordable. | ANIMUS (with ORACLE), acting on EDICT state |
+| **Narrative scaffolding** | Structure laid over that activity: what must eventually happen, what may not, and what has to be closed once opened. | OMEN |
+
+The point of the third is to constrain the first two. Emergent behaviour is free to vary, and the scaffolding
+keeps it within what the larger system needs to achieve. Dynamism without the scaffolding drifts; scaffolding
+without the dynamism is a script.
+
+**Use the kit.** Each package works on its own, and a project can adopt one without the others: narrative
+structure alone, a world alone, actors alone. That is supported and tested. But the value described above only
+exists when they run together, because each one supplies what the others lack. Treat a single package as a way
+in, and the combination as the product.
+
+In a game that reads as rivals who remember, a world that carries on, and a story that still lands. The same
+arrangement fits any system where independent actors must be left to act but the whole has goals to meet.
+
 ## Responsibilities
 
 | Package | Responsible for | Not responsible for |
