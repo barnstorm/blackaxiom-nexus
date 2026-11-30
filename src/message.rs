@@ -1,0 +1,361 @@
+//! Envelopes, intents, receipts and events.
+
+use crate::error::{ErrorCode, NexusError, Result};
+use crate::id::{QualifiedId, Tick};
+use crate::json;
+use crate::value::Value;
+use std::collections::BTreeMap;
+
+pub fn req<'a>(v: &'a Value, key: &str) -> Result<&'a Value> {
+    v.get(key)
+        .ok_or_else(|| NexusError::new(ErrorCode::InvalidSchema, format!("missing field {key:?}")))
+}
+
+pub fn req_str(v: &Value, key: &str) -> Result<String> {
+    req(v, key)?
+        .as_str()
+        .map(str::to_string)
+        .ok_or_else(|| NexusError::new(ErrorCode::InvalidSchema, format!("field {key:?} must be a string")))
+}
+
+pub fn req_int(v: &Value, key: &str) -> Result<i64> {
+    req(v, key)?
+        .as_int()
+        .ok_or_else(|| NexusError::new(ErrorCode::InvalidSchema, format!("field {key:?} must be an integer")))
+}
+
+fn opt_str(v: &Value, key: &str) -> Option<String> {
+    v.get(key).and_then(Value::as_str).map(str::to_string)
+}
+
+fn str_list(v: &Value, key: &str) -> Result<Vec<String>> {
+    match v.get(key) {
+        None => Ok(Vec::new()),
+        Some(Value::List(l)) => l
+            .iter()
+            .map(|x| {
+                x.as_str()
+                    .map(str::to_string)
+                    .ok_or_else(|| NexusError::new(ErrorCode::InvalidSchema, format!("{key:?} must hold strings")))
+            })
+            .collect(),
+        Some(_) => Err(NexusError::new(ErrorCode::InvalidSchema, format!("field {key:?} must be a list"))),
+    }
+}
+
+fn strs(v: &[String]) -> Value {
+    Value::List(v.iter().map(|s| Value::Str(s.clone())).collect())
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ProtocolVersion {
+    pub major: u32,
+    pub minor: u32,
+}
+
+pub const PROTOCOL: ProtocolVersion = ProtocolVersion { major: 1, minor: 0 };
+
+/// Negotiate the highest mutually supported minor within one compatible major version.
+pub fn negotiate(local: (ProtocolVersion, ProtocolVersion), remote: (ProtocolVersion, ProtocolVersion)) -> Result<ProtocolVersion> {
+    let (lmin, lmax) = local;
+    let (rmin, rmax) = remote;
+    if lmin.major != lmax.major || rmin.major != rmax.major {
+        return Err(NexusError::new(ErrorCode::IncompatibleVersion, "ranges must not span major versions"));
+    }
+    if lmax.major != rmax.major {
+        return Err(NexusError::new(ErrorCode::IncompatibleVersion, "incompatible major versions"));
+    }
+    let hi = lmax.minor.min(rmax.minor);
+    if hi < lmin.minor.max(rmin.minor) {
+        return Err(NexusError::new(ErrorCode::IncompatibleVersion, "no overlapping minor version"));
+    }
+    Ok(ProtocolVersion { major: lmax.major, minor: hi })
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Envelope {
+    pub protocol: ProtocolVersion,
+    pub schema_id: String,
+    pub schema_version: u32,
+    pub message_id: String,
+    pub session_id: String,
+    pub source: String,
+    pub destination: String,
+    pub sequence: u64,
+    pub logical_tick: Tick,
+    pub correlation_id: String,
+    pub causation_refs: Vec<String>,
+    pub payload: Value,
+}
+
+impl Envelope {
+    pub fn to_value(&self) -> Value {
+        Value::map([
+            ("protocol", Value::map([("major", (self.protocol.major as i64).into()), ("minor", (self.protocol.minor as i64).into())])),
+            ("schema", Value::map([("id", self.schema_id.as_str().into()), ("version", (self.schema_version as i64).into())])),
+            ("message_id", self.message_id.as_str().into()),
+            ("session_id", self.session_id.as_str().into()),
+            ("source", self.source.as_str().into()),
+            ("destination", self.destination.as_str().into()),
+            ("sequence", (self.sequence as i64).into()),
+            ("logical_tick", self.logical_tick.into()),
+            ("correlation_id", self.correlation_id.as_str().into()),
+            ("causation_refs", strs(&self.causation_refs)),
+            ("payload", self.payload.clone()),
+        ])
+    }
+
+    /// Validates the envelope before the payload is interpreted.
+    pub fn from_value(v: &Value) -> Result<Envelope> {
+        let p = req(v, "protocol")?;
+        let s = req(v, "schema")?;
+        let sequence = req_int(v, "sequence")?;
+        let u32_of = |x: i64| u32::try_from(x).map_err(|_| NexusError::new(ErrorCode::InvalidSchema, "version out of range"));
+        let env = Envelope {
+            protocol: ProtocolVersion { major: u32_of(req_int(p, "major")?)?, minor: u32_of(req_int(p, "minor")?)? },
+            schema_id: req_str(s, "id")?,
+            schema_version: u32_of(req_int(s, "version")?)?,
+            message_id: req_str(v, "message_id")?,
+            session_id: req_str(v, "session_id")?,
+            source: req_str(v, "source")?,
+            destination: req_str(v, "destination")?,
+            sequence: u64::try_from(sequence).map_err(|_| NexusError::new(ErrorCode::InvalidSchema, "negative sequence"))?,
+            logical_tick: req_int(v, "logical_tick")?,
+            correlation_id: req_str(v, "correlation_id")?,
+            causation_refs: str_list(v, "causation_refs")?,
+            payload: req(v, "payload")?.clone(),
+        };
+        QualifiedId::parse(&env.schema_id)?;
+        if env.protocol.major != PROTOCOL.major {
+            return Err(NexusError::new(ErrorCode::IncompatibleVersion, "unsupported protocol major version"));
+        }
+        Ok(env)
+    }
+
+    pub fn encode(&self) -> String {
+        json::encode(&self.to_value())
+    }
+
+    pub fn decode(s: &str) -> Result<Envelope> {
+        Envelope::from_value(&json::parse(s)?)
+    }
+}
+
+/// Proposed operation. `operation_id` is distinct from any transport message id and is
+/// stable across retransmission.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Intent {
+    pub operation_id: String,
+    pub issuer_id: String,
+    pub actor_ref: Option<String>,
+    pub action_type: String,
+    pub schema_version: u32,
+    pub effective_tick: Option<Tick>,
+    pub expected_revision: Option<String>,
+    pub parameters: Value,
+}
+
+impl Intent {
+    pub fn to_value(&self) -> Value {
+        let mut m: BTreeMap<String, Value> = BTreeMap::new();
+        m.insert("operation_id".into(), self.operation_id.as_str().into());
+        m.insert("issuer_id".into(), self.issuer_id.as_str().into());
+        m.insert("action_type".into(), self.action_type.as_str().into());
+        m.insert("schema_version".into(), (self.schema_version as i64).into());
+        m.insert("parameters".into(), self.parameters.clone());
+        if let Some(a) = &self.actor_ref {
+            m.insert("actor_ref".into(), a.as_str().into());
+        }
+        if let Some(t) = self.effective_tick {
+            m.insert("effective_tick".into(), t.into());
+        }
+        if let Some(r) = &self.expected_revision {
+            m.insert("expected_revision".into(), r.as_str().into());
+        }
+        Value::Map(m)
+    }
+
+    pub fn from_value(v: &Value) -> Result<Intent> {
+        Ok(Intent {
+            operation_id: req_str(v, "operation_id")?,
+            issuer_id: req_str(v, "issuer_id")?,
+            actor_ref: opt_str(v, "actor_ref"),
+            action_type: req_str(v, "action_type")?,
+            schema_version: u32::try_from(req_int(v, "schema_version")?)
+                .map_err(|_| NexusError::new(ErrorCode::InvalidSchema, "schema_version out of range"))?,
+            effective_tick: v.get("effective_tick").and_then(Value::as_int),
+            expected_revision: opt_str(v, "expected_revision"),
+            parameters: v.get("parameters").cloned().unwrap_or(Value::Map(BTreeMap::new())),
+        })
+    }
+
+    /// Canonical hash of the semantic payload (everything except the operation id).
+    pub fn payload_hash(&self) -> String {
+        let mut v = self.to_value();
+        if let Value::Map(m) = &mut v {
+            m.remove("operation_id");
+        }
+        json::hash(&v)
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Status {
+    Queued,
+    Accepted,
+    Running,
+    Completed,
+    Failed,
+    Rejected,
+    Cancelled,
+    Expired,
+    Reconciling,
+}
+
+impl Status {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Status::Queued => "queued",
+            Status::Accepted => "accepted",
+            Status::Running => "running",
+            Status::Completed => "completed",
+            Status::Failed => "failed",
+            Status::Rejected => "rejected",
+            Status::Cancelled => "cancelled",
+            Status::Expired => "expired",
+            Status::Reconciling => "reconciling",
+        }
+    }
+
+    pub fn parse(s: &str) -> Option<Status> {
+        use Status::*;
+        [Queued, Accepted, Running, Completed, Failed, Rejected, Cancelled, Expired, Reconciling]
+            .into_iter()
+            .find(|x| x.as_str() == s)
+    }
+
+    pub fn is_terminal(self) -> bool {
+        matches!(self, Status::Completed | Status::Failed | Status::Rejected | Status::Cancelled | Status::Expired)
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Receipt {
+    pub operation_id: String,
+    pub status: Status,
+    pub code: Option<ErrorCode>,
+    pub message: String,
+    pub details: Value,
+    pub authority_revision: Option<String>,
+    pub event_refs: Vec<String>,
+}
+
+impl Receipt {
+    pub fn new(operation_id: &str, status: Status) -> Receipt {
+        Receipt {
+            operation_id: operation_id.to_string(),
+            status,
+            code: None,
+            message: String::new(),
+            details: Value::Null,
+            authority_revision: None,
+            event_refs: Vec::new(),
+        }
+    }
+
+    pub fn rejected(operation_id: &str, e: &NexusError) -> Receipt {
+        Receipt { code: Some(e.code), message: e.message.clone(), ..Receipt::new(operation_id, Status::Rejected) }
+    }
+
+    pub fn from_value(v: &Value) -> Result<Receipt> {
+        let status = req_str(v, "status")?;
+        let code = match opt_str(v, "code") {
+            None => None,
+            Some(c) => Some(ErrorCode::parse(&c).ok_or_else(|| NexusError::new(ErrorCode::InvalidSchema, "unknown error code"))?),
+        };
+        Ok(Receipt {
+            operation_id: req_str(v, "operation_id")?,
+            status: Status::parse(&status).ok_or_else(|| NexusError::new(ErrorCode::InvalidSchema, "unknown status"))?,
+            code,
+            message: opt_str(v, "message").unwrap_or_default(),
+            details: v.get("details").cloned().unwrap_or(Value::Null),
+            authority_revision: opt_str(v, "authority_revision"),
+            event_refs: str_list(v, "event_refs")?,
+        })
+    }
+
+    pub fn to_value(&self) -> Value {
+        let mut m: BTreeMap<String, Value> = BTreeMap::new();
+        m.insert("operation_id".into(), self.operation_id.as_str().into());
+        m.insert("status".into(), self.status.as_str().into());
+        m.insert("message".into(), self.message.as_str().into());
+        m.insert("details".into(), self.details.clone());
+        m.insert("event_refs".into(), strs(&self.event_refs));
+        if let Some(c) = self.code {
+            m.insert("code".into(), c.as_str().into());
+        }
+        if let Some(r) = &self.authority_revision {
+            m.insert("authority_revision".into(), r.as_str().into());
+        }
+        Value::Map(m)
+    }
+}
+
+/// Visibility policy name; the provider interprets it against the observer.
+pub type Visibility = String;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Event {
+    pub event_id: String,
+    pub source: String,
+    pub sequence: u64,
+    pub tick: Tick,
+    pub event_type: String,
+    pub actor_id: Option<String>,
+    pub subject_ids: Vec<String>,
+    pub payload: Value,
+    pub cause_event_ids: Vec<String>,
+    pub correlation_id: Option<String>,
+    pub visibility: Visibility,
+    pub schema_version: u32,
+}
+
+impl Event {
+    pub fn to_value(&self) -> Value {
+        let mut m: BTreeMap<String, Value> = BTreeMap::new();
+        m.insert("event_id".into(), self.event_id.as_str().into());
+        m.insert("source".into(), self.source.as_str().into());
+        m.insert("sequence".into(), (self.sequence as i64).into());
+        m.insert("tick".into(), self.tick.into());
+        m.insert("type".into(), self.event_type.as_str().into());
+        m.insert("subject_ids".into(), strs(&self.subject_ids));
+        m.insert("payload".into(), self.payload.clone());
+        m.insert("cause_event_ids".into(), strs(&self.cause_event_ids));
+        m.insert("visibility".into(), self.visibility.as_str().into());
+        m.insert("schema_version".into(), (self.schema_version as i64).into());
+        if let Some(a) = &self.actor_id {
+            m.insert("actor_id".into(), a.as_str().into());
+        }
+        if let Some(c) = &self.correlation_id {
+            m.insert("correlation_id".into(), c.as_str().into());
+        }
+        Value::Map(m)
+    }
+
+    pub fn from_value(v: &Value) -> Result<Event> {
+        Ok(Event {
+            event_id: req_str(v, "event_id")?,
+            source: req_str(v, "source")?,
+            sequence: u64::try_from(req_int(v, "sequence")?).map_err(|_| NexusError::new(ErrorCode::InvalidSchema, "negative sequence"))?,
+            tick: req_int(v, "tick")?,
+            event_type: req_str(v, "type")?,
+            actor_id: opt_str(v, "actor_id"),
+            subject_ids: str_list(v, "subject_ids")?,
+            payload: req(v, "payload")?.clone(),
+            cause_event_ids: str_list(v, "cause_event_ids")?,
+            correlation_id: opt_str(v, "correlation_id"),
+            visibility: req_str(v, "visibility")?,
+            schema_version: u32::try_from(req_int(v, "schema_version")?).map_err(|_| NexusError::new(ErrorCode::InvalidSchema, "bad schema_version"))?,
+        })
+    }
+}

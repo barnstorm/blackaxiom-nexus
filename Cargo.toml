@@ -1,0 +1,12 @@
+[package]
+name = "blackaxiom-nexus"
+version = "0.1.0"
+edition = "2021"
+description = "NEXUS: shared protocol, identifiers, typed values, envelopes, provider contracts and native ABI conventions"
+
+[lib]
+name = "nexus"
+crate-type = ["rlib", "cdylib"]
+
+[dependencies]
+sha2 = "0.10"
