@@ -113,9 +113,14 @@ Known gaps between the levels, as of 2026-11-30:
   "affordance" does not appear in the source.
 - **EDICT beyond what SCRIBE has forms for:** society commands are editable only as JSON; Addendum 01 features
   (collections, procedures, stabilisation and others) have no forms.
-- **The Godot extension** runs one fixed simulation (`blackaxiom-settlement`) and can load a compiled narrative
-  package (`.cngb`). It does not yet load the world and actor packages that SCRIBE exports.
+- **The Godot extension** has `BlackAxiomLiving`, which runs any bundle from `scribe bundle` (world, actors and
+  narrative, through `link::living`). It has not yet been run in Godot 4.7.
 - **No reference scenario** yet shows one physical space running across EDICT, ANIMUS and OMEN.
+- **Artificial life compared with S.T.A.L.K.E.R.'s A-Life:** [A_LIFE_REVIEW.md](A_LIFE_REVIEW.md).
+  - It lists eight gaps, most of them joins between engines: choosing and handing over fidelity, places that offer
+    work, collectives that pick targets, belief decay, calibration, witnesses and news, entity holds, and promoting
+    a stranger to an actor.
+  - Each gap is classed by the four questions below.
 
 ## For people and agents changing these repositories
 
