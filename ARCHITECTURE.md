@@ -1,47 +1,209 @@
-# BlackAxiom architecture: who is responsible for what
+# BlackAxiom architecture: what the suite is, and who is responsible for what
 
-BlackAxiom is a set of engines that are meant to be used together. Each engine is described by what it is
-**responsible for**, not by the examples it ships with. Read this page before deciding that something is
-missing: most requirements are covered by combining what already exists.
+This page is a summary. The specifications are the authority, and the summary has been wrong before: an agent that
+followed an earlier version of this page, and the code, built against the intent of the specifications for a day.
+So:
 
-This page lives in NEXUS because NEXUS is the one package every other package depends on.
+- Read this page first.
+- Then read, start to finish, the specification and addendum of every package you will change or pass judgement
+  on ([the list is below](#the-documents)). A README, an example, the existing code and another agent's summary do
+  not tell you what a package is for.
+- Where this page and a specification disagree, the specification governs. Say so, and correct this page.
+
+This page lives in NEXUS because NEXUS is the glue between the other packages.
+
+## What the suite is
+
+BlackAxiom is three simulation engines, the glue between them, and one authoring tool.
+
+| Part | What it is |
+|---|---|
+| **EDICT** | Engine. Authoritative state and the changes permitted to it: the world, its facts and its structures. |
+| **ANIMUS** | Engine. Persistent agency: what an actor believes, needs, wants, plans and is doing. |
+| **OMEN** | Engine. Conditional developments: the narrative scaffolding laid over the other two. |
+| **NEXUS** | The glue. Shared symbols and identifiers, messages, the provider contract, who owns which state, tick coordination, checkpoints. No simulation logic. |
+| **SCRIBE** | The tool people use. One application with a view per engine over one project, in which the shared vocabulary is written down. |
+| **ORACLE** | Optional. A contract for decision code and a library of decision algorithms. A host with a game engine can decide in its own code and use none of it. |
+
+These folders are **not** the architecture. Do not copy their shape, and do not put new cross-engine design in them:
+
+| Folder | What it is |
+|---|---|
+| `blackaxiom-link` | A stopgap written in one agent session on 2026-12-01. It joins the engines by calling each one's Rust API directly and links all four engine crates. That is the work the NEXUS specification gives to NEXUS adapters (§12, §13), done in a way that only works when every engine is present. |
+| `blackaxiom-godot`, `blackaxiom-game` | Scratch hosts. They show one way a host can use the suite. |
+| `blackaxiom-settlement` | A test composition of all the packages. |
+
+## Three rules that settle most questions
+
+### 1. Every part is optional and replaceable
+
+A project uses the parts it needs. Any slot can be filled by a BlackAxiom part or by the host's own code, and the
+rest must not be able to tell the difference.
+
+| Slot | BlackAxiom part | Or |
+|---|---|---|
+| World state and its rules | EDICT | The game's own world code, or an external service |
+| Agency | ANIMUS | The game's own AI |
+| Choosing | ANIMUS's reference utility and planning stages, or an ORACLE algorithm | The game's own decision code |
+| Narrative structure | OMEN | The game's own code reading the same authored content |
+| The clock | The host, or a designated clock | |
+| Carrying out an action | An abstract executor | The host |
+| Showing it, taking input | | The host |
+
+This is what the specifications require, with tests:
+
+- NEXUS §1: "Enable any subset of the engines to operate in the same process or in separate processes. Enable an
+  external world simulation, decision system, clock, physical executor, or presentation system to replace the
+  corresponding reference implementation."
+- NEXUS ARC-001: "No engine shall link to another engine to implement its core functions." ARC-005: an external
+  provider implements the same contracts as an internal one. Tests I-01 and I-02.
+- EDICT ED-A001, ANIMUS AN-A001 and ARC-002, OMEN §3 and AT-44: each engine runs with the others absent.
+- ORACLE DEC-002: "A host shall be able to use its own decision code without linking to an algorithm library."
+  ORACLE §24 gives the procedure.
+- Authoring guidance AA-008 and test AA-T13: exported content is usable by "host-defined integrations", and a model
+  can be bound to "a compatible host-defined provider instead of a BlackAxiom world or decision engine".
+
+Consequences:
+
+- Nothing may hard-require another part. One engine does not call another's Rust API, read its state or link its
+  crate. Engines use NEXUS's shared types and need not run its coordinator (ARC-003).
+- What SCRIBE exports for a part must be data that the game's own code could read in that part's place. Test a
+  design with this question: **could a GDScript function read this file, do this part's job, and still use the same
+  symbols and messages as everything else?** A list of instructions for one engine fails the test. So does a file
+  that only one engine can decode.
+
+### 2. One shared vocabulary
+
+The host and every BlackAxiom part must be able to talk about the same things. That is what makes rule 1 possible.
+
+- A noun, fact, relationship, action or event has one name and one definition, used by the world, the actors, the
+  narrative and the game. A second name or a second copy is a defect.
+- The vocabulary is a NEXUS concern and is written in SCRIBE. NEXUS §15: "The registry shall expose action
+  signatures, result schemas, predicate signatures, entity types, units, resource types, observer policies, and
+  procedural transition schemas. Cross-reference validation shall use exported schemas, not engine-private
+  records."
+- The authoring guidance (§6) lists the kinds of shared symbol: entity types, attributes, resources, units,
+  relationships, predicates, action signatures, result types, event schemas, capabilities, authority scopes and
+  logical time types. Its rules AA-020 to AA-028 say how a symbol keeps its identity and owner.
+
+### 3. No competing machinery
+
+BlackAxiom does not rebuild, as JSON or as specialised Rust, what a game engine already does.
+
+- Before adding an operator, a rule form, a scoring formula, a policy format or a scripting construct, ask whether
+  the host's engine already does that job: choosing, scripting, moment-to-moment behaviour. If it does, do not
+  build it. Give the thing a symbol and a message so that the host can do it.
+- Authored content says what exists, what is true and what may change. It is not a programming language.
+- The specifications do ask for some reference machinery:
+  - EDICT's default decision procedure (§14) and effect programs (addendum E5.1);
+  - ANIMUS's reference utility scoring and planner (§9.2, §10.2);
+  - ORACLE's algorithm libraries (§16);
+  - SCRIBE's binary package format (§17).
+
+  Each is marked there as a replaceable reference, not a required mechanism. Do not extend any of them, or add
+  another, unless the project owner asks. Never make another part depend on one.
+
+This rule is the project owner's (2026-12-01) and is stricter than the specifications. Where they differ, it
+governs.
+
+## Who owns which state
+
+One owner for each kind of state; everyone else holds a projection and asks the owner to change it (NEXUS §7,
+AUTH-001 and AUTH-002). "The world" below means whoever fills the world slot: EDICT when it is used.
+
+| State | Owner |
+|---|---|
+| Entities, places, institutions, memberships, offices, resources, world facts, the event history | The world |
+| Relationships between entities | The world (ANIMUS addendum A8: "If the world owns a relationship, submit a permitted relationship update instead of mutating a local copy") |
+| Capabilities that decide whether an action is allowed | The world (A8) |
+| Persistent beliefs and goals | The world, with authorised updates from ANIMUS, in the integrated profile (NEXUS §7); ANIMUS when it runs alone (addendum A3) |
+| Motivation, working memory, plans, the activity in progress | ANIMUS |
+| Graph instances, role bindings, assertions, obligations, what the audience has been shown | OMEN |
+| Physical position and motion | The host, or whichever provider is configured |
+| Logical time | One designated clock |
+
+This is the reference profile. A project that fills a slot differently registers its own map, still with one owner
+for each kind of state.
+
+Facts and structures therefore live in the world, not in the actors. ANIMUS addendum AN-A005: "Domain rules must
+remain under the configured world authority. The kernel must not duplicate those rules as authoritative effects."
 
 ## What it adds up to
 
-Used together, the packages are three things at once:
+Used together, the parts are three things at once:
 
 | | What it means | Where it comes from |
 |---|---|---|
-| **A nemesis-like system** | Actors and their standing persist and are changed by what actually happened: who did what to whom is recorded, remembered and acted on later. | EDICT's event history and directional relationships; ANIMUS beliefs and memory |
-| **Artificial life** | Actors keep living whether or not anyone is watching: needs build, goals are chosen, plans are made and carried out, at whatever level of detail is affordable. | ANIMUS (with ORACLE), acting on EDICT state |
+| **A nemesis-like system** | Actors and their standing persist and are changed by what actually happened: who did what to whom is recorded, remembered and acted on later. | The world's event history and directional relationships; the actors' beliefs and memory |
+| **Artificial life** | Actors keep living whether or not anyone is watching: needs build, goals are chosen, plans are made and carried out, at whatever level of detail is affordable. | Agency, acting on world state |
 | **Narrative scaffolding** | Structure laid over that activity: what must eventually happen, what may not, and what has to be closed once opened. | OMEN |
 
 The point of the third is to constrain the first two. Emergent behaviour is free to vary, and the scaffolding
 keeps it within what the larger system needs to achieve. Dynamism without the scaffolding drifts; scaffolding
 without the dynamism is a script.
 
-**Use the kit.** Each package works on its own, and a project can adopt one without the others: narrative
-structure alone, a world alone, actors alone. That is supported and tested. But the value described above only
-exists when they run together, because each one supplies what the others lack. Treat a single package as a way
-in, and the combination as the product.
+"Nemesis-like" means inspired by that idea. It does not mean a reproduction of another game's system, features or
+names.
 
-In a game that reads as rivals who remember, a world that carries on, and a story that still lands. The same
-arrangement fits any system where independent actors must be left to act but the whole has goals to meet.
+In a game this reads as rivals who remember, a world that carries on, and a story that still lands. The same
+arrangement fits any system where independent actors must be left to act but the whole has goals to meet. A
+project may get any of the three from a BlackAxiom engine or from its own code (rule 1).
+
+## How a project is authored
+
+Authoring is iterative, and the vocabulary grows as it goes. A typical path:
+
+1. A story is conceived and outlined.
+2. The setting, the places and the people are identified. The first rules and facts of the world are pinned down.
+3. The game loops are identified. More rules and facts are added.
+4. The story is fleshed out. Facts about the nouns and how they interact emerge.
+5. Narrative scaffolding is added. Characters and archetypes are fleshed out.
+
+At every step the shared vocabulary gains names. The game and the engines then pass that information around, read
+it, change it and react to it.
+
+- No order is required: a project can start in any view (AA-016).
+- A half-finished project is a normal state: a noun that is named with nothing behind it yet is kept, and is
+  reported where it is used (AA-026).
+- Judge a feature, or a gap, by whether it serves this loop.
 
 ## Responsibilities
 
 | Package | Responsible for | Not responsible for |
 |---|---|---|
 | **EDICT** | Authoritative state, and which changes to it are permitted. The domain can be physical, social, economic, procedural or abstract. | Deciding what an actor wants. Judging what a development means. Drawing, animating or moving anything. |
-| **ANIMUS** | Persistent agency: what an actor believes, needs, wants, plans and is doing, whatever the environment looks like and however its actions are carried out. | Owning the truth about the world (it holds beliefs, and asks a provider for facts). Carrying out an action (an executor does that and reports the result). |
+| **ANIMUS** | Persistent agency: what an actor believes, needs, wants, plans and is doing, whatever the environment looks like and however its actions are carried out. | Owning the truth about the world (it holds beliefs, and asks a provider for facts). Carrying out an action (an executor does that and reports the result). Being the only way to decide: a game-native or external decider can take any stage (addendum AN-A002). |
 | **OMEN** | Conditional developments: what may happen, when it becomes eligible, what it obliges, and how it resolves, evaluated against a changing state. | Changing world state itself (it asks for actions and disclosures through its outbox). Choosing for actors. |
-| **ORACLE** | Decision algorithms and the contract for decision providers (utility, GOAP, HTN, search, and others). | Any state. It is called by ANIMUS, EDICT or a host and keeps nothing authoritative. |
-| **NEXUS** | The shared protocol: identifiers, values, messages, the provider contract, tick coordination and checkpoints. | Any simulation logic. |
-| **SCRIBE** | Authoring, validating and analysing the content these engines run. | Run-time behaviour. A package it exports loads with the engine alone. |
-| **Host** (a game, a tool, a service; here `blackaxiom-godot` and `blackaxiom-game`) | Representation, input and the physical carrying-out of actions, where an engine hands those over. | Deciding outcomes that an engine owns. |
+| **NEXUS** | The glue: identifiers and shared symbols, values, messages, the provider contract, the map of who owns what, adapters for each engine, tick coordination and checkpoints. | Any simulation logic, and the meaning of another engine's content. |
+| **ORACLE** | Optional decision algorithms and the contract for decision providers (utility, planning, search and others). | Any state. Being required: nothing may depend on it to run. |
+| **SCRIBE** | Authoring, validating and analysing the content, and writing down the shared vocabulary. | Run-time behaviour. What it exports is used without it. |
+| **Host** (a game, a tool, a service) | Representation, input and the physical carrying-out of actions. Also any slot it chooses to fill itself: the world, the deciding, the narrative, the clock. | Deciding an outcome that another part owns in that project. |
 
-Dependencies point one way. EDICT, OMEN and ORACLE depend only on NEXUS. ANIMUS depends on NEXUS and ORACLE.
-No engine links to another engine's state or to a host.
+## Names in the specifications
+
+The specifications were written before the packages were named.
+
+| Specification title | Name in its text | Package |
+|---|---|---|
+| Persistent World Simulation Engine | PWSE | EDICT |
+| A-Life Middleware Engine | A-Life | ANIMUS |
+| Conditional Narrative Graph Engine | CNG | OMEN |
+| Simulation Integration SDK | the SDK, the coordinator | NEXUS |
+| Decision Provider SDK | the Decision SDK | ORACLE |
+| Conditional Narrative Graph Authoring Studio | the studio, `cng` | SCRIBE (it describes the narrative view only; the other views are in the authoring guidance) |
+
+### The documents
+
+| Package | Read |
+|---|---|
+| NEXUS | `blackaxiom-nexus/SPECIFICATION.md` |
+| EDICT | `blackaxiom-edict/SPECIFICATION.md`, `blackaxiom-edict/edict_addendum_01.md` |
+| ANIMUS | `blackaxiom-animus/SPECIFICATION.md`, `blackaxiom-animus/animus_addendum_01.md` |
+| OMEN | `blackaxiom-omen/SPECIFICATION.md` |
+| ORACLE | `blackaxiom-oracle/SPECIFICATION.md` |
+| SCRIBE | `blackaxiom-scribe/SPECIFICATION.md`, `blackaxiom-scribe/AUTHORING_GUIDANCE.md` |
+
+About 5,300 lines in all. Sections 1 to 3 of each say what the package is for and what it must not require.
 
 ## Do not read an engine by its examples
 
@@ -53,7 +215,8 @@ convenient to test, not the limit of the machinery.
 | EDICT is a society simulator | EDICT is authoritative state and its permitted transformations. A door, a parliament, a tannery and a deck of cards differ in their definitions, relationships, operations and rules, not in the engine they need. |
 | ANIMUS is NPC AI | ANIMUS is persistent agency inside whatever environment a provider describes: a graph, a grid, continuous space, or no space at all. |
 | OMEN is a quest engine | OMEN evaluates and resolves conditional developments. A quest is one use. |
-| There is no environment engine | The environment is state (EDICT), seen through a provider (ANIMUS) and represented by the host. |
+| There is no environment engine | The environment is state (the world), seen through a provider (agency) and represented by the host. |
+| The code shows the design | The code is behind the specifications and departs from them in places (see below). Read the specification. |
 
 ## The same machinery, two readings
 
@@ -78,63 +241,111 @@ who is responsible for each part.
 
 | Part of the requirement | Responsible |
 |---|---|
-| Represent the thing | EDICT |
-| Define its condition | EDICT |
-| Govern how it may change | EDICT |
-| Notice an opportunity to act | ANIMUS |
-| Choose an action | ANIMUS (using ORACLE) |
-| Carry out the action and confirm the result | Executor (host or abstract), reported to ANIMUS and committed by EDICT |
+| Name the thing, so that every part can refer to it | The shared vocabulary (NEXUS, written in SCRIBE) |
+| Represent the thing | The world (EDICT) |
+| Define its condition | The world |
+| Govern how it may change | The world |
+| Notice an opportunity to act | Agency (ANIMUS) |
+| Choose an action | Agency, by its reference stages, an ORACLE algorithm or the host's own decision code |
+| Carry out the action and confirm the result | An executor (the host, or an abstract one), reported to agency and committed by the world |
 | Recognise that something significant has happened | OMEN |
-| Show it, and take input | Host |
+| Show it, and take input | The host |
 
-Example, a working warehouse: goods are a resource held in an account (EDICT); a full shelf is a capacity rule
-(EDICT); a worker believes the shelf is low and wants it stocked (ANIMUS); the worker carries a crate, which the
-host animates and then reports as done (executor); the transfer is committed (EDICT); a shortage that lasts too
+Example, a working warehouse: goods are a resource held in an account (world); a full shelf is a capacity rule
+(world); a worker believes the shelf is low and wants it stocked (agency); the worker carries a crate, which the
+host animates and then reports as done (executor); the transfer is committed (world); a shortage that lasts too
 long opens an obligation (OMEN).
 
-## Four different questions
+## Is it missing? Four different questions
 
 "Is it supported?" is four questions. A "no" to one says nothing about the others.
 
 | Question | Where the answer is |
 |---|---|
-| Does the architecture allow it? | Each engine's `SPECIFICATION.md` and addendum |
+| Is it specified? | Each engine's `SPECIFICATION.md` and addendum |
 | Does the run-time do it? | The engine's source and tests; the "Implemented" section of its README |
 | Can SCRIBE author it? | `blackaxiom-scribe/README.md`, "Not covered yet" |
-| Does the Godot host show it? | `blackaxiom-godot/README.md` |
+| Does a host show it? | For the scratch Godot host, `blackaxiom-godot/README.md` |
 
-Known gaps between the levels, as of 2026-12-01 (branch `alife` of each package):
+Ask them in that order. **Before calling something missing, look for it in the specification.** Most of what looks
+missing is specified and not built, and then the work is to build what the specification says, not to design
+something new. If it is in no specification, apply rule 3 before proposing it.
 
-- **Specified in ANIMUS, with no authoring form in SCRIBE:** inference rules, routines and activities. SCRIBE
-  authors needs, goals, actions (with what they are aimed at), archetypes, actors, fading beliefs, collectives,
-  promotions and the level-of-detail policy.
-- **ANIMUS environment concepts.** Affordances are sensor rules over what a place offers
-  (`animus::affordance_perception`); executors are chosen by the fidelity policy or claimed by a host. Hazards,
-  access rules and provider-independent space are specified and not built. Check the source before assuming more.
+## Where the code stands, as of 2026-12-01
+
+Check the source before relying on any line here.
+
+**Specified and not built.**
+
+| Capability | Specified in | What the run-time does |
+|---|---|---|
+| Relationship changes made by rules on committed events, recording the cause | EDICT §11.2 | One command sets an absolute value; the event carries no cause |
+| Filling an office by the institution's procedure: a vote, or the host deciding | EDICT §10.3, §10.5 | The first eligible individual by identifier |
+| A selection condition and a ranking for who fills a narrative role | OMEN §11 | Role definitions have neither |
+| Conditions on membership, quantities, counts and comparisons; conditions on the event that was matched | OMEN §9.2, §9.3 | Absent; an event condition means "this type was ever seen" |
+| Repeat limits per binding (once per person) | OMEN §12.1 | A count and a cooldown for the node |
+| Starting a graph instance with a context | OMEN §7.2, §22 | Instances are created once at start, with an empty context |
+| Use of episodic memory and of summaries of dealings with others | ANIMUS §8, addendum A8 | Stored and never read |
+| Inference rules, routines and activities in SCRIBE | ANIMUS §8, addendum A4 | Built in ANIMUS; no authoring form |
+| Hazards, access rules and space that does not depend on the provider | ANIMUS §6.4, §14.3 | Not built |
+| Adapters for each engine | NEXUS §12 | Not in NEXUS; `blackaxiom-link` calls the engines directly |
+| The shared registry of signatures and types | NEXUS §15 | NEXUS holds package manifests only; SCRIBE keeps its own registry |
+| Handing an activity between executors | NEXUS §13 | Not in NEXUS; ANIMUS and `blackaxiom-link` do it between themselves |
+
+**Code that departs from the specifications.**
+
+- ANIMUS links ORACLE's planner, utility scorer and decision run-time (`blackaxiom-animus/Cargo.toml`). ANIMUS
+  addendum AN-A001 and A6 say it must run without them.
+- `blackaxiom-link` links all four engine crates, so nothing built on it can run with an engine absent (NEXUS §1,
+  ARC-007).
+- EDICT and ANIMUS both hold beliefs, `blackaxiom-link` copies between them, and nothing registers which one owns
+  them (NEXUS §7).
+- ANIMUS holds its own collective memberships and capabilities. ANIMUS addendum A3 and A5.1 give memberships to
+  the world.
+- SCRIBE exports the narrative only as a binary package (`.cngb`). SCRIBE §17 makes the readable package the
+  baseline and the binary one an addition. The world package includes a list of EDICT commands. Both fail the test
+  in rule 1.
+- SCRIBE's symbol file covers four kinds of symbol (entity types, resources, event types, relationship kinds) out
+  of the twelve in the authoring guidance.
+- Parts of the content formats have grown into what rule 3 warns against: EDICT's expression operators, scoring
+  weights written as JSON, level-of-detail policy rules, and the step and expectation language of SCRIBE's runs.
+
+**Other gaps between the levels.**
+
 - **EDICT beyond what SCRIBE has forms for:** society commands (places, individuals, institutions) are editable only
   as JSON; Addendum 01 features (collections, procedures, stabilisation and others) have no forms. Work a place
   offers, holds, witnessed events and report templates have forms.
-- **The Godot extension** has `BlackAxiomLiving`, which runs any bundle from `scribe bundle` (world, actors and
-  narrative, through `link::living`), including claiming and releasing an actor, the identity map, news and outcome
-  telemetry. It compiles against the Godot 4.7 API and has not yet been run in Godot 4.7.
+- **The scratch Godot host** has `BlackAxiomLiving`, which runs a bundle from `scribe bundle` through
+  `blackaxiom-link`. It works only with all the engines present.
 - **A reference scenario** across EDICT, ANIMUS and OMEN is `blackaxiom-scribe/examples/alife`: a market and a yard,
   with work on offer, a watch that takes orders, a brawl that only those present know of, and a host that plays
   one actor. It is a set of proof runs, not a physical space with doors and rooms.
-- **Artificial life compared with S.T.A.L.K.E.R.'s A-Life:** [A_LIFE_REVIEW.md](A_LIFE_REVIEW.md).
-  - The review found eight gaps, most of them joins between engines: choosing and handing over fidelity, places
-    that offer work, collectives that pick targets, belief decay, calibration, witnesses and news, entity holds,
-    and promoting a stranger to an actor.
-  - All eight are built. The page says, per gap and by the four questions above, what is there, which tests prove
-    it, and what is still missing.
+- **Artificial life:** [A_LIFE_REVIEW.md](A_LIFE_REVIEW.md) lists eight gaps and what was built for each. Several
+  of those joins were built in `blackaxiom-link` and ANIMUS and are among the departures above.
+- **No project yet runs with a slot filled by the host's own code.** Until one does, rule 1 is unproved in the code.
 
 ## For people and agents changing these repositories
 
-Before proposing a new engine, module or subsystem:
+Before proposing or building anything:
 
-1. Decompose the requirement as above and name the responsible package for each part.
-2. Read that package's specification, not only its README.
-3. Say which of the four questions the gap is in. A missing form in SCRIBE or a missing binding in Godot is not a
-   missing engine capability.
-4. Propose new machinery only for a part that no package is responsible for.
+1. Read the specification and addendum of each package involved, in full.
+2. Decompose the requirement as above and name the responsible part for each piece.
+3. Say which of the four questions the gap is in. A missing form in SCRIBE or a missing binding in a host is not a
+   missing engine capability. "Specified and not built" is not a missing design.
+4. Check the three rules:
+   - Would it still work with another part absent, or with the game's own code in that slot?
+   - Does it use the shared names, or does it add a second name or a second copy?
+   - Does a game engine already do it?
+5. Propose new machinery only for a piece that no part is responsible for and no host already does.
 
-Keep the boundaries: no engine reads another engine's state directly, and no engine links to a host.
+Keep the boundaries:
+
+- No engine reads another engine's state, calls its API or links its crate.
+- No engine links to a host.
+- Nothing requires ORACLE.
+- Cross-engine work belongs to NEXUS, through the provider contract and the shared vocabulary. It does not belong
+  in `blackaxiom-link` or in a host binding.
+- A game's content never goes into an engine.
+
+If you find that this page, a specification, the code and the rules disagree, say so in your report. Do not pick
+one silently.
