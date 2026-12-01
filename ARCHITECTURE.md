@@ -103,24 +103,29 @@ long opens an obligation (OMEN).
 | Can SCRIBE author it? | `blackaxiom-scribe/README.md`, "Not covered yet" |
 | Does the Godot host show it? | `blackaxiom-godot/README.md` |
 
-Known gaps between the levels, as of 2026-11-30:
+Known gaps between the levels, as of 2026-12-01 (branch `alife` of each package):
 
-- **Specified in ANIMUS, with no authoring form in SCRIBE:** inference rules, routines, collectives, activities,
-  fidelity profiles. SCRIBE authors needs, goals, actions, archetypes and actors.
-- **ANIMUS environment concepts** (affordances, abstract and embodied executors, provider-independent space,
-  sensor providers) are defined in `blackaxiom-animus/SPECIFICATION.md`. Check the source before assuming how
-  much of each the run-time implements: executor registration and execution leases are there; the word
-  "affordance" does not appear in the source.
-- **EDICT beyond what SCRIBE has forms for:** society commands are editable only as JSON; Addendum 01 features
-  (collections, procedures, stabilisation and others) have no forms.
+- **Specified in ANIMUS, with no authoring form in SCRIBE:** inference rules, routines and activities. SCRIBE
+  authors needs, goals, actions (with what they are aimed at), archetypes, actors, fading beliefs, collectives,
+  promotions and the level-of-detail policy.
+- **ANIMUS environment concepts.** Affordances are sensor rules over what a place offers
+  (`animus::affordance_perception`); executors are chosen by the fidelity policy or claimed by a host. Hazards,
+  access rules and provider-independent space are specified and not built. Check the source before assuming more.
+- **EDICT beyond what SCRIBE has forms for:** society commands (places, individuals, institutions) are editable only
+  as JSON; Addendum 01 features (collections, procedures, stabilisation and others) have no forms. Work a place
+  offers, holds, witnessed events and report templates have forms.
 - **The Godot extension** has `BlackAxiomLiving`, which runs any bundle from `scribe bundle` (world, actors and
-  narrative, through `link::living`). It has not yet been run in Godot 4.7.
-- **No reference scenario** yet shows one physical space running across EDICT, ANIMUS and OMEN.
+  narrative, through `link::living`), including claiming and releasing an actor, the identity map, news and outcome
+  telemetry. It compiles against the Godot 4.7 API and has not yet been run in Godot 4.7.
+- **A reference scenario** across EDICT, ANIMUS and OMEN is `blackaxiom-scribe/examples/alife`: a market and a yard,
+  with work on offer, a watch that takes orders, a brawl that only those present know of, and a host that plays
+  one actor. It is a set of proof runs, not a physical space with doors and rooms.
 - **Artificial life compared with S.T.A.L.K.E.R.'s A-Life:** [A_LIFE_REVIEW.md](A_LIFE_REVIEW.md).
-  - It lists eight gaps, most of them joins between engines: choosing and handing over fidelity, places that offer
-    work, collectives that pick targets, belief decay, calibration, witnesses and news, entity holds, and promoting
-    a stranger to an actor.
-  - Each gap is classed by the four questions below.
+  - The review found eight gaps, most of them joins between engines: choosing and handing over fidelity, places
+    that offer work, collectives that pick targets, belief decay, calibration, witnesses and news, entity holds,
+    and promoting a stranger to an actor.
+  - All eight are built. The page says, per gap and by the four questions above, what is there, which tests prove
+    it, and what is still missing.
 
 ## For people and agents changing these repositories
 

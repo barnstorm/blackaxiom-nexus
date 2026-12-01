@@ -1,16 +1,18 @@
-# A-Life review: what S.T.A.L.K.E.R. teaches, and where BlackAxiom falls short
+# A-Life review: what S.T.A.L.K.E.R. teaches, and what BlackAxiom does about it
 
-Status: review, 2026-12-01. Each gap below is filed in Taskwarrior (project:blackaxiom, tag `+alife`).
+Status, 2026-12-01: the review found eight gaps; all eight are now built on the branch `alife` of each package, with
+the limits listed under each gap and in section 5. Tasks: Taskwarrior, project:blackaxiom, tag `+alife`.
 
 GSC Game World's A-Life (S.T.A.L.K.E.R.: Shadow of Chernobyl, 2007; Clear Sky; Call of Pripyat) is the best-known
 attempt at what BlackAxiom calls artificial life: actors who keep living whether or not anyone is watching. This page
 does three things:
 1. sets out how that system was built, from the developers' own account and the engine source;
 2. maps each part onto the BlackAxiom package responsible for it, under the rules in [ARCHITECTURE.md](ARCHITECTURE.md);
-3. lists the gaps, separating the four questions: specified, run-time, SCRIBE, Godot.
+3. lists the gaps the review found and what was built for each, separating the four questions: specified,
+   run-time, SCRIBE, Godot.
 
-No gap here calls for a new engine. Most of what S.T.A.L.K.E.R. did is already **specified**, usually more generally.
-The shortfall is in the run-time, and above all in the joins between engines, which is why this page lives in NEXUS.
+No gap called for a new engine. Most of what S.T.A.L.K.E.R. did was already **specified**, usually more generally.
+The shortfall was in the run-time, and above all in the joins between engines, which is why this page lives in NEXUS.
 
 ## 1. How S.T.A.L.K.E.R.'s A-Life works
 
@@ -40,153 +42,190 @@ Claims made only in secondary write-ups are marked as such.
 | S.T.A.L.K.E.R. part | Responsible | Specified in | Run-time today |
 |---|---|---|---|
 | Persistent characters | EDICT (the individual) + ANIMUS (the agent) | EDICT society; ANIMUS §7 | Yes |
-| Online/offline levels of detail | ANIMUS (profile and transition), NEXUS (transfer protocol), host (embodied execution) | ANIMUS §12 (Embodied, Individual, Event-based, Aggregate; selection inputs; 9-step transition); NEXUS §13 | Partial: see G1 |
-| Offline outcome by formula | ANIMUS abstract executor, or EDICT rules with seeded random streams | ANIMUS §14.4, including **calibration against embodied outcomes** | EDICT rules yes; calibration tooling no (G5) |
-| News from what was witnessed | EDICT (events, visibility, information channels, reports), ANIMUS (sensors), OMEN (disclosure) | EDICT reports and channels; ANIMUS §8 sensors | Partial: G6 |
+| Online/offline levels of detail | ANIMUS (profile and transition), the link (claim and release), host (embodied execution) | ANIMUS §12 (Embodied, Individual, Event-based, Aggregate; selection inputs; 9-step transition); NEXUS §13 | Yes: G1. Aggregate cohorts are still contracted and expanded by hand |
+| Offline outcome by formula | ANIMUS abstract executor, or EDICT rules with seeded random streams | ANIMUS §14.4, including **calibration against embodied outcomes** | Yes: G5 |
+| News from what was witnessed | EDICT (events, witnesses, information channels, reports), ANIMUS (sensors), OMEN (disclosure) | EDICT reports and channels; ANIMUS §8 sensors | Yes: G6. Nothing makes a witness pass word on by itself |
 | Per-NPC GOAP | ANIMUS with ORACLE | ANIMUS §9–10; ORACLE GOAP | Yes: belief-grounded parameters, commitment ticks, hysteresis, failure cooldowns, intent basis |
 | Nested planners (combat takes over) | ANIMUS goal selection, or the host for real-time tactics | ANIMUS §9 (priority classes, interruption); ORACLE HTN | Priority classes yes; nesting not needed while the host owns tactics |
-| Smart terrains (places that offer jobs) | EDICT (place, capacity, the work it offers), ANIMUS (discovering and choosing it), collective (assigning it) | EDICT places with capacity and "reserve capacity for a scheduled activity"; ANIMUS §14.3 semantic locations with affordances; §14.2 tasks; A5 collectives | Mostly no: G2 |
-| Squad targeting board | ANIMUS collective, ORACLE assignment provider, EDICT caps | ANIMUS A5.2–A5.3; ORACLE | Library pieces only: G3 |
-| Memory that fades | ANIMUS beliefs | ANIMUS §8: confidence decay, expiry, bounded episodic memory | Decay is never applied: G4 |
-| Story NPCs kept safe | OMEN asks; EDICT enforces | OMEN §11.2 (a narrative reservation does **not** protect a world entity; use the provider's reservation) | No world-side hold: G7 |
-| Promoting a stranger into a persistent character | EDICT + ANIMUS + the link | ANIMUS §7 lifecycle | Agents can be created; the link cannot bind them mid-run: G8 |
-| A debug view for every layer | SCRIBE | Authoring guidance | Intent basis and `explain()` yes; no studio view (tw 200) |
+| Smart terrains (places that offer jobs) | EDICT (place, capacity, the work it offers), ANIMUS (discovering and choosing it), collective (assigning it) | EDICT places with capacity and "reserve capacity for a scheduled activity"; ANIMUS §14.3 semantic locations with affordances; §14.2 tasks; A5 collectives | Yes: G2. Place policies are not built |
+| Squad targeting board | ANIMUS collective, ORACLE scorer, EDICT caps | ANIMUS A5.2–A5.3; ORACLE | Yes: G3 |
+| Memory that fades | ANIMUS beliefs | ANIMUS §8: confidence decay, expiry, bounded episodic memory | Yes: G4 |
+| Story NPCs kept safe | OMEN asks; EDICT enforces | OMEN §11.2 (a narrative reservation does **not** protect a world entity; use the provider's reservation) | Yes: G7 |
+| Promoting a stranger into a persistent character | EDICT + ANIMUS + the link | ANIMUS §7 lifecycle | Yes: G8 |
+| A debug view for every layer | SCRIBE | Authoring guidance | Intent basis and `explain()`; a living run's tick-by-tick account in the studio; no per-layer view (tw 200) |
 | Needs | ANIMUS | ANIMUS §9.1 | Yes. S.T.A.L.K.E.R. never shipped these. |
 
-## 3. Gaps
+## 3. The eight gaps, and what was built for each
 
-Each gap names the four-question level it sits at, the responsible packages, and the cross-engine contract it
-needs. The cross-engine contracts are the point: every gap except G4 is a join, not a single engine's omission.
+All of this is on the branch `alife` of each package (worktrees under `blackaxiom-alife/`). Nothing below names a
+game's content. Each gap states the four questions separately: what the specification asks, what the run-time now
+does, what SCRIBE can author, and what the Godot host exposes. "Proof" names the tests.
+
+The example project `blackaxiom-scribe/examples/alife` runs every join through `link::living`, the runtime a game
+uses. Its five living runs and its calibration pass from `scribe run examples/alife`.
 
 ### G1. Choosing and handing over the level of detail (online/offline)
-- **Specified:** ANIMUS §12.1 says a profile sets decision frequency, observation detail, executor and retention, and
-  is chosen "from observation demand, task significance, external provider constraints, resource budget, and host
+- **Specified:** ANIMUS §12.1: a profile sets decision frequency, observation detail, executor and retention, and is
+  chosen "from observation demand, task significance, external provider constraints, resource budget, and host
   requests", with hysteresis, minimum residence and pins. §12.2 gives the transition procedure. NEXUS §13 gives the
-  fidelity transfer, and §21 has a reference application ("change room fidelity while a persistent agent travels").
-- **Run-time:**
-  - ANIMUS has `FidelityManager::transition` (pin and residence checks, checkpoint, lease revocation, new epoch) and
-    `AggregateCohort` contract and expand.
-  - **Nothing selects a profile.** There is no policy and no input for observation demand or host requests.
-  - **The kernel does not vary decision frequency or observation detail by profile.** The profile is stored, not used.
-  - NEXUS has lease transfer only. The link and `link::living` have no way for a host to claim an actor for embodied
-    play and hand it back.
-- **SCRIBE:** no forms for fidelity profiles. **Godot:** nothing.
-- **Cross-engine contract needed:**
-  1. **Claim.** `claim(actor, executor)`: at a safe point, the actor's lease passes to the host's executor. The host
-     now carries out its actions, and the world still commits every change as host commands.
-  2. **Release.** `release(actor, checkpoint)`: the host reports what changed (position, health, inventory and what
-     was witnessed) as world commands and observations. ANIMUS resumes at its own profile with a new epoch.
-  3. **Bindings survive.** OMEN role bindings and the actor's identity persist across both moves.
-  4. **Profile policy is content**, with per-profile decision intervals.
-- **Why it matters:** this is the online/offline split. Without it, every host either simulates everyone in detail or
-  hand-writes the boundary.
+  fidelity transfer.
+- **Run-time (ANIMUS, `life.rs`):**
+  - A fidelity policy is content: per-profile settings (decision interval, whether the actor hears everything it may
+    perceive or only what is addressed to it, executor, room for how many) and ordered rules (minimum demand, minimum
+    goal class, archetypes). Hysteresis and minimum residence apply.
+  - Each tick the kernel places actors, most watched first, so a budget goes to those who need it most.
+  - An actor changes profile only at a safe point (no action under way).
+  - The profile is used: an actor decides every `decision_interval` ticks, and an actor at an `addressed` profile
+    does not receive broadcast events.
+  - A host request outranks the policy until it is withdrawn.
+- **Run-time (link):**
+  - `Link::claim(actor, executor)`: the actor's lease passes to the host's executor with a new epoch. Every intent
+    of that actor then goes to the host, whatever its action is bound to. The world still commits each change, as
+    the host's commands.
+  - `Link::release(actor, report)`: refused while an intent handed over for the actor has no outcome. The report
+    gives the actor's location and what it observed in play; ANIMUS resumes at the policy's profile with a new epoch.
+  - A report under a superseded epoch or from another executor is refused and changes nothing.
+  - The actor's identity (its individual, its beliefs, OMEN's role bindings) is the same before, during and after.
+  - `link::living::Living` has `claim`, `release`, `set_demand` and `fidelity`. All three are in the save's replay
+    log, and the tick report lists who changed hands and why.
+- **SCRIBE:** the form "Perception and detail" (default profile, hysteresis, residence, the four profiles, the
+  rules). Living runs take `claim`, `release` and `demand` steps and a `fidelity` expectation.
+- **Godot:** `BlackAxiomLiving.claim`, `release`, `set_demand`, `fidelity`. Compiled; not yet run in Godot 4.7.
+- **Proof:** `blackaxiom-animus/tests/life.rs`; `blackaxiom-link/tests/alife.rs`
+  (`a_host_claims_an_actor_carries_out_its_actions_and_gives_it_back`); SCRIBE `run:embodied`, which also saves
+  mid-claim and carries on from the loaded save.
+- **Not built:**
+  - The policy can hold an actor at `aggregate`, but nothing contracts actors into a cohort or expands them;
+    `AggregateCohort` is still used by hand.
+  - The link uses ANIMUS's execution lease and epoch. It does not send NEXUS §13's fidelity transfer message.
+  - No host embodies an actor yet, so the contract has been exercised only by SCRIBE's stand-in host.
 
 ### G2. Places that offer work (smart terrains)
-- **Specified:**
-  - EDICT: a place graph with "type, tags, capacity values, and references to applicable policies", and "Reserve
-    capacity for a scheduled activity".
-  - ANIMUS §14.3: a location "exposes affordances, capacity, access rules, hazards"; an agent "discovers available
-    affordances through its observations"; "reserve limited-capacity opportunities before execution".
-  - ANIMUS §14.2: tasks with capacity, reward and assignment.
-- **Run-time:**
-  - EDICT has `core:create_place`, `core:link_places`, and a capacity check when an individual moves. It has no
-    capacity reservation for an activity and no place policies.
-  - ANIMUS has no affordances at all (the word does not appear in the source). `modules::assign_tasks` exists but the
-    kernel never calls it.
-- **SCRIBE:** no forms for places' work, routines, activities or collectives. **Godot:** nothing.
-- **Cross-engine contract needed:**
-  - **EDICT** declares what a place offers: world actions bound to the place, each with a capacity it reserves when
-    taken and releases when finished or abandoned.
-  - **ANIMUS** perceives offers through ordinary perception, treats them as action candidates, and chooses among
-    them with its normal goal and utility machinery.
-  - **OMEN** may open or close a place's offers as a constraint (a base closes during a siege).
-- Nothing here needs a new engine. It needs the two specified halves built and joined through the provider and
-  perception.
+- **Specified:** EDICT: a place graph with capacity, and "Reserve capacity for a scheduled activity". ANIMUS §14.3: a
+  location "exposes affordances, capacity, access rules, hazards"; an agent "discovers available affordances through
+  its observations"; "reserve limited-capacity opportunities before execution".
+- **Run-time (EDICT):** an offer is a record: a place, a world action and a capacity.
+  - `core:offer_work`, `core:set_offer` (open, close, change capacity), `core:take_offer`, `core:leave_offer`.
+  - Once any offer exists for an action, the world lets an actor do that action only while it holds a slot.
+  - A slot needs the individual to be at the place. It is freed when the individual leaves it, moves away or is
+    deactivated.
+  - Every offer event carries `remaining` and `available`.
+- **Run-time (ANIMUS):** `affordance_perception()` is three ordinary sensor rules: whoever sees an offer event
+  believes the offer is `available`, what it `offers` and where it is `at`. An action's target can require further
+  beliefs (`also`), with `$location` for where the actor is. Offers are then chosen by ordinary goals and plans.
+- **Run-time (link):** an actor with no authored location starts where its individual is, and its location follows
+  `individual.arrived`. With `perceive_setup`, actors perceive the world's setup (who is where, what is offered).
+  The fed event carries `agents.<field>`, the actor for each payload field that names a bound individual, so a
+  sensor can address the one an event is about.
+- **OMEN:** opens and closes offers with a world request for `core:set_offer`, like any other request.
+- **SCRIBE:** forms "Work on offer" and an action's "Aimed at" (targets with further conditions); the two settings
+  "Actors see the world's setup" and "Actors notice work on offer".
+- **Godot:** `BlackAxiomLiving.affordances(actor)`.
+- **Proof:** `blackaxiom-edict/tests/place_offers.rs`; `blackaxiom-animus/tests/life.rs`;
+  `blackaxiom-link/tests/alife.rs` and `tests/narrative.rs` (the narrative closes an offer); SCRIBE `run:market`.
+- **Not built:** place policies and access rules; hazards; `modules::assign_tasks` is still not called by the kernel
+  (collectives do the assigning, G3).
 
 ### G3. A collective that picks targets (the simulation board)
-- **Specified:** ANIMUS A5 (collective agents, assignments with nine states, coordination, a custom ORACLE assignment
-  provider). In ORACLE, assignment and matching are provider algorithms.
-- **Run-time:** `CollectiveAgent`, `AssignmentRecord` and `assign_tasks` exist as library pieces. No content defines a
-  collective, and no tick cycles collectives into assignments and then member intents.
-- **Corvasse today:** a per-district company per actor, a world-side march cap, and a rotating intent order
-  (EDICT `intent_order: rotating`) stand in for a board. Ranking by the Commission's belief is deferred to slice 2.
-- **Cross-engine contract needed:**
-  - A collective chooses targets from **its members' or its own beliefs** (never world truth), ranks them with an
-    ORACLE scorer (the `evaluate_prior` analogue), and assigns.
-  - Caps and population limits are **EDICT preconditions**, so a wrong belief is refused and explained, as with
-    actions today.
-  - Assignment outcomes flow up only through reports (A5.3).
+- **Specified:** ANIMUS A5 (collective agents, assignments with nine states, coordination). In ORACLE, scoring is a
+  provider algorithm.
+- **Run-time (ANIMUS, `life.rs`):** a collective is content.
+  - Its members are the active actors in a group. It decides on its leader's beliefs, or pools its members'.
+  - A target is any subject believed to have a named kind of belief. Targets are ranked with ORACLE's
+    `UtilityEvaluator` over believed numbers and weights.
+  - Limits: members per target, orders open at once, required capabilities, a lease after which an order lapses.
+  - An assigned member comes to believe `{target}.<assigns> = true`, and false again when the order ends. Its
+    ordinary goals and actions use that belief.
+  - A member whose own goal has a higher priority class declines, unless the order is compulsory.
+  - The leader hears how each order ended as a belief, `{target}.<assigns>_outcome`.
+  - It reads beliefs only, never the world. Assignments are saved in the kernel snapshot.
+- **Caps are world-side:** a patrol ordered on a wrong belief is refused by the world action's precondition, the
+  member's intent fails with the world's code, and the order is reported as failed.
+- **SCRIBE:** form "Collective"; an `assignment_count` expectation; `Living::assignments()`.
+- **Godot:** `BlackAxiomLiving.assignments()`.
+- **Proof:** `blackaxiom-animus/tests/life.rs` (ranking, limits, declining, expiry, snapshot); SCRIBE `run:watch`.
+- **Not built:** assignment is greedy by rank, not a matching algorithm; a member's plan to reach a far target is
+  whatever its own actions give it.
 
-### G4. Memory that fades (run-time defect)
-- **Specified:** ANIMUS §8 asks for "confidence decay, expiry, bounded episodic memory".
-- **Run-time:** `BeliefStore::decay_and_expire` exists, but the kernel calls it with `decay_per_step = 0` (kernel.rs,
-  the perception step), so beliefs never fade. Expiry works.
-- **Fix:** decay rates belong in content, per predicate or per archetype (a sighting fades in days, a grudge never),
-  with SCRIBE forms for them. This is one engine's gap, but every nemesis-style grudge and every "last seen at"
-  depends on it.
+### G4. Memory that fades
+- **Specified:** ANIMUS §8: "confidence decay, expiry, bounded episodic memory".
+- **Run-time (ANIMUS):** fading rules are content, per kind of belief and optionally per archetype: confidence lost
+  per tick, and the level at or below which the belief is forgotten. A belief with no rule keeps its confidence. A
+  plan that rested on a forgotten belief is dropped. (Before this the kernel called the decay step with zero.)
+- **Also fixed:** restoring a kernel snapshot did not restore capabilities, memberships, preferences, lifecycle or
+  the tick a goal was chosen.
+- **SCRIBE:** form "Fading belief"; a `belief` expectation (equals a value, or is absent).
+- **Proof:** `blackaxiom-animus/tests/content.rs`; SCRIBE `run:fade`.
 
 ### G5. Calibrating abstract outcomes against embodied ones
 - **Specified:** ANIMUS §14.4: "Calibrate abstract outcome distributions against embodied outcomes for equivalent
-  conditions. Store calibration data as versioned domain configuration."
-- **Run-time:** `CalibrationFixture::verify` compares two samples. Nothing records embodied outcomes from a host, and
-  nothing runs a comparison over many seeds. Corvasse's `parity.py` does this by hand for reprisals.
-- **Needed:**
-  - a host telemetry record of resolved actions, in the same outcome schema as the abstract executor;
-  - a SCRIBE run kind that compares an abstract run's distribution with recorded embodied outcomes, within declared
-    tolerances.
-
-  This is what keeps offline life believable when the player arrives.
+  conditions."
+- **Run-time (link):** `Living::telemetry()` is every action outcome of a run in one schema, whoever carried the
+  action out: actor, action, executor, success, code, duration in ticks, and what the host measured
+  (`report_outcome_measured`). World-resolved outcomes carry the world's code.
+- **Run-time (ANIMUS, `calibration.rs`):** `OutcomeSummary` (success rate, mean duration, frequency of each code,
+  mean of each measure) and `CalibrationCheck`, which compares two summaries within declared tolerances and exact
+  agreements. It reuses `CalibrationFixture::verify`. Too few outcomes on either side is a failure to measure.
+- **SCRIBE:** a calibration repeats a living run over seeds for the simulated outcomes and compares them with
+  recorded telemetry files. Form "Calibration" with a Compare button; `scribe run` runs calibrations.
+- **Godot:** `BlackAxiomLiving.telemetry()` and `report_outcome_measured`.
+- **Proof:** `blackaxiom-animus/tests/calibration.rs`; SCRIBE `calibration:work`.
+- **Not built:** it compares rates and means, not whole distributions. "Equivalent conditions" is the author's to
+  arrange: the comparison is by action. Telemetry is a file the game writes, not versioned engine configuration.
 
 ### G6. News: who witnessed what, and how word travels
-- **Specified:**
-  - EDICT: event visibility policies, information channels (delay, reliability, capacity), and structured reports
-    from committed events.
-  - ANIMUS §8: sensors, including "abstract visibility rules".
-  - OMEN: disclosures and presentation history.
-- **Run-time:**
-  - Events carry a visibility string, default public.
-  - Information channels work. Corvasse dispatches use them.
-  - Reports exist only as a diagnostics function (`diagnostics::generate_reports`, a fixed list of society events),
-    with no content-defined templates and nothing in `link::living`.
-  - **No run-time derives an event's witnesses from who was present at its place.**
-- **Cross-engine contract needed:**
-  1. **EDICT** computes an event's witnesses from presence: individuals at the place, by a visibility rule.
-  2. **ANIMUS** turns each witness's observation into a belief.
-  3. **EDICT channels** carry what witnesses tell, which is how rumour travels.
-  4. **Reports or OMEN disclosures** give the host the news, with content templates.
-- This also gives Corvasse its witnesses (promoted survivors) and the Gazette's sources.
+- **Specified:** EDICT: event visibility, information channels, structured reports from committed events. ANIMUS §8:
+  sensors, including "abstract visibility rules".
+- **Run-time (EDICT):**
+  - An event is committed as witnessed when it is emitted with that visibility or its type is listed in the
+    content. The world records where it happened and which active individuals were there.
+  - Only an unrestricted observer or a witness reads a witnessed event (`edict::event_readable`).
+  - Report templates are content: for an event type and optional payload values, a severity, a title and a body
+    with `{field}` placeholders. `diagnostics::content_reports(world, after, observer)` gives the news that
+    observer may read, each report with its sources (the witnesses).
+- **Run-time (link):** the feed uses `event_readable`, so only actors whose individual was present perceive a
+  witnessed event, through ordinary sensor rules. `Living::reports(after, individual)` gives the host the news, or
+  what one individual could tell; the tick report carries the tick's news.
+- **SCRIBE:** "Witnessed" on an event type; form "Report"; a `report_count` expectation.
+- **Godot:** `BlackAxiomLiving.reports(after, individual)`.
+- **Proof:** `blackaxiom-edict/tests/holds_and_witnesses.rs`; `blackaxiom-link/tests/alife.rs`; SCRIBE `run:brawl`.
+- **Not built:** nothing makes a witness pass word on. Information channels and `core:transmit_information` existed
+  before and still work, and an actor can be given an action bound to it, but no run proves rumour end to end. OMEN
+  disclosures are unchanged.
 
 ### G7. Keeping a story-critical actor safe
-- **Specified:** OMEN §11.2: a reservation "protects a narrative role ... It does not prevent autonomous changes to a
-  world entity. Use the provider's authorized reservation operation when a world resource must remain available."
-- **Run-time:** EDICT reserves resource quantities only. There is no world-side hold on an entity or individual that
-  refuses named operations (deactivate, appoint elsewhere, move) for a scope and a holder.
-- **Cross-engine contract needed:**
-  - **EDICT** gets an entity hold `{entity, holder, refuses: [operation kinds], until}`, released by its holder.
-  - **OMEN** places and releases holds through its outbox when it binds a role.
-  - **ANIMUS** sees a refusal like any other, with an explained failure and a cooldown.
-- Corvasse now does this in content: the crew can never be hanged by `corvasse:hang`. That works, but every game
-  will need it for every key character. S.T.A.L.K.E.R. froze such characters instead; holds keep them alive and
-  acting.
+- **Specified:** OMEN §11.2: "Use the provider's authorized reservation operation when a world resource must remain
+  available."
+- **Run-time (EDICT):** `core:place_hold {entity, holder, refuses, until?, reason?}` and `core:release_hold`. The
+  world refuses the named operations on the entity for everyone: core commands, commands that reach one
+  indirectly, and content actions whose parameters name it. What the hold does not name still works, so the held
+  person keeps acting. The refusal names the holder and the reason.
+- **Run-time (OMEN):** a role may declare a hold. When the role is first bound, the domain asks the world for the
+  hold through its outbox; when the graph resolves, or the role is given to someone else, it asks for the release.
+  Each is asked once.
+- **ANIMUS:** an actor whose action is refused by a hold sees a failure like any other.
+- **SCRIBE:** form "Hold" for holds placed at the start; a role's "While it has the role, the world refuses".
+- **Proof:** `blackaxiom-edict/tests/holds_and_witnesses.rs`; `blackaxiom-omen/tests/role_holds.rs`;
+  `blackaxiom-link/tests/narrative.rs`; SCRIBE `run:brawl`.
+- **Not built:** holds are released when a graph resolves. A graph that is cancelled or fails has no path that
+  releases them yet, because the domain has no command that ends an instance that way.
 
 ### G8. Promoting a stranger into a persistent character
-- **Specified:** ANIMUS §7 lifecycle (agents are created, suspended, retired).
-- **Run-time:**
-  - ANIMUS `create_agent` works mid-run.
-  - `Link` builds its actor bindings once, at `attach`.
-  - `link::living` has no call to add an actor.
-  - No content can say "when this world event happens, this individual becomes an actor of archetype X". The
-    Corvasse witness-promotion decision (survivors become persistent individuals, capped) has no generic path.
-- **Cross-engine contract needed:**
-  - An EDICT event (or a host command) creates the individual.
-  - **Promotion content** names the archetype, the initial beliefs (seeded from what the individual witnessed), the
-    cap and the eviction rule.
-  - The link binds the new agent to the individual mid-run, and the save log replays it.
-- **Identity** is the NEXUS concern: one person must be the same identifier as EDICT individual, ANIMUS agent
-  subject, OMEN binding and host node. Today that holds by naming convention (`individual:x`, `agent:x`) plus link
-  bindings. NEXUS §4 asks for adapter mappings that preserve local identifiers. SCRIBE's shared symbols cover kinds
-  (types, resources, events), not instances. An instance identity map, owned by the link and saved with it, would
-  make promotion, fidelity hand-over (G1) and role binding agree.
+- **Specified:** ANIMUS §7 lifecycle. NEXUS §4 asks for adapter mappings that preserve local identifiers.
+- **Run-time (link):**
+  - A promotion rule is content in the bindings: an event type, which individual it concerns (`$subject`, `$actor`,
+    `$witnesses` or a payload field), the archetype, starting beliefs, capabilities and needs, a cap, and what
+    happens when the cap is reached (refuse, or retire the oldest promoted actor).
+  - The new actor is created and bound in the same tick, starts where its individual is, and perceives the event
+    that promoted it.
+  - A promoted actor is retired when its individual is deactivated.
+  - The **instance identity map** (which actor is which individual, promoted ones included) is owned by the link,
+    saved in its checkpoint, and rebuilt by `Living`'s replay. `Link::actors()`, `agent_of()`, `Living::actors()`.
+- **SCRIBE:** form "Promotion"; an `actor_count` expectation; the tick report lists who was promoted and retired.
+- **Godot:** `BlackAxiomLiving.actors()`; `step()` reports `promoted` and `retired`.
+- **Proof:** `blackaxiom-link/tests/alife.rs`; SCRIBE `run:brawl`.
+- **Not built:** the map covers EDICT and ANIMUS. OMEN binds roles to world identifiers, which is consistent with
+  it, but a host node's identifier is still the host's own mapping.
 
 ## 4. What not to copy
 - **The spawn bubble.** S.T.A.L.K.E.R. 2's failure was replacing persistence with spawning near the player. Under
@@ -199,14 +238,24 @@ needs. The cross-engine contracts are the point: every gap except G4 is a join, 
   - OMEN obligations and budgets;
   - calibration (G5), so tuning is measured, not guessed.
 
-## 5. Order of work proposed
-1. **G4 memory decay.** Small, one engine, and every grudge depends on it.
-2. **G8 promotion and the instance identity map.** Needed by Corvasse slice 2 (witnesses), and G1 builds on it.
-3. **G6 witnesses and news.** Feeds G8 (who is promoted) and the Gazette.
-4. **G7 entity holds.** Small in EDICT, and gives OMEN its missing lever.
-5. **G2 and G3, places that offer work, and collectives.** The largest. Design them together.
-6. **G1 claim and release with the host.** Needs G8's identity map, and a host that embodies actors.
-7. **G5 calibration tooling.** Once a host records embodied outcomes.
+## 5. What remains
+
+In SCRIBE:
+- Places, individuals and the rest of a world's society, sensor rules and world actions are still edited as JSON
+  in the project file. The new forms pick from them but do not create them.
+- A living run's steps, host policy and expectations are JSON fields inside its form.
+- There is no per-layer debug view (tw 200).
+
+In the engines:
+- Aggregate cohorts chosen by the policy (G1).
+- Place policies, access rules and hazards (G2).
+- A witness passing word on, proved end to end (G6).
+- Releasing a role's hold when a graph is cancelled or fails (G7).
+
+In the hosts:
+- `BlackAxiomLiving`'s new calls compile against Godot 4.7's API and have not been run in the editor.
+- No game claims an actor yet. Until one does, the claim and release contract is proved only against SCRIBE's
+  stand-in host, and calibration only against telemetry that stand-in produced.
 
 Each of these is generic. None may name a game's content, and each needs a SCRIBE form and a test in the engine that
 owns it, with a living-run proof in SCRIBE for the joins.
