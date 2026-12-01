@@ -44,7 +44,7 @@ Claims made only in secondary write-ups are marked as such.
 | Persistent characters | EDICT (the individual) + ANIMUS (the agent) | EDICT society; ANIMUS §7 | Yes |
 | Online/offline levels of detail | ANIMUS (profile and transition), the link (claim and release), host (embodied execution) | ANIMUS §12 (Embodied, Individual, Event-based, Aggregate; selection inputs; 9-step transition); NEXUS §13 | Yes: G1. Aggregate cohorts are still contracted and expanded by hand |
 | Offline outcome by formula | ANIMUS abstract executor, or EDICT rules with seeded random streams | ANIMUS §14.4, including **calibration against embodied outcomes** | Yes: G5 |
-| News from what was witnessed | EDICT (events, witnesses, information channels, reports), ANIMUS (sensors), OMEN (disclosure) | EDICT reports and channels; ANIMUS §8 sensors | Yes: G6. Nothing makes a witness pass word on by itself |
+| News from what was witnessed | EDICT (events, witnesses, information channels, reports), ANIMUS (sensors), OMEN (disclosure) | EDICT reports and channels; ANIMUS §8 sensors | Yes: G6 |
 | Per-NPC GOAP | ANIMUS with ORACLE | ANIMUS §9–10; ORACLE GOAP | Yes: belief-grounded parameters, commitment ticks, hysteresis, failure cooldowns, intent basis |
 | Nested planners (combat takes over) | ANIMUS goal selection, or the host for real-time tactics | ANIMUS §9 (priority classes, interruption); ORACLE HTN | Priority classes yes; nesting not needed while the host owns tactics |
 | Smart terrains (places that offer jobs) | EDICT (place, capacity, the work it offers), ANIMUS (discovering and choosing it), collective (assigning it) | EDICT places with capacity and "reserve capacity for a scheduled activity"; ANIMUS §14.3 semantic locations with affordances; §14.2 tasks; A5 collectives | Yes: G2. Place policies are not built |
@@ -62,7 +62,7 @@ game's content. Each gap states the four questions separately: what the specific
 does, what SCRIBE can author, and what the Godot host exposes. "Proof" names the tests.
 
 The example project `blackaxiom-scribe/examples/alife` runs every join through `link::living`, the runtime a game
-uses. Its five living runs and its calibration pass from `scribe run examples/alife`.
+uses. Its six living runs and its calibration pass from `scribe run examples/alife`.
 
 ### G1. Choosing and handing over the level of detail (online/offline)
 - **Specified:** ANIMUS §12.1: a profile sets decision frequency, observation detail, executor and retention, and is
@@ -186,12 +186,23 @@ uses. Its five living runs and its calibration pass from `scribe run examples/al
 - **Run-time (link):** the feed uses `event_readable`, so only actors whose individual was present perceive a
   witnessed event, through ordinary sensor rules. `Living::reports(after, individual)` gives the host the news, or
   what one individual could tell; the tick report carries the tick's news.
+- **Word of mouth:**
+  - Telling is an ordinary action that performs `core:transmit_information`, so whether to tell is the actor's
+    choice and the channel's delay and reliability are the world's.
+  - EDICT's `information.delivered` event now says what arrived: the fact's subject, predicate and value, the
+    sender, whose word it is, and the confidence the channel carried.
+  - The world keeps its own record of who has been told what, and corroborates it. `link::belief_perception()`,
+    which `Living` always registers, turns the world's `belief.updated` into the belief of the actor of the one
+    told, at the world's confidence, with the channel and sources as evidence. Nobody else learns it. (This rule
+    predates the A-Life work; what was missing was a run in which an actor chooses to tell.)
 - **SCRIBE:** "Witnessed" on an event type; form "Report"; a `report_count` expectation.
 - **Godot:** `BlackAxiomLiving.reports(after, individual)`.
-- **Proof:** `blackaxiom-edict/tests/holds_and_witnesses.rs`; `blackaxiom-link/tests/alife.rs`; SCRIBE `run:brawl`.
-- **Not built:** nothing makes a witness pass word on. Information channels and `core:transmit_information` existed
-  before and still work, and an actor can be given an action bound to it, but no run proves rumour end to end. OMEN
-  disclosures are unchanged.
+- **Proof:** `blackaxiom-edict/tests/holds_and_witnesses.rs` and `tests/acceptance.rs` (AT-13); `blackaxiom-link/tests/alife.rs`;
+  SCRIBE `run:brawl` and `run:rumour`.
+- **Not built:**
+  - The world can only transmit a fact it holds, and a rule cannot assert a fact, so in `run:rumour` the host records
+    the fact when the event happens.
+  - OMEN disclosures are unchanged.
 
 ### G7. Keeping a story-critical actor safe
 - **Specified:** OMEN §11.2: "Use the provider's authorized reservation operation when a world resource must remain
@@ -249,7 +260,7 @@ In SCRIBE:
 In the engines:
 - Aggregate cohorts chosen by the policy (G1).
 - Place policies, access rules and hazards (G2).
-- A witness passing word on, proved end to end (G6).
+- A rule or an action that records an event as a fact, so word of it can be passed on without the host (G6).
 - Releasing a role's hold when a graph is cancelled or fails (G7).
 
 In the hosts:
