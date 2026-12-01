@@ -273,56 +273,116 @@ something new. If it is in no specification, apply rule 3 before proposing it.
 
 ## Where the code stands, as of 2026-12-01
 
-Check the source before relying on any line here.
+Checked against the source on the `vision` branches on 2026-12-01 (NEXUS 64d6642, EDICT 973dded, ANIMUS a9d91ec,
+OMEN 1f496af, ORACLE 2159ac1, SCRIBE 91c34ca, link f6c60f6). Each line was read in the source; none was run
+unless it says so. Check the source before relying on any line here. The full list, one task for each gap with
+its evidence, is in the task list: `tw project:blackaxiom +vision`.
 
 **Specified and not built.**
 
 | Capability | Specified in | What the run-time does |
 |---|---|---|
-| Relationship changes made by rules on committed events, recording the cause | EDICT §11.2 | One command sets an absolute value; the event carries no cause |
-| Filling an office by the institution's procedure: a vote, or the host deciding | EDICT §10.3, §10.5 | The first eligible individual by identifier |
-| A selection condition and a ranking for who fills a narrative role | OMEN §11 | Role definitions have neither |
-| Conditions on membership, quantities, counts and comparisons; conditions on the event that was matched | OMEN §9.2, §9.3 | Absent; an event condition means "this type was ever seen" |
+| Relationship changes made by rules on committed events, recording the cause | EDICT §11.2 | A rule can set or add to a dimension, and its event names the event that triggered it. A host command or an actor's intent records no cause. No event records the earlier value or the change applied. There are no reciprocal rules, and decay changes values without an event |
+| Filling an office by the institution's procedure: a vote, or the host deciding | EDICT §10.3, §10.5 | A vacancy marked for automatic appointment goes to the first eligible member by identifier. Votes (majority, weighted, consensus, delegated, external) record an outcome and do not fill or vacate an office. No quorum, tie, abstention or expiry |
+| A selection condition and a ranking for who fills a narrative role | OMEN §11 | One fixed filter (a required fact), availability and distinctness. No general condition and no ranking: candidates are taken in identifier order and no alternatives are returned |
+| Conditions on membership, quantities, counts and comparisons; conditions on the event that was matched | OMEN §9.2, §9.3 | Absent. The only comparison is "at least" on a relationship dimension. An event condition means "this type was ever seen" or "seen within N ticks"; none can refer to the event that matched |
 | Repeat limits per binding (once per person) | OMEN §12.1 | A count and a cooldown for the node |
-| Starting a graph instance with a context | OMEN §7.2, §22 | Instances are created once at start, with an empty context |
-| Use of episodic memory and of summaries of dealings with others | ANIMUS §8, addendum A8 | Stored and never read |
-| Inference rules, routines and activities in SCRIBE | ANIMUS §8, addendum A4 | Built in ANIMUS; no authoring form |
+| Starting a graph instance with a context | OMEN §7.2, §22 | Built in OMEN (`instantiate_graph` takes a context, and context roles read it). Not reachable through OMEN's input envelope, and `blackaxiom-link` and the settlement composition always pass an empty context |
+| Use of episodic memory and of summaries of dealings with others | ANIMUS §8, addendum A8 | Episodic memory is written on every observation, never read, and not saved. The map of relationship summaries is never written |
+| Inference rules, routines and activities in SCRIBE | ANIMUS §8, addendum A4 | Inference rules are built and are part of the actor package, with no SCRIBE section or form. Routines and activities exist as run-time types only: the actor package has no section for them, so nothing can author them |
 | Hazards, access rules and space that does not depend on the provider | ANIMUS §6.4, §14.3 | Not built |
-| Adapters for each engine | NEXUS §12 | Not in NEXUS; `blackaxiom-link` calls the engines directly |
-| The shared registry of signatures and types | NEXUS §15 | NEXUS holds package manifests only; SCRIBE keeps its own registry |
-| Handing an activity between executors | NEXUS §13 | Not in NEXUS; ANIMUS and `blackaxiom-link` do it between themselves |
+| Adapters for each engine | NEXUS §12 | Not in NEXUS. Each engine implements NEXUS's `Provider` contract inside itself, and nothing outside tests uses those implementations. ANIMUS and OMEN read a world only through traits of their own (`WorldProvider`, `WorldView`), and EDICT's decision hook hands out EDICT's own state type, so a world that implements NEXUS's contract cannot be plugged into any of them. `blackaxiom-link` calls the engines directly |
+| The shared registry of signatures and types | NEXUS §15 | On `vision`, NEXUS has the vocabulary (`nexus::vocabulary`: fourteen kinds of symbol, one file format, reference checking). Nothing uses it yet. SCRIBE keeps two registries of its own and writes a four-kind file that nothing reads. NEXUS's package manifests lack the definition paths, hashes and engine sections §15 asks for |
+| Handing an activity between executors | NEXUS §13 | NEXUS has a lease manager with epochs, used by EDICT only. The transfer procedure and its message are not in NEXUS. ANIMUS keeps a second lease type, and `blackaxiom-link` drives the hand-over through it. Reservations are not handled |
+| The provider contract covering what a composition needs | NEXUS §6, §8, §12 | Eight operations (describe, frontier, query, read events, validate, submit, status, cancel). Advancing a part, checkpoint and restore, collecting decisions, delivering observations and outcomes, a narrative epoch and reservations exist only as capability names. A query has no shared shape: each part invents its own |
+| Who owns which state, registered and enforced | NEXUS §7, AUTH-001, AUTH-002 | On `vision`, NEXUS has the ownership map (`nexus::ownership`: shared family names, separate write, read, decision and execution authority, partitions, the reference profile). Nothing uses it yet. Each engine declares scopes prefixed with its own instance identifier, so an overlap can never be seen, and nothing refuses a change by a part that is not the owner |
+| Barriers that parts complete; decisions collected inside the world's tick and discarded if it fails | NEXUS §11, I-07 to I-10 | The coordinator records barriers and calls nothing. `blackaxiom-link` collects decisions with its own hook, which ignores the phase view |
+| What the narrative may ask of an actor, and the actor's acceptance or refusal | NEXUS §14, AUTH-003, AUTH-004 | Not built. `blackaxiom-link` lets a bound role act as the individual with no registered authority |
+| A decision made by the host or any decision provider in place of ANIMUS's stages | ANIMUS addendum AN-A002, A6, AN-V033 | No such point exists. Choosing a goal and planning are direct calls in the kernel's loop. The test named for AN-V033 registers a callback and checks a count; it does not plan or step |
+| Tests that each part runs alone, and with a world that is not EDICT | NEXUS I-01, I-02; EDICT ED-AT-33; ANIMUS AN-V044; OMEN AT-44 | Not written. ANIMUS, OMEN and ORACLE each link EDICT to build their tests |
+
+The audit of 2026-12-01 found about 250 further gaps against the specifications, each recorded as a task. By
+package and kind:
+
+| Package | Gaps recorded | The larger ones |
+|---|---|---|
+| NEXUS | 21 | Transport and envelopes; negotiation; deployment profiles; event causality across parts; one clock owner; saving and replaying a whole composition; a test kit with reference providers; a host session that routes |
+| EDICT | 58 | Addendum 01 mostly: typed record registry, operation definitions, effect programs, hidden information, decision transactions, branches and the model interface, legal-action enumeration. Base: scheduled actions, route access, resource expiry, observer-scoped decisions, checkpoint migration, replay from a checkpoint |
+| ANIMUS | 56 | Decision providers and profiles; persistent activities and routines; collectives' authority and shared plans; adaptation; scheduler budgets and fairness; snapshot of everything it holds; random streams; the C interface beyond creating an agent |
+| OMEN | 49 | Restore; atomic epochs; edges other than `requires` (parsed and ignored); obligation deadlines; observer-filtered queries; replay; the predicate families; failed and cancelled instances; a default outcome |
+| ORACLE | 27 | Scheduling of jobs; executed fallback; pipelines; the query path; transports; plugin loading; bindings beyond C; separable protocol and algorithm packages |
+| SCRIBE | 32 | Imports pinned by version and hash; binding a model to a host-defined provider; diagnostics with a source range; the reference command line; debugger, replay and batch tools; a decision view |
+| `blackaxiom-link` and hosts | 13 | Listed under the NEXUS rows above, seen from the composition |
 
 **Code that departs from the specifications.**
 
-- ANIMUS links ORACLE's planner, utility scorer and decision run-time (`blackaxiom-animus/Cargo.toml`). ANIMUS
-  addendum AN-A001 and A6 say it must run without them.
-- `blackaxiom-link` links all four engine crates, so nothing built on it can run with an engine absent (NEXUS §1,
-  ARC-007).
-- EDICT and ANIMUS both hold beliefs, `blackaxiom-link` copies between them, and nothing registers which one owns
-  them (NEXUS §7).
-- ANIMUS holds its own collective memberships and capabilities. ANIMUS addendum A3 and A5.1 give memberships to
-  the world.
-- SCRIBE exports the narrative only as a binary package (`.cngb`). SCRIBE §17 makes the readable package the
-  baseline and the binary one an addition. The world package includes a list of EDICT commands. Both fail the test
-  in rule 1.
+- ANIMUS requires ORACLE to build and to run: its plan search (`motivation.rs`), its ranking of what a group does
+  (`life.rs`), its same-tick transaction (`kernel.rs`) and a state type inside the actor package format
+  (`content.rs`). ANIMUS addendum AN-A001 and A6 say it must run without them.
+- ANIMUS, OMEN and ORACLE each link EDICT to build their tests, and each README says the package never does. None
+  of the three passes its tests with no other engine present.
+- `blackaxiom-link` links the three engine crates and ORACLE, none optional, and takes the engines as concrete
+  types. A bundle may leave out the actors or the narrative, never the world, and no slot can be filled by the
+  host's own code (NEXUS §1, ARC-005, ARC-007). It uses ORACLE only in its tests.
+- SCRIBE links `blackaxiom-link` and ORACLE. The settlement composition links SCRIBE and ORACLE, and the Godot host
+  links the settlement composition, so the host library contains the editor.
+- EDICT and ANIMUS both hold beliefs. `blackaxiom-link` copies the world's belief updates into the holder's actor,
+  one way, and writes beliefs straight into ANIMUS when it promotes an actor or a host releases one. No ownership
+  map is registered for a composition, for beliefs or anything else (NEXUS §7).
+- ANIMUS holds its own collective memberships and the capabilities that decide whether an action is allowed, and
+  uses both to decide. ANIMUS addendum A3, A5.1 and A8 give them to the world. It also holds an unused relationship
+  map and trust estimates with no path through the world.
+- Second copies of shared things (rule 2): ANIMUS's own lease beside NEXUS's; ANIMUS's and OMEN's own world-event
+  types beside NEXUS's `Event`; ORACLE's own message envelope; EDICT's two stores for one relationship; EDICT's
+  command names in four lists; capability names typed again as text in each engine.
+- Capabilities advertised with nothing behind them: ANIMUS and ORACLE accept any submitted intent, store a receipt
+  and do nothing; OMEN advertises restore and has none; OMEN's state query ignores the observer.
+- `scribe export` writes the narrative only as `.cngb`: JSON inside a small envelope that only SCRIBE's own code
+  decodes. SCRIBE §17 makes the readable package the baseline. `scribe bundle` does carry the graphs as readable
+  JSON that OMEN loads by itself. The world package, in the bundle too, includes a list of EDICT commands
+  (`setup`), and the bundle's `bindings` section is read only by `blackaxiom-link`. These fail the test in rule 1.
 - SCRIBE's symbol file covers four kinds of symbol (entity types, resources, event types, relationship kinds) out
-  of the twelve in the authoring guidance.
-- Parts of the content formats have grown into what rule 3 warns against: EDICT's expression operators, scoring
-  weights written as JSON, level-of-detail policy rules, and the step and expectation language of SCRIBE's runs.
+  of the twelve in the authoring guidance, and nothing reads it. References are checked against SCRIBE's own
+  sections and EDICT's private catalogue, not against exported schemas (NEXUS §15).
+- The READMEs of ANIMUS, OMEN and ORACLE claim full coverage of their specifications, and several test headers
+  name requirements the tests do not check.
+- Parts of the content formats and the Rust have grown into what rule 3 warns against. None of it is to be extended
+  or removed without the project owner's decision:
+  - EDICT: the expression operators; the action score (six terms summed, with no weights) and the choice of the
+    best-scoring action for each actor; the vote procedures; the exchange policy inside the reference scenario;
+  - ANIMUS: utility weights written as data; the score weights of collectives; ranking of an action's targets;
+    level-of-detail policy rules; the accept-or-decline rule for assignments; the adaptation formula;
+  - OMEN: the condition operators; the scheduler's score with fixed weights; soft penalties and urgency
+    adjustments written as data;
+  - ORACLE: its algorithm library (specified as optional, §16);
+  - `blackaxiom-link`: promotion rules, the template that turns an actor's action into a world command, the
+    `resolve_priority` request parameter, and the rule that copies beliefs;
+  - SCRIBE: the step and expectation languages of its runs, including a `check` expectation that is an EDICT
+    expression; the stand-in host policy;
+  - the settlement composition: a hand-written table of candidates ranked by ORACLE.
 
 **Other gaps between the levels.**
 
 - **EDICT beyond what SCRIBE has forms for:** society commands (places, individuals, institutions) are editable only
-  as JSON; Addendum 01 features (collections, procedures, stabilisation and others) have no forms. Work a place
-  offers, holds, witnessed events and report templates have forms.
-- **The scratch Godot host** has `BlackAxiomLiving`, which runs a bundle from `scribe bundle` through
-  `blackaxiom-link`. It works only with all the engines present.
+  in `project.json` by hand. World actions, projections, conditions and intent order compile and have no form.
+  Addendum 01 features (collections, procedures, stabilisation and others) have no project section and no form.
+  Work a place offers, holds, witnessed events and report templates have forms.
+- **The scratch Godot host** has two classes. `BlackAxiomLiving` runs a bundle from `scribe bundle` through
+  `blackaxiom-link`; it works only with a world present and every engine linked. `BlackAxiomSettlement` runs the
+  settlement composition, which has its own joins and does not use `blackaxiom-link`; `blackaxiom-game` uses only
+  that one. Neither uses NEXUS's C session interface.
 - **A reference scenario** across EDICT, ANIMUS and OMEN is `blackaxiom-scribe/examples/alife`: a market and a yard,
   with work on offer, a watch that takes orders, a brawl that only those present know of, and a host that plays
-  one actor. It is a set of proof runs, not a physical space with doors and rooms.
+  one actor. It is a set of proof runs, not a physical space with doors and rooms. SCRIBE's living runs, bundle and
+  actor bindings are built on `blackaxiom-link`.
 - **Artificial life:** [A_LIFE_REVIEW.md](A_LIFE_REVIEW.md) lists eight gaps and what was built for each. Several
-  of those joins were built in `blackaxiom-link` and ANIMUS and are among the departures above.
-- **No project yet runs with a slot filled by the host's own code.** Until one does, rule 1 is unproved in the code.
+  of those joins were built in `blackaxiom-link`: a host claiming and releasing an actor, the actor's location
+  following its individual, the identity map, promotion, outcome reports and the routing of holds. That page still
+  says the work is on a branch named `alife`.
+- **No project yet runs with a slot filled by the host's own code.** A few engine tests use a provider written in
+  the test; none goes through NEXUS's contract, and `blackaxiom-link` cannot accept one. Only the clock and, in
+  SCRIBE's stand-in host, the carrying out of actions are filled from outside the engines. Until a project does
+  it, rule 1 is unproved in the code.
 
 ## For people and agents changing these repositories
 
