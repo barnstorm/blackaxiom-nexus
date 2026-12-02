@@ -386,6 +386,59 @@ package and kind:
   SCRIBE's stand-in host, the carrying out of actions are filled from outside the engines. Until a project does
   it, rule 1 is unproved in the code.
 
+
+## blackaxiom-link: what it is doing, and where each piece goes
+
+NEXUS is the linkage. `blackaxiom-link` is a one-day stopgap (2026-12-01) that joins the engines by calling their
+Rust APIs directly, because NEXUS's joining layers were specified and not built. It is kept alive only as the thin
+layer the Corvasse game still touches; nothing new goes into it, and it is deleted when the game composes itself
+over NEXUS. Its 48 behaviours (audited 2026-12-01, `blackaxiom-vision/audit/link-hosts.json`) sort into four groups.
+
+**Goes to NEXUS (the glue).** Where a piece has already been built on `vision`, it is named.
+
+| What link does | Specification | Where it goes |
+|---|---|---|
+| The tick order (OMEN epoch, ANIMUS, EDICT, results to OMEN; barriers B0 to B7) | §11 | `nexus::compose::Composition::step_tick` (built) |
+| Collecting actors' intents at EDICT's phase 6 | §11 B1/B2 | EDICT's contract hook and `edict::CollectorHook` (built) |
+| Delivering committed world events to actors, filtered by the observer | §11 B4, §8, §10 | `DecisionCollector::observe_events` over `nexus::Provider` (built) |
+| World receipts back to actors as outcomes | §9, §12.2 | `DecisionCollector::apply_outcome` (built) |
+| Handing host tasks out at B7 | §11 B7 | the host SDK over the NEXUS session (§16) |
+| The narrative epoch, its requests to the world, receipts back into OMEN | §11 B5/B6, §12.3 | `omen::ProviderView` + `nexus::NarrativeRunner` (built); request routing over `nexus::NarrativeRequest` (to do) |
+| A bound role acting as an individual | §14, AUTH-003 | the ownership map's execution authority (built in `Composition::handle_narrative_request`) |
+| Claiming and releasing an actor between executors, fencing epochs | §13, AUTH-006 | `nexus::HandoffRequest` (message built; procedure to do) |
+| Checkpoint, save, replay by log | §18, §19 | `nexus::CoordinatedCheckpoint` (exists, unused) |
+| The identity map (agent id to world id) | §4, §7 | adapter mappings in the composition; the world owns identity |
+| Operation-id mapping | §9, §12.1 | the composition |
+| The observer token for the world's beliefs | §8 | issued by the world; `Observer` in the contract |
+| Reading projections, entities, records, conditions, open intents, assignments, affordances, news | §8 | `nexus::SharedQuery` over `Provider::query_at` (built; news and assignments to do) |
+| The bundle format and hash; loading and activating a composition | §15, §3, §6 | `nexus::ContentManifest` (exists, unused) |
+| Outcome telemetry records | §19 | the coordinator's record (to do) |
+
+**Goes to the engine the specification names.**
+
+| What link does | Specification | Where it goes |
+|---|---|---|
+| Creating and retiring agents | ANIMUS §7 | ANIMUS (`agent.create` through the contract, built) |
+| An actor's location following the individual's arrival | ANIMUS AUTH-005 | ANIMUS's projection from provider events (to do) |
+| Updating the actor's beliefs from the world's committed records | ANIMUS A11 | ANIMUS's projection over the world's facts (to do); the copy *rule* is frozen (below) |
+
+**Frozen by the project owner (D4): not moved, not extended, not removed.** These are rule-3 machinery: choosing or
+policy written as data. Each is listed with what depends on it until the owner rules.
+
+- promotion rules (who becomes an actor; `WhenFull`, `PromotionRule`);
+- the action template that turns an actor's action into a world command (`performs`, `fill_text`, `$account`);
+- `resolve_priority`;
+- the rule that copies the world's beliefs into an actor's record.
+
+**Stays with the host (it is not glue).**
+
+- `Living` and the `BlackAxiomLiving` surface: a host session over the coordinator (NEXUS §16). Corvasse uses
+  eleven of its methods (open, submit, step, projection, entity, host_requests, report_outcome, open_intents,
+  explain, save, load); the thin layer keeps exactly those until the game moves onto the NEXUS session and a
+  GDScript fills the slots itself.
+- The bundle's `bindings` document and SCRIBE's `scribe.actor_bindings`: read only by link; they go when link goes.
+  What they said lives in the vocabulary (an action's definition says which world action carries it out).
+
 ## For people and agents changing these repositories
 
 Before proposing or building anything:
