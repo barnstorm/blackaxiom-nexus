@@ -6,6 +6,9 @@ use crate::message::{Event, Intent, ProtocolVersion, Receipt, PROTOCOL};
 use crate::value::Value;
 use std::collections::{BTreeMap, BTreeSet};
 
+/// The built-in observer policy meaning every observer may read the record.
+pub const PUBLIC_POLICY: &str = "public";
+
 pub mod cap {
     pub const STATE_QUERY: &str = "state.query";
     pub const HISTORY_READ: &str = "history.read";
@@ -146,7 +149,7 @@ impl Observer {
     }
 
     pub fn may_read(&self, policy: &str) -> bool {
-        self.unrestricted || policy == "public" || self.policies.contains(policy)
+        self.unrestricted || policy == PUBLIC_POLICY || self.policies.contains(policy)
     }
 }
 

@@ -4,6 +4,11 @@
 //! A symbol is a name with a kind, an owner and a definition. A symbol file is plain JSON that any program can
 //! read. A part checks the names it uses against a `Vocabulary`; it does not look in another part's records.
 //! This module knows what a symbol is. It does not know what any symbol means to an engine.
+//!
+//! Field types inside a definition (`parameters[].type`, `fields[].type`, or an attribute/predicate's `type`)
+//! must use the fixed list in [`FieldType`] so that two parts describing the same symbol hash identically.
+//! Unknown keys inside `definition` (such as `emits`, `correlation`, `sensor`, `role`, `adapter`, `values`)
+//! are allowed and preserved verbatim; they are part of the canonical definition hash.
 
 use crate::error::{ErrorCode, NexusError, Result};
 use crate::json;
@@ -14,6 +19,58 @@ use std::collections::BTreeMap;
 pub const SYMBOLS_FORMAT: &str = "blackaxiom.symbols";
 /// Version 1 was SCRIBE's four-kind file, which nothing read.
 pub const SYMBOLS_FORMAT_VERSION: i64 = 2;
+/// Owner of the symbols NEXUS itself defines.
+pub const OWNER: &str = "nexus:core";
+/// Version of NEXUS's built-in symbols.
+pub const VERSION: &str = env!("CARGO_PKG_VERSION");
+
+/// The fixed list of type words for fields in a symbol definition (`parameters[].type`, `fields[].type`,
+/// and an attribute or predicate's `type`). Using one shared list ensures two parts writing the same symbol
+/// produce the same hash.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum FieldType {
+    Bool,
+    Int,
+    Fixed,
+    String,
+    Entity,
+    Symbol,
+    List,
+    Map,
+    Any,
+}
+
+impl FieldType {
+    pub const ALL: [FieldType; 9] = [
+        FieldType::Bool,
+        FieldType::Int,
+        FieldType::Fixed,
+        FieldType::String,
+        FieldType::Entity,
+        FieldType::Symbol,
+        FieldType::List,
+        FieldType::Map,
+        FieldType::Any,
+    ];
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            FieldType::Bool => "bool",
+            FieldType::Int => "int",
+            FieldType::Fixed => "fixed",
+            FieldType::String => "string",
+            FieldType::Entity => "entity",
+            FieldType::Symbol => "symbol",
+            FieldType::List => "list",
+            FieldType::Map => "map",
+            FieldType::Any => "any",
+        }
+    }
+
+    pub fn parse(s: &str) -> Option<FieldType> {
+        FieldType::ALL.into_iter().find(|t| t.as_str() == s)
+    }
+}
 
 /// The kinds of shared symbol. The first twelve are those of the authoring guidance, section 6. The last two
 /// are the remaining kinds the registry of specification 15 exposes.
@@ -148,8 +205,26 @@ impl Symbol {
         if definition.as_map().is_none() {
             return Err(invalid(format!("the definition of {} {id} must be an object", kind.as_str())));
         }
-        if kind == SymbolKind::Attribute && definition.get("of").and_then(Value::as_str).map_or(true, str::is_empty) {
-            return Err(invalid(format!("attribute {id} must say which entity type it is `of`")));
+        if matches!(kind, SymbolKind::Attribute | SymbolKind::Predicate) {
+            if let Some(ty) = definition.get("type") {
+                if ty.as_str().and_then(FieldType::parse).is_none() {
+                    return Err(invalid(format!("{} {id}: unknown field type {ty:?}", kind.as_str())));
+                }
+            }
+        }
+        for (k, list) in DEFINITION_FIELD_LISTS {
+            if *k != kind {
+                continue;
+            }
+            if let Some(entries) = definition.get(list).and_then(Value::as_list) {
+                for entry in entries {
+                    if let Some(ty) = entry.get("type") {
+                        if ty.as_str().and_then(FieldType::parse).is_none() {
+                            return Err(invalid(format!("{} {id}: unknown field type {ty:?} in `{list}`", kind.as_str())));
+                        }
+                    }
+                }
+            }
         }
         for (k, field, _) in DEFINITION_REFS {
             if *k != kind {
@@ -422,4 +497,15 @@ impl Vocabulary {
             ("symbols", Value::List(self.symbols().map(Symbol::to_value).collect())),
         ])
     }
+}
+
+/// Every name NEXUS itself defines: the 25 shared state-family `authority_scope` symbols and the
+/// `public` observer policy. Owned by `nexus:core` at the crate's version.
+pub fn builtin_vocabulary() -> Vocabulary {
+    let mut v = crate::ownership::family::vocabulary();
+    let public = Symbol::new(SymbolKind::ObserverPolicy, crate::provider::PUBLIC_POLICY, OWNER, VERSION, Value::Map(BTreeMap::new()))
+        .expect("public is a valid observer_policy symbol")
+        .with_label("Every observer may read it");
+    v.define(public).expect("public does not collide with family names");
+    v
 }

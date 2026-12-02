@@ -3,7 +3,7 @@
 //! One file format holds every kind of shared symbol. A part checks its references against the vocabulary,
 //! not against another part's private records.
 
-use nexus::vocabulary::{Reference, Symbol, SymbolKind, Vocabulary, AUTHORING_KINDS, SYMBOLS_FORMAT, SYMBOLS_FORMAT_VERSION};
+use nexus::vocabulary::{builtin_vocabulary, FieldType, Reference, Symbol, SymbolKind, Vocabulary, AUTHORING_KINDS, OWNER, SYMBOLS_FORMAT, SYMBOLS_FORMAT_VERSION};
 use nexus::{json, ErrorCode, Value};
 
 fn def(pairs: &[(&str, Value)]) -> Value {
@@ -126,8 +126,15 @@ fn malformed_symbols_and_files_are_refused() {
     assert_eq!(Symbol::new(SymbolKind::Unit, "", "p", "1", def(&[])).unwrap_err().code, ErrorCode::InvalidSchema);
     assert_eq!(Symbol::new(SymbolKind::Unit, "two words", "p", "1", def(&[])).unwrap_err().code, ErrorCode::InvalidSchema);
     assert_eq!(Symbol::new(SymbolKind::Unit, "example:crate", "p", "1", Value::Int(3)).unwrap_err().code, ErrorCode::InvalidSchema);
-    // An attribute belongs to an entity type.
-    assert_eq!(Symbol::new(SymbolKind::Attribute, "example:open", "p", "1", def(&[])).unwrap_err().code, ErrorCode::InvalidSchema);
+    // An attribute uses a bare key and `of` is optional (absent, one entity type, or a list of entity types).
+    assert!(Symbol::new(SymbolKind::Attribute, "open", "p", "1", def(&[])).is_ok());
+    assert!(Symbol::new(SymbolKind::Attribute, "open", "p", "1", def(&[("of", Value::List(vec!["example:store".into(), "example:person".into()]))])).is_ok());
+    // Unknown field type words are refused so two parts describing the same symbol hash identically.
+    assert_eq!(Symbol::new(SymbolKind::Attribute, "open", "p", "1", def(&[("type", "text".into())])).unwrap_err().code, ErrorCode::InvalidSchema);
+    assert_eq!(
+        Symbol::new(SymbolKind::Action, "example:do", "p", "1", def(&[("parameters", Value::List(vec![def(&[("name", "n".into()), ("type", "integer".into())])]))])).unwrap_err().code,
+        ErrorCode::InvalidSchema
+    );
 
     let mut v = Vocabulary::new();
     v.define(sym(SymbolKind::Unit, "example:crate", def(&[]))).unwrap();
@@ -256,4 +263,35 @@ fn an_imported_symbol_is_told_from_a_local_one_and_is_pinned() {
     assert_eq!(e.code, ErrorCode::IncompatibleVersion);
     assert_eq!(e.details.get("id").and_then(Value::as_str), Some("example:shelf_stocked"));
     assert_eq!(e.details.get("kind").and_then(Value::as_str), Some("event"));
+}
+
+#[test]
+fn nexus_builtin_vocabulary_owns_the_25_families_and_public_policy() {
+    let v = builtin_vocabulary();
+    assert_eq!(v.of_kind(SymbolKind::AuthorityScope).count(), nexus::ownership::family::ALL.len());
+    for f in nexus::ownership::family::ALL {
+        let s = v.get(SymbolKind::AuthorityScope, f).expect("family present");
+        assert_eq!(s.owner, OWNER);
+    }
+    let pub_pol = v.get(SymbolKind::ObserverPolicy, nexus::provider::PUBLIC_POLICY).expect("public policy present");
+    assert_eq!(pub_pol.owner, OWNER);
+    assert_eq!(v.len(), nexus::ownership::family::ALL.len() + 1);
+
+    let file = v.to_file(OWNER, nexus::vocabulary::VERSION);
+    let mut again = Vocabulary::new();
+    again.add_file(&file).unwrap();
+    assert_eq!(again.hash(), v.hash());
+}
+
+#[test]
+fn field_types_are_fixed_and_unknown_definition_keys_are_allowed() {
+    for ft in FieldType::ALL {
+        assert_eq!(FieldType::parse(ft.as_str()), Some(ft));
+        let s = sym(SymbolKind::Attribute, "k", def(&[("type", ft.as_str().into())]));
+        assert_eq!(s.definition.get("type").and_then(Value::as_str), Some(ft.as_str()));
+    }
+    // Unknown keys such as correlation or sensor are allowed and participate in the hash.
+    let a = sym(SymbolKind::Event, "example:e", def(&[("fields", Value::List(vec![])), ("correlation", "activity".into())]));
+    let b = sym(SymbolKind::Event, "example:e", def(&[("fields", Value::List(vec![])), ("correlation", "goal".into())]));
+    assert_ne!(a.hash, b.hash);
 }

@@ -22,4 +22,4 @@ pub use ownership::{Authority, Grant, OwnershipMap, Slots};
 pub use message::{Envelope, Event, Intent, ProtocolVersion, Receipt, Status, PROTOCOL};
 pub use provider::{cap, Lease, LeaseManager, LocalBus, Observer, Profile, ProfileKind, Provider, Registry, ServiceDescriptor};
 pub use value::{Value, FIXED_SCALE};
-pub use vocabulary::{Reference, Symbol, SymbolKind, Vocabulary};
+pub use vocabulary::{builtin_vocabulary, FieldType, Reference, Symbol, SymbolKind, Vocabulary};
