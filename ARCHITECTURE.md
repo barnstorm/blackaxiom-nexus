@@ -439,6 +439,23 @@ policy written as data. Each is listed with what depends on it until the owner r
 - The bundle's `bindings` document and SCRIBE's `scribe.actor_bindings`: read only by link; they go when link goes.
   What they said lives in the vocabulary (an action's definition says which world action carries it out).
 
+
+## Decisions of the project owner (2026-12-02)
+
+Each decision records the ruling, the road not taken and its consequences, and what would make the suite revisit it.
+The tasks are `tw project:blackaxiom +vision +decide`.
+
+| Decision | Ruling | The road not taken | Re-evaluate when |
+|---|---|---|---|
+| **D1** Where ANIMUS's reference utility and GOAP planner live | **(a)** ANIMUS carries its own reference utility evaluator and GOAP planner, as ANIMUS 9.2, 10.2 and addendum A6 say. ANIMUS stops linking ORACLE. The decision point (`animus::decision`) stays in front of both. | (b) ANIMUS keeps only the decision point; GOAP plugs in from ORACLE through an optional adapter. Consequences not taken: ANIMUS alone could not plan; its planning tests would move out; the Corvasse host would have to load ORACLE. Cost accepted: two plan searches in the suite. | A second planner proves a maintenance burden, or a host wants one planner for every subject. |
+| **D2** Where the per-engine adapters of NEXUS 12 live | **(a)** Each engine speaks NEXUS's contract in a module that links only NEXUS (`edict::PhaseView`/`CollectorHook`, `animus::NexusWorld`, `omen::ProviderView`); NEXUS has the composition over the traits. The text of NEXUS 2 is corrected to say so. | (b) A separate optional adapter crate per engine (the letter of NEXUS 2). Consequence not taken: four more crates with the same code. The move is mechanical if wanted later. | A host needs an adapter for an engine it cannot rebuild. |
+| **D3** Which specified-and-not-built gaps are in scope for condition 8 | **(a)** The 18 rows on the page and whatever the nine conditions need. The rest stay in the backlog by group with the reason "not necessary for the nine conditions; the owner's ruling": transports and remote deployment; bindings beyond C and plugin loading; benchmarks; debugger, replay and batch tools; most of the EDICT Addendum 01; the ORACLE scheduler and pipelines. | (b) All ~250 gaps in scope. Consequence not taken: condition 8 open for a long time. | A game or a host needs a group. |
+| **D4** The existing machinery that breaks rule 3 | **(a)** Keep it frozen: not extended, not removed, no new part depends on it. The owner rules on each piece when a phase needs that piece, with the list of what depends on it. | (b) Rule now on every piece: keep, replace by a host message, or remove. Consequence not taken: a long ruling session before any piece is in the way. | A phase reaches a piece (the first will be link's action template, when SCRIBE's living runs leave link). |
+| **D5** The 32 capabilities that come down to choosing or scoring | Each is a message the host or a decision provider answers, with a fixed-order default and no formula. | A formula or a policy language per capability. | Never, unless rule 3 changes. |
+| **D6** Shared vocabulary questions | As recommended: keep the `core:` names with true owners `edict:core`/`omen:core`; one predicate symbol for a fact and a belief; keep unqualified built-in names; needs and preferences are attributes of the actor's entity type, archetypes are not shared; the actor's action is the shared action symbol and its definition names the world action that carries it out; attribute ids are bare keys with an optional `of` list. | Renaming built-ins (changes saved data and the game); a second symbol kind for beliefs. | A clash in the `core:` namespace, or a saved-data migration. |
+| **D7** Reference scenarios in engine crates | Keep them as neutral reference content; do not add to them. | Remove them from the engines. | A scenario grows game-specific content. |
+| **D8** Document disagreements found by the audit | They stand as reported. Where the documents are already aligned, the aligned reading applies and rules: a specification over ARCHITECTURE.md, a README and the code; rule 3 over a specification; the three rules over everything. No separate rulings. | A ruling per disagreement now. | A phase reaches a disagreement that the aligned reading does not settle. |
+
 ## For people and agents changing these repositories
 
 Before proposing or building anything:
