@@ -370,10 +370,15 @@ package and kind:
   in `project.json` by hand. World actions, projections, conditions and intent order compile and have no form.
   Addendum 01 features (collections, procedures, stabilisation and others) have no project section and no form.
   Work a place offers, holds, witnessed events and report templates have forms.
-- **The scratch Godot host** has two classes. `BlackAxiomLiving` runs a bundle from `scribe bundle` through
-  `blackaxiom-link`; it works only with a world present and every engine linked. `BlackAxiomSettlement` runs the
-  settlement composition, which has its own joins and does not use `blackaxiom-link`; `blackaxiom-game` uses only
-  that one. Neither uses NEXUS's C session interface.
+- **The scratch Godot host** has, on `vision` (godot `10fadf6`, `c468dba`; game `7ca2ef7`), `BlackAxiomSession` over
+  `nexus::compose::Composition`: it reads a `scribe export` as data, registers whichever engines are compiled in
+  (cargo features `edict`, `animus`, `omen`; `--no-default-features` builds NEXUS alone), and lets a GDScript fill
+  the world slot (`HostWorld`) or the choosing slot (`HostChooser`) through the contract. The three proofs run
+  headless in Godot 4.7.2 on the alife export (`blackaxiom-game/tests/proof_6a_host_world.gd`, `proof_6b_host_chooser.gd`,
+  `proof_6c_one_slot_absent.gd`), each printing the DLL's feature set: 6a the world filled by a GDScript with no
+  EDICT in the build, 6b choosing by a GDScript in place of ANIMUS's planner, 6c one slot by a script with the
+  engines absent. `BlackAxiomLiving` (through `blackaxiom-link`) and `BlackAxiomSettlement` stay as the thin layer
+  the Corvasse game still touches.
 - **A reference scenario** across EDICT, ANIMUS and OMEN is `blackaxiom-scribe/examples/alife`: a market and a yard,
   with work on offer, a watch that takes orders, a brawl that only those present know of, and a host that plays
   one actor. It is a set of proof runs, not a physical space with doors and rooms. SCRIBE's living runs, bundle and
@@ -382,10 +387,11 @@ package and kind:
   of those joins were built in `blackaxiom-link`: a host claiming and releasing an actor, the actor's location
   following its individual, the identity map, promotion, outcome reports and the routing of holds. That page still
   says the work is on a branch named `alife`.
-- **No project yet runs with a slot filled by the host's own code.** A few engine tests use a provider written in
-  the test; none goes through NEXUS's contract, and `blackaxiom-link` cannot accept one. Only the clock and, in
-  SCRIBE's stand-in host, the carrying out of actions are filled from outside the engines. Until a project does
-  it, rule 1 is unproved in the code.
+- **A slot filled by the host's own code is proved** (on `vision`): examples/alife runs with the world slot filled by a
+  GDScript `HostWorld` and no EDICT in the build (6a), with choosing by a GDScript `HostChooser` in place of
+  ANIMUS's planner (6b), and with one slot by a script and the engines absent (6c), on the same exported files;
+  the expectations that go through the shared query are checked through it, and the run's `check` form (an EDICT
+  expression) was not extended. The Corvasse game still runs through `blackaxiom-link` until it moves.
 
 
 ## blackaxiom-link: what it is doing, and where each piece goes
