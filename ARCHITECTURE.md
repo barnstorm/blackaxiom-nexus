@@ -316,9 +316,10 @@ package and kind:
 
 **Code that departs from the specifications.**
 
-- ANIMUS requires ORACLE to build and to run: its plan search (`motivation.rs`), its ranking of what a group does
-  (`life.rs`), its same-tick transaction (`kernel.rs`) and a state type inside the actor package format
-  (`content.rs`). ANIMUS addendum AN-A001 and A6 say it must run without them.
+- (Resolved 2026-12-02, decision D1 (a):) ANIMUS no longer links ORACLE. Its plan search, its group ranking and the
+  package's state type come from `animus::reference`, the kernel's own copy of the reference algorithms; its
+  same-tick transaction is its own record. `tests/alone.rs` (AN-V044) fails if ORACLE, EDICT, OMEN or link enters
+  the tree.
 - (On `vision`, ANIMUS, OMEN and ORACLE no longer link EDICT for their tests; each passes with no other engine
   present. ANIMUS still links ORACLE, and each README still says the package never does.)
 - `blackaxiom-link` links the three engine crates and ORACLE, none optional, and takes the engines as concrete
