@@ -403,7 +403,7 @@ over NEXUS. Its 48 behaviours (audited 2026-12-01, `blackaxiom-vision/audit/link
 | Delivering committed world events to actors, filtered by the observer | §11 B4, §8, §10 | `DecisionCollector::observe_events` over `nexus::Provider` (built) |
 | World receipts back to actors as outcomes | §9, §12.2 | `DecisionCollector::apply_outcome` (built) |
 | Handing host tasks out at B7 | §11 B7 | the host SDK over the NEXUS session (§16) |
-| The narrative epoch, its requests to the world, receipts back into OMEN | §11 B5/B6, §12.3 | `omen::ProviderView` + `nexus::NarrativeRunner` (built); request routing over `nexus::NarrativeRequest` (to do) |
+| The narrative epoch, its requests to the world, receipts back into OMEN | §11 B5/B6, §12.3 | `omen::ProviderView` + `nexus::NarrativeRunner` (built); requests routed to the world and outcomes returned in `Composition::step_tick` (built; `nexus/tests/composition.rs`) |
 | A bound role acting as an individual | §14, AUTH-003 | the ownership map's execution authority (built in `Composition::handle_narrative_request`) |
 | Claiming and releasing an actor between executors, fencing epochs | §13, AUTH-006 | `nexus::HandoffRequest` (message built; procedure to do) |
 | Checkpoint, save, replay by log | §18, §19 | `nexus::CoordinatedCheckpoint` (exists, unused) |
