@@ -339,10 +339,11 @@ package and kind:
 - Capabilities advertised with nothing behind them: OMEN's state query ignores the observer. (On `vision`, ANIMUS's
   and ORACLE's `submit` now act (create an agent, take an actor's intent, begin a decision job) and refuse the rest
   with a receipt; OMEN no longer advertises `checkpoint.restore`, which it does not have.)
-- `scribe export` writes the narrative only as `.cngb`: JSON inside a small envelope that only SCRIBE's own code
-  decodes. SCRIBE §17 makes the readable package the baseline. `scribe bundle` does carry the graphs as readable
-  JSON that OMEN loads by itself. The world package, in the bundle too, includes a list of EDICT commands
-  (`setup`), and the bundle's `bindings` section is read only by `blackaxiom-link`. These fail the test in rule 1.
+- On `vision`, `scribe export` writes the narrative as the readable content pack (`.cngpack.json`, what
+  `omen::load::content_pack` reads) with `.cngb` as the extra, and `blackaxiom-game/tests/read_export.gd` reads the
+  symbol file and that pack headless in Godot 4.7.2 with no BlackAxiom class and answers what exists, what is true
+  and what may change. Still failing the test in rule 1: the world package is a list of EDICT commands (`setup`),
+  not a statement of what exists and is true; and the bundle's `bindings` section is read only by `blackaxiom-link`.
 
 - The READMEs of ANIMUS, OMEN and ORACLE claim full coverage of their specifications, and several test headers
   name requirements the tests do not check.
