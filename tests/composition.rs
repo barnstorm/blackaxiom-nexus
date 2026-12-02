@@ -1,0 +1,378 @@
+//! Contract-only composition tests (NEXUS §7, §8, §11, §13, §14; I-01, I-02, I-05, I-07, I-08, I-10; AUTH-001..AUTH-005).
+//!
+//! Uses a small reference world written in this test — NOT EDICT — proving NEXUS composes
+//! any provider implementing `Provider` and the optional contract traits with no engine crates linked.
+
+use nexus::ownership::family;
+use nexus::provider::ProjectionPage;
+use nexus::{
+    cap, Advance, Composition, Cursor, DecisionCollector, ErrorCode, Event, Fact, Frontier, HandoffRequest, Intent, InterventionClass, InterventionDecision, NarrativeRequest,
+    NarrativeRunner, NexusError, Observer, Provider, Receipt, Result, Revision, ServiceDescriptor, SharedQuery, Slots, Status, Tick, Value,
+};
+use std::collections::{BTreeMap, BTreeSet};
+
+/// A minimal external world provider (NOT EDICT) for I-02.
+struct ExternalWorld {
+    id: String,
+    tick: Tick,
+    rev: u64,
+    fail_on_tick: Option<Tick>,
+    facts: Vec<Fact>,
+    attrs: BTreeMap<(String, String), Value>,
+    entities: BTreeMap<String, (String, bool)>,
+    rels: BTreeMap<(String, String, String), i64>,
+    beliefs: BTreeMap<(String, String), bool>,
+    events: Vec<Event>,
+    receipts: BTreeMap<String, Receipt>,
+    scopes: Vec<String>,
+}
+
+impl ExternalWorld {
+    fn new(id: &str) -> Self {
+        ExternalWorld {
+            id: id.into(),
+            tick: 0,
+            rev: 0,
+            fail_on_tick: None,
+            facts: Vec::new(),
+            attrs: BTreeMap::new(),
+            entities: BTreeMap::new(),
+            rels: BTreeMap::new(),
+            beliefs: BTreeMap::new(),
+            events: Vec::new(),
+            receipts: BTreeMap::new(),
+            scopes: vec![family::ENTITIES.into(), family::FACTS.into(), family::HISTORY.into()],
+        }
+    }
+
+    fn frontier(&self) -> Frontier {
+        Frontier {
+            revision: Revision(format!("r{}", self.rev)),
+            cursor: self.events.len() as u64,
+            tick: self.tick,
+        }
+    }
+}
+
+impl Provider for ExternalWorld {
+    fn describe(&self) -> ServiceDescriptor {
+        let mut d = ServiceDescriptor::new(&self.id, "external_world", "0.1.0");
+        d.authority_scopes = self.scopes.clone();
+        d.capabilities = BTreeSet::from([cap::STATE_QUERY.into(), cap::HISTORY_READ.into(), cap::ACTION_SUBMIT.into(), cap::ACTION_STATUS.into()]);
+        d
+    }
+
+    fn get_frontier(&self, _scope: &str) -> Result<Frontier> {
+        Ok(self.frontier())
+    }
+
+    fn query_at(&self, _frontier: Option<&Frontier>, query: &Value, _observer: &Observer) -> Result<ProjectionPage> {
+        let Some(sq) = SharedQuery::try_from_value(query)? else {
+            return Err(NexusError::new(ErrorCode::Unsupported, "unsupported query"));
+        };
+        let items = match sq {
+            SharedQuery::Facts { subject, predicate } => self
+                .facts
+                .iter()
+                .filter(|f| subject.as_deref().map_or(true, |s| f.subject == s) && predicate.as_deref().map_or(true, |p| f.predicate == p))
+                .map(Fact::to_value)
+                .collect(),
+            SharedQuery::EntitiesOfType { entity_type } => self
+                .entities
+                .iter()
+                .filter(|(_, (et, _))| et == &entity_type)
+                .map(|(id, (et, avail))| Value::map([("id", id.as_str().into()), ("entity_type", et.as_str().into()), ("available", (*avail).into())]))
+                .collect(),
+            SharedQuery::EntityAvailable { entity_id } => self.entities.get(&entity_id).map(|(_, a)| vec![Value::map([("available", (*a).into())])]).unwrap_or_default(),
+            SharedQuery::EntityAttr { entity_id, key } => self.attrs.get(&(entity_id, key)).map(|v| vec![Value::map([("value", v.clone())])]).unwrap_or_default(),
+            SharedQuery::Relationship { from, to, dimension } => self.rels.get(&(from, to, dimension)).map(|v| vec![Value::map([("value", (*v).into())])]).unwrap_or_default(),
+            SharedQuery::ObserverKnows { observer_id, predicate } => {
+                let knows = self.beliefs.get(&(observer_id, predicate)).copied().unwrap_or(false);
+                vec![Value::map([("knows", knows.into())])]
+            }
+            SharedQuery::WorldFact { predicate, subject } => self
+                .facts
+                .iter()
+                .find(|f| f.predicate == predicate && subject.as_deref().map_or(true, |s| f.subject == s))
+                .map(|f| vec![Value::map([("value", f.value.clone())])])
+                .unwrap_or_default(),
+        };
+        Ok(ProjectionPage { frontier: self.frontier(), items })
+    }
+
+    fn read_events(&self, after: Cursor, limit: usize, observer: &Observer) -> Result<nexus::provider::EventPage> {
+        let mut events = Vec::new();
+        let mut next = after;
+        for e in self.events.iter().filter(|e| e.sequence > after).take(limit) {
+            next = e.sequence;
+            if observer.may_read(&e.visibility) {
+                events.push(e.clone());
+            }
+        }
+        Ok(nexus::provider::EventPage {
+            events,
+            next_cursor: next,
+            frontier: self.frontier(),
+        })
+    }
+
+    fn submit(&mut self, intent: &Intent) -> Result<Receipt> {
+        self.rev += 1;
+        let seq = (self.events.len() + 1) as u64;
+        self.events.push(Event {
+            event_id: format!("{}:ev:{seq}", self.id),
+            source: self.id.clone(),
+            sequence: seq,
+            tick: self.tick,
+            event_type: intent.action_type.clone(),
+            actor_id: intent.actor_ref.clone(),
+            subject_ids: vec![],
+            payload: intent.parameters.clone(),
+            cause_event_ids: vec![],
+            correlation_id: Some(intent.operation_id.clone()),
+            visibility: nexus::provider::PUBLIC_POLICY.into(),
+            schema_version: 1,
+        });
+        let mut r = Receipt::new(&intent.operation_id, Status::Completed);
+        r.authority_revision = Some(format!("r{}", self.rev));
+        self.receipts.insert(intent.operation_id.clone(), r.clone());
+        Ok(r)
+    }
+
+    fn status(&self, operation_id: &str) -> Result<Receipt> {
+        self.receipts.get(operation_id).cloned().ok_or_else(|| NexusError::new(ErrorCode::UnknownReference, "unknown op"))
+    }
+}
+
+impl Advance for ExternalWorld {
+    fn advance_to(&mut self, target: Tick, _budget: usize) -> Result<Frontier> {
+        if self.fail_on_tick == Some(target) {
+            return Err(NexusError::new(ErrorCode::PreconditionFailed, "simulated world failure"));
+        }
+        self.tick = target;
+        self.rev += 1;
+        Ok(self.frontier())
+    }
+}
+
+struct MockAgency {
+    provisional: BTreeMap<String, Vec<String>>,
+    committed: Vec<String>,
+    aborted: Vec<String>,
+    observed_events: Vec<String>,
+    outcomes: Vec<String>,
+}
+
+impl MockAgency {
+    fn new() -> Self {
+        MockAgency {
+            provisional: BTreeMap::new(),
+            committed: Vec::new(),
+            aborted: Vec::new(),
+            observed_events: Vec::new(),
+            outcomes: Vec::new(),
+        }
+    }
+}
+
+impl DecisionCollector for MockAgency {
+    fn collect_decisions(&mut self, tx_id: &str, tick: Tick, world: &dyn Provider, observer: &Observer, _budget: usize) -> Result<Vec<Intent>> {
+        // Query the external world purely through SharedQuery!
+        let page = world.query_at(None, &SharedQuery::Facts { subject: None, predicate: Some("open".into()) }.to_value(), observer)?;
+        self.provisional.insert(tx_id.into(), vec![format!("seen_{}_at_{tick}", page.items.len())]);
+        let intent = Intent {
+            operation_id: format!("op:{tx_id}"),
+            issuer_id: "agency:1".into(),
+            actor_ref: None,
+            action_type: "example:act".into(),
+            schema_version: 1,
+            effective_tick: Some(tick),
+            expected_revision: None,
+            execution_epoch: None,
+            parameters: Value::map([("facts_seen", (page.items.len() as i64).into())]),
+        };
+        Ok(vec![intent])
+    }
+
+    fn commit_decisions(&mut self, tx_id: &str) -> Result<()> {
+        if let Some(items) = self.provisional.remove(tx_id) {
+            self.committed.extend(items);
+        }
+        Ok(())
+    }
+
+    fn abort_decisions(&mut self, tx_id: &str) -> Result<()> {
+        if self.provisional.remove(tx_id).is_some() {
+            self.aborted.push(tx_id.into());
+        }
+        Ok(())
+    }
+
+    fn observe_events(&mut self, events: &[Event]) -> Result<()> {
+        self.observed_events.extend(events.iter().map(|e| e.event_type.clone()));
+        Ok(())
+    }
+
+    fn apply_outcome(&mut self, receipt: &Receipt) -> Result<()> {
+        self.outcomes.push(receipt.operation_id.clone());
+        Ok(())
+    }
+}
+
+struct MockNarrative {
+    epochs: usize,
+    seen_open: bool,
+    requests: Vec<Value>,
+}
+
+impl NarrativeRunner for MockNarrative {
+    fn run_epoch(&mut self, world: &dyn Provider, observer: &Observer, _budget: usize) -> Result<Value> {
+        self.epochs += 1;
+        let page = world.query_at(None, &SharedQuery::WorldFact { predicate: "open".into(), subject: Some("market:1".into()) }.to_value(), observer)?;
+        self.seen_open = page.items.first().and_then(|v| v.get("value")).and_then(Value::as_bool) == Some(true);
+        self.requests.push(Value::map([("kind", "narrative_request".into()), ("epoch", (self.epochs as i64).into())]));
+        Ok(Value::map([("epoch", (self.epochs as i64).into())]))
+    }
+
+    fn pending_requests(&self) -> Vec<Value> {
+        self.requests.clone()
+    }
+
+    fn submit_narrative_input(&mut self, _input_type: &str, _payload: Value) -> Result<Receipt> {
+        Ok(Receipt::new("nar:1", Status::Completed))
+    }
+}
+
+#[test]
+fn i01_i02_i07_i10_composition_runs_with_external_world_not_edict() {
+    let mut world = ExternalWorld::new("ext:world");
+    world.facts.push(Fact::new("market:1", "open", true.into(), 0, "r0", "ext:world"));
+    world.entities.insert("actor:1".into(), ("individual".into(), true));
+    world.attrs.insert(("market:1".into(), "open".into()), true.into());
+    world.rels.insert(("actor:1".into(), "actor:2".into(), "trust".into()), 5);
+    world.beliefs.insert(("actor:1".into(), "open".into()), true);
+
+    let slots = Slots {
+        clock: "host:clock".into(),
+        world: Some("ext:world".into()),
+        agency: Some("agency:1".into()),
+        narrative: Some("narrative:1".into()),
+        ..Slots::default()
+    };
+    let mut comp = Composition::new("sess:1", &slots, &[&world]).unwrap();
+    let mut agency = MockAgency::new();
+    let mut narrative = MockNarrative { epochs: 0, seen_open: false, requests: Vec::new() };
+    let obs = Observer::unrestricted("coord");
+
+    let rep = comp.step_tick(&mut world, Some(&mut agency), Some(&mut narrative), &obs, 1, 100).unwrap();
+    assert_eq!(rep.tick, 1);
+    assert_eq!(rep.submitted_receipts.len(), 1);
+    assert_eq!(agency.committed, vec!["seen_1_at_1"]);
+    assert!(agency.aborted.is_empty());
+    assert_eq!(agency.observed_events, vec!["example:act"]);
+    assert_eq!(agency.outcomes.len(), 1);
+    assert_eq!(narrative.epochs, 1);
+    assert!(narrative.seen_open);
+    assert_eq!(rep.narrative_requests.len(), 1);
+}
+
+#[test]
+fn i08_failed_world_tick_aborts_provisional_agency_decisions() {
+    let mut world = ExternalWorld::new("ext:world");
+    world.fail_on_tick = Some(2);
+    let slots = Slots { clock: "host:clock".into(), world: Some("ext:world".into()), agency: Some("agency:1".into()), ..Slots::default() };
+    let mut comp = Composition::new("sess:2", &slots, &[&world]).unwrap();
+    let mut agency = MockAgency::new();
+    let obs = Observer::unrestricted("coord");
+
+    assert!(comp.step_tick(&mut world, Some(&mut agency), None, &obs, 1, 100).is_ok());
+    assert_eq!(agency.committed.len(), 1);
+
+    let err = comp.step_tick(&mut world, Some(&mut agency), None, &obs, 2, 100).unwrap_err();
+    assert_eq!(err.code, ErrorCode::PreconditionFailed);
+    assert_eq!(agency.committed.len(), 1, "provisional decision must not commit on failed tick");
+    assert_eq!(agency.aborted.len(), 1, "provisional decision must be aborted on failed tick");
+}
+
+#[test]
+fn i05_auth001_auth005_ownership_rejects_overlap_and_non_owner_writes() {
+    let w1 = ExternalWorld::new("w1");
+    let w2 = ExternalWorld::new("w2");
+    let slots = Slots { clock: "host:clock".into(), world: Some("w1".into()), ..Slots::default() };
+    // w2 also claims world.entities -> overlap refused (I-05).
+    let err = Composition::new("sess:3", &slots, &[&w1, &w2]).err().expect("overlapping writers must be refused");
+    assert_eq!(err.code, ErrorCode::DuplicateConflict);
+
+    let mut w1 = ExternalWorld::new("w1");
+    let mut comp = Composition::new("sess:3", &slots, &[&w1]).unwrap();
+    let intent = Intent {
+        operation_id: "op:1".into(),
+        issuer_id: "intruder".into(),
+        actor_ref: None,
+        action_type: "example:act".into(),
+        schema_version: 1,
+        effective_tick: Some(1),
+        expected_revision: None,
+        execution_epoch: None,
+        parameters: Value::Map(BTreeMap::new()),
+    };
+    // Non-owner write refused (AUTH-001).
+    assert_eq!(comp.submit_as("intruder", family::FACTS, None, &mut w1, &intent).unwrap_err().code, ErrorCode::NotAuthorised);
+    // Owner write succeeds.
+    assert!(comp.submit_as("w1", family::FACTS, None, &mut w1, &intent).is_ok());
+
+    // Per-actor decision authority (AUTH-005): one active controller per actor.
+    comp.register_decision_controller("actor:1", "agency:1").unwrap();
+    assert_eq!(comp.register_decision_controller("actor:1", "host:1").unwrap_err().code, ErrorCode::DuplicateConflict);
+    // Different actor can have a different controller.
+    comp.register_decision_controller("actor:2", "host:1").unwrap();
+}
+
+#[test]
+fn handoff_and_narrative_intervention_messages_and_default_refusal() {
+    let handoff = HandoffRequest {
+        actor_id: "actor:1".into(),
+        operation_id: "op:9".into(),
+        from_executor: "abstract:1".into(),
+        to_executor: "host:godot".into(),
+        revoked_epoch: 1,
+        granted_epoch: 2,
+        checkpoint_version: 1,
+        checkpoint: Value::map([("progress", 50.into())]),
+        resource_claims: vec!["res:1".into()],
+    };
+    assert_eq!(HandoffRequest::from_value(&handoff.to_value()).unwrap(), handoff);
+
+    let req = NarrativeRequest {
+        request_id: "req:1".into(),
+        class: InterventionClass::RequestMotivation,
+        graph_id: "graph:inquiry".into(),
+        occurrence_id: "occ:1".into(),
+        role_id: Some("role:witness".into()),
+        actor_id: Some("actor:1".into()),
+        action_type: "example:share_report".into(),
+        parameters: Value::map([]),
+        expiry_tick: Some(10),
+        correlation_id: "corr:1".into(),
+    };
+    assert_eq!(NarrativeRequest::from_value(&req.to_value()).unwrap(), req);
+
+    let slots = Slots { clock: "host:clock".into(), world: Some("w1".into()), agency: Some("a1".into()), narrative: Some("n1".into()), ..Slots::default() };
+    let comp = Composition::new("sess:4", &slots, &[]).unwrap();
+    // Without a decision callback, RequestMotivation is refused by default (AUTH-004, Rule 3).
+    assert!(matches!(
+        comp.handle_narrative_request::<fn(&NarrativeRequest) -> InterventionDecision>(&req, None),
+        InterventionDecision::Refuse { .. }
+    ));
+    // With a host/decision callback, the callback decides.
+    let mut accept_all = |_r: &NarrativeRequest| InterventionDecision::Accept;
+    assert_eq!(comp.handle_narrative_request(&req, Some(&mut accept_all)), InterventionDecision::Accept);
+
+    // DirectExecution without registered execution authority is refused (AUTH-003).
+    let mut direct = req.clone();
+    direct.class = InterventionClass::DirectExecution;
+    assert_eq!(
+        comp.handle_narrative_request::<fn(&NarrativeRequest) -> InterventionDecision>(&direct, None),
+        InterventionDecision::Refuse { reason: "NO_EXECUTION_AUTHORITY".into() }
+    );
+}
