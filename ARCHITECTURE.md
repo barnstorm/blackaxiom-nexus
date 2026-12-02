@@ -292,7 +292,7 @@ its evidence, is in the task list: `tw project:blackaxiom +vision`.
 | Inference rules, routines and activities in SCRIBE | ANIMUS §8, addendum A4 | Inference rules are built and are part of the actor package, with no SCRIBE section or form. Routines and activities exist as run-time types only: the actor package has no section for them, so nothing can author them |
 | Hazards, access rules and space that does not depend on the provider | ANIMUS §6.4, §14.3 | Not built |
 | Adapters for each engine | NEXUS §12 | Not in NEXUS. Each engine implements NEXUS's `Provider` contract inside itself, and nothing outside tests uses those implementations. ANIMUS and OMEN read a world only through traits of their own (`WorldProvider`, `WorldView`), and EDICT's decision hook hands out EDICT's own state type, so a world that implements NEXUS's contract cannot be plugged into any of them. `blackaxiom-link` calls the engines directly |
-| The shared registry of signatures and types | NEXUS §15 | On `vision`, NEXUS has the vocabulary (`nexus::vocabulary`: fourteen kinds of symbol, one file format, reference checking). Nothing uses it yet. SCRIBE keeps two registries of its own and writes a four-kind file that nothing reads. NEXUS's package manifests lack the definition paths, hashes and engine sections §15 asks for |
+| The shared registry of signatures and types | NEXUS §15 | On `vision`, Phase 1 is complete: NEXUS has `nexus::vocabulary` (14 kinds, fixed `FieldType`, `builtin_vocabulary()` owning the 25 families and `public`), EDICT, ANIMUS and OMEN each publish `builtin_vocabulary()`, collect `references()` and check at load, and SCRIBE writes one `blackaxiom.symbols` v2 file for all 12+ kinds in both `export` and `bundle` and checks every enabled engine against it (warnings in drafts, AA-026; refused on export/bundle, AA-004). NEXUS's package manifests still lack the definition paths, hashes and engine sections §15 asks for |
 | Handing an activity between executors | NEXUS §13 | NEXUS has a lease manager with epochs, used by EDICT only. The transfer procedure and its message are not in NEXUS. ANIMUS keeps a second lease type, and `blackaxiom-link` drives the hand-over through it. Reservations are not handled |
 | The provider contract covering what a composition needs | NEXUS §6, §8, §12 | Eight operations (describe, frontier, query, read events, validate, submit, status, cancel). Advancing a part, checkpoint and restore, collecting decisions, delivering observations and outcomes, a narrative epoch and reservations exist only as capability names. A query has no shared shape: each part invents its own |
 | Who owns which state, registered and enforced | NEXUS §7, AUTH-001, AUTH-002 | On `vision`, NEXUS has the ownership map (`nexus::ownership`: shared family names, separate write, read, decision and execution authority, partitions, the reference profile). Nothing uses it yet. Each engine declares scopes prefixed with its own instance identifier, so an overlap can never be seen, and nothing refuses a change by a part that is not the owner |
@@ -333,17 +333,15 @@ package and kind:
   uses both to decide. ANIMUS addendum A3, A5.1 and A8 give them to the world. It also holds an unused relationship
   map and trust estimates with no path through the world.
 - Second copies of shared things (rule 2): ANIMUS's own lease beside NEXUS's; ANIMUS's and OMEN's own world-event
-  types beside NEXUS's `Event`; ORACLE's own message envelope; EDICT's two stores for one relationship; EDICT's
-  command names in four lists; capability names typed again as text in each engine.
+  types beside NEXUS's `Event`; ORACLE's own message envelope; EDICT's two stores for one relationship. (EDICT's
+  duplicate `DOMAIN_COMMANDS` list and repeated capability string literals in OMEN and SCRIBE were removed in Phase 1.)
 - Capabilities advertised with nothing behind them: ANIMUS and ORACLE accept any submitted intent, store a receipt
   and do nothing; OMEN advertises restore and has none; OMEN's state query ignores the observer.
 - `scribe export` writes the narrative only as `.cngb`: JSON inside a small envelope that only SCRIBE's own code
   decodes. SCRIBE §17 makes the readable package the baseline. `scribe bundle` does carry the graphs as readable
   JSON that OMEN loads by itself. The world package, in the bundle too, includes a list of EDICT commands
   (`setup`), and the bundle's `bindings` section is read only by `blackaxiom-link`. These fail the test in rule 1.
-- SCRIBE's symbol file covers four kinds of symbol (entity types, resources, event types, relationship kinds) out
-  of the twelve in the authoring guidance, and nothing reads it. References are checked against SCRIBE's own
-  sections and EDICT's private catalogue, not against exported schemas (NEXUS §15).
+
 - The READMEs of ANIMUS, OMEN and ORACLE claim full coverage of their specifications, and several test headers
   name requirements the tests do not check.
 - Parts of the content formats and the Rust have grown into what rule 3 warns against. None of it is to be extended
