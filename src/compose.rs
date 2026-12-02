@@ -7,7 +7,8 @@ use crate::contract::{Advance, DecisionCollector, InterventionClass, Interventio
 use crate::coordinator::{Barrier, Coordinator, CoordinatorLimits, TxDecision};
 use crate::error::{ErrorCode, NexusError, Result};
 use crate::id::{Cursor, Frontier, Tick};
-use crate::message::{Event, Intent, Receipt};
+use crate::contract::INPUT_RECORD_TASK_RESULT;
+use crate::message::{Event, Intent, Receipt, Status};
 use crate::ownership::{family, Authority, OwnershipMap, Slots};
 use crate::provider::{Observer, Provider};
 use crate::value::Value;
@@ -21,6 +22,9 @@ pub struct TickReport {
     pub world_events: Vec<Event>,
     pub narrative_epoch: Option<Value>,
     pub narrative_requests: Vec<Value>,
+    /// Narrative requests routed to the world this tick (`request_id`, `operation_id`, outcome), and the outcomes
+    /// of earlier requests delivered back to the narrative this tick.
+    pub routed_requests: Vec<Value>,
 }
 
 /// Drives barriers B0–B7 and enforces state ownership across contract-only providers.
@@ -29,6 +33,8 @@ pub struct Composition {
     pub ownership: OwnershipMap,
     world_cursor: Cursor,
     tx_counter: u64,
+    /// Narrative requests sent to the world and not yet answered (NEXUS §12.3): (request id, operation id, tick).
+    outstanding_requests: Vec<(String, String, Tick)>,
 }
 
 impl Composition {
@@ -52,6 +58,7 @@ impl Composition {
             ownership,
             world_cursor: 0,
             tx_counter: 0,
+            outstanding_requests: Vec::new(),
         })
     }
 
@@ -177,6 +184,32 @@ impl Composition {
             }
         }
 
+        // B4 (continued): outcomes of narrative requests the world has finished go back to the narrative as task
+        // results (NEXUS §12.3: terminal outcomes only after the owner commits them).
+        let mut delivered: Vec<Value> = Vec::new();
+        if narrative.is_some() {
+            let mut still_open = Vec::new();
+            let outstanding = std::mem::take(&mut self.outstanding_requests);
+            for (request_id, operation_id, _tick) in outstanding {
+                match world.status(&operation_id) {
+                    Ok(r) if r.status.is_terminal() => {
+                        let status = if r.status == Status::Completed { "completed" } else { "failed" };
+                        let payload = Value::map([
+                            ("request_id", request_id.as_str().into()),
+                            ("status", status.into()),
+                            ("result", Value::map([("code", r.code.map(|c| c.as_str().into()).unwrap_or(Value::Null)), ("message", r.message.as_str().into())])),
+                        ]);
+                        if let Some(nar) = narrative.as_deref_mut() {
+                            nar.submit_narrative_input(&format!("{operation_id}:result"), INPUT_RECORD_TASK_RESULT, payload)?;
+                        }
+                        delivered.push(Value::map([("request_id", request_id.as_str().into()), ("operation_id", operation_id.as_str().into()), ("status", r.status.as_str().into())]));
+                    }
+                    _ => still_open.push((request_id, operation_id, _tick)),
+                }
+            }
+            self.outstanding_requests = still_open;
+        }
+
         // B5: narrative epoch at committed frontier (never advances world time, I-10)
         self.coordinator.advance_barrier(Barrier::B5NarrativeEpoch)?;
         let tick_before_narrative = world.get_frontier("world")?.tick;
@@ -193,6 +226,35 @@ impl Composition {
         // B6: collect outgoing narrative requests
         self.coordinator.advance_barrier(Barrier::B6RouteNarrative)?;
         let narrative_requests = narrative.map(|n| n.pending_requests()).unwrap_or_default();
+        // Requests for the world go to the world through the contract, as intents under the registered action
+        // schema (NEXUS §12.3, §14): the narrative never changes world state itself.
+        let mut routed: Vec<Value> = Vec::new();
+        for r in &narrative_requests {
+            if r.get("target_adapter").and_then(Value::as_str) != Some("world") {
+                continue;
+            }
+            let request_id = r.get("request_id").and_then(Value::as_str).unwrap_or_default().to_string();
+            let operation_id = format!("{}:request:{}", self.coordinator.session_id, request_id);
+            let intent = Intent {
+                operation_id: operation_id.clone(),
+                issuer_id: format!("{}:narrative", self.coordinator.session_id),
+                actor_ref: r.get("actor_id").and_then(Value::as_str).map(str::to_string),
+                action_type: r.get("action_type").and_then(Value::as_str).unwrap_or_default().to_string(),
+                schema_version: 1,
+                effective_tick: Some(target_tick + 1),
+                expected_revision: None,
+                execution_epoch: None,
+                parameters: r.get("parameters").cloned().unwrap_or_else(|| Value::Map(std::collections::BTreeMap::new())),
+            };
+            let outcome = world.submit(&intent);
+            self.outstanding_requests.push((request_id.clone(), operation_id.clone(), target_tick));
+            routed.push(Value::map([
+                ("request_id", request_id.as_str().into()),
+                ("operation_id", operation_id.as_str().into()),
+                ("outcome", match &outcome { Ok(rec) => rec.status.as_str().into(), Err(e) => e.code.as_str().into() }),
+            ]));
+        }
+        routed.extend(delivered);
 
         // B7: publish
         self.coordinator.advance_barrier(Barrier::B7PublishHost)?;
@@ -204,6 +266,7 @@ impl Composition {
             world_events: event_page.events,
             narrative_epoch,
             narrative_requests,
+            routed_requests: routed,
         })
     }
 }

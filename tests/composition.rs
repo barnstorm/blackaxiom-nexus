@@ -25,6 +25,8 @@ struct ExternalWorld {
     events: Vec<Event>,
     receipts: BTreeMap<String, Receipt>,
     scopes: Vec<String>,
+    /// Action types submitted, in order: the agency's intents (B3) and the narrative's requests (B6).
+    submitted: Vec<String>,
 }
 
 impl ExternalWorld {
@@ -41,6 +43,7 @@ impl ExternalWorld {
             beliefs: BTreeMap::new(),
             events: Vec::new(),
             receipts: BTreeMap::new(),
+            submitted: Vec::new(),
             scopes: vec![family::ENTITIES.into(), family::FACTS.into(), family::HISTORY.into()],
         }
     }
@@ -135,6 +138,7 @@ impl Provider for ExternalWorld {
         });
         let mut r = Receipt::new(&intent.operation_id, Status::Completed);
         r.authority_revision = Some(format!("r{}", self.rev));
+        self.submitted.push(intent.action_type.clone());
         self.receipts.insert(intent.operation_id.clone(), r.clone());
         Ok(r)
     }
@@ -223,6 +227,8 @@ struct MockNarrative {
     epochs: usize,
     seen_open: bool,
     requests: Vec<Value>,
+    /// Inputs received, as (operation id, input type).
+    inputs: Vec<(String, String)>,
 }
 
 impl NarrativeRunner for MockNarrative {
@@ -230,7 +236,13 @@ impl NarrativeRunner for MockNarrative {
         self.epochs += 1;
         let page = world.query_at(None, &SharedQuery::WorldFact { predicate: "open".into(), subject: Some("market:1".into()) }.to_value(), observer)?;
         self.seen_open = page.items.first().and_then(|v| v.get("value")).and_then(Value::as_bool) == Some(true);
-        self.requests.push(Value::map([("kind", "narrative_request".into()), ("epoch", (self.epochs as i64).into())]));
+        // Each epoch asks the world for one action (NEXUS §12.3): the composition routes it, never the narrative.
+        self.requests.push(Value::map([
+            ("request_id", format!("req:{}", self.epochs).into()),
+            ("target_adapter", "world".into()),
+            ("action_type", "example:narrow".into()),
+            ("parameters", Value::Map(BTreeMap::new())),
+        ]));
         Ok(Value::map([("epoch", (self.epochs as i64).into())]))
     }
 
@@ -238,7 +250,8 @@ impl NarrativeRunner for MockNarrative {
         self.requests.clone()
     }
 
-    fn submit_narrative_input(&mut self, operation_id: &str, _input_type: &str, _payload: Value) -> Result<Receipt> {
+    fn submit_narrative_input(&mut self, operation_id: &str, input_type: &str, _payload: Value) -> Result<Receipt> {
+        self.inputs.push((operation_id.into(), input_type.into()));
         Ok(Receipt::new(operation_id, Status::Completed))
     }
 }
@@ -261,7 +274,7 @@ fn i01_i02_i07_i10_composition_runs_with_external_world_not_edict() {
     };
     let mut comp = Composition::new("sess:1", &slots, &[&world]).unwrap();
     let mut agency = MockAgency::new();
-    let mut narrative = MockNarrative { epochs: 0, seen_open: false, requests: Vec::new() };
+    let mut narrative = MockNarrative { epochs: 0, seen_open: false, requests: Vec::new(), inputs: Vec::new() };
     let obs = Observer::unrestricted("coord");
 
     let rep = comp.step_tick(&mut world, Some(&mut agency), Some(&mut narrative), &obs, 1, 100).unwrap();
@@ -274,6 +287,14 @@ fn i01_i02_i07_i10_composition_runs_with_external_world_not_edict() {
     assert_eq!(narrative.epochs, 1);
     assert!(narrative.seen_open);
     assert_eq!(rep.narrative_requests.len(), 1);
+    // B6: the narrative's request went to the world through the contract, after the agency's intents (B3).
+    assert_eq!(world.submitted, vec!["example:act".to_string(), "example:narrow".to_string()]);
+    assert_eq!(rep.routed_requests.len(), 1, "{:?}", rep.routed_requests);
+
+    // Next tick (B4): the world's receipt for that request goes back to the narrative as a task result.
+    let rep = comp.step_tick(&mut world, Some(&mut agency), Some(&mut narrative), &obs, 2, 100).unwrap();
+    assert_eq!(narrative.inputs.iter().map(|(op, kind)| (op.as_str(), kind.as_str())).collect::<Vec<_>>(), vec![("sess:1:request:req:1:result", nexus::contract::INPUT_RECORD_TASK_RESULT)]);
+    assert!(rep.routed_requests.iter().any(|r| r.get("request_id").and_then(Value::as_str) == Some("req:1") && r.get("status").and_then(Value::as_str) == Some("completed")), "{:?}", rep.routed_requests);
 }
 
 #[test]

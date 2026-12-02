@@ -37,6 +37,10 @@ pub trait DecisionCollector {
     fn apply_outcome(&mut self, receipt: &Receipt) -> Result<()>;
 }
 
+/// The input a narrative accepts for how a request ended. It is OMEN's own published name (`omen::InputType::
+/// RecordTaskResult`, in its vocabulary under omen:core); the composition sends it, so it is named here once.
+pub const INPUT_RECORD_TASK_RESULT: &str = "core:record_task_result";
+
 /// Narrative epoch evaluation and request routing (`narrative.epoch`, NEXUS §11, §12.3).
 pub trait NarrativeRunner {
     fn run_epoch(&mut self, world: &dyn Provider, observer: &Observer, budget: usize) -> Result<Value>;
