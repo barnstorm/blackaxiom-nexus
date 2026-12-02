@@ -41,7 +41,7 @@ pub trait DecisionCollector {
 pub trait NarrativeRunner {
     fn run_epoch(&mut self, world: &dyn Provider, observer: &Observer, budget: usize) -> Result<Value>;
     fn pending_requests(&self) -> Vec<Value>;
-    fn submit_narrative_input(&mut self, input_type: &str, payload: Value) -> Result<Receipt>;
+    fn submit_narrative_input(&mut self, operation_id: &str, input_type: &str, payload: Value) -> Result<Receipt>;
 }
 
 /// Resource reservation request (NEXUS §13, `reservation.acquire`).

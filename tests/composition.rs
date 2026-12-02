@@ -238,8 +238,8 @@ impl NarrativeRunner for MockNarrative {
         self.requests.clone()
     }
 
-    fn submit_narrative_input(&mut self, _input_type: &str, _payload: Value) -> Result<Receipt> {
-        Ok(Receipt::new("nar:1", Status::Completed))
+    fn submit_narrative_input(&mut self, operation_id: &str, _input_type: &str, _payload: Value) -> Result<Receipt> {
+        Ok(Receipt::new(operation_id, Status::Completed))
     }
 }
 
