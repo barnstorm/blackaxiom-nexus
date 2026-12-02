@@ -325,8 +325,9 @@ package and kind:
   types. A bundle may leave out the actors or the narrative, never the world, and no slot can be filled by the
   host's own code (NEXUS §1, ARC-005, ARC-007). It uses ORACLE only in its tests.
 - SCRIBE links `blackaxiom-link` (on `vision` it no longer links ORACLE: it reads the planner's verdict through
-  `animus::motivation::plan_verdict`). The settlement composition links SCRIBE and ORACLE, and the Godot host links the
-  settlement composition, so the host library contains the editor.
+  `animus::motivation::plan_verdict`). The settlement composition links ORACLE (its frozen candidate table, D4) and no
+  longer SCRIBE: it loads the narrative as the readable pack with OMEN alone. The Godot host links the settlement
+  composition and `blackaxiom-link`; the host library no longer contains the editor.
 - EDICT and ANIMUS both hold beliefs. `blackaxiom-link` copies the world's belief updates into the holder's actor,
   one way, and writes beliefs straight into ANIMUS when it promotes an actor or a host releases one. No ownership
   map is registered for a composition, for beliefs or anything else (NEXUS §7).
