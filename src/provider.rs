@@ -316,6 +316,17 @@ impl LeaseManager {
     pub fn current(&self, scope: &str) -> Option<&Lease> {
         self.leases.get(scope)
     }
+
+    /// Every lease, in scope order, as a checkpoint records them (NEXUS §18: lease epochs).
+    pub fn iter(&self) -> impl Iterator<Item = &Lease> {
+        self.leases.values()
+    }
+
+    /// Replaces every lease with those of a checkpoint. Nothing is validated against the live state: a
+    /// restore reconciles at the owner (NEXUS §18).
+    pub fn restore(&mut self, leases: Vec<Lease>) {
+        self.leases = leases.into_iter().map(|l| (l.scope.clone(), l)).collect();
+    }
 }
 
 #[derive(Default)]

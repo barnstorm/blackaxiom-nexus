@@ -316,3 +316,19 @@ fn nexus_owns_the_witnessed_observer_policy_as_one_name() {
     assert_eq!(w.owner, "nexus:core");
 }
 
+
+#[test]
+fn lease_manager_lists_and_restores_its_leases_for_a_checkpoint() {
+    // NEXUS 18: a coordinated checkpoint records lease epochs. The manager can be read whole and set whole.
+    let mut m = LeaseManager::new();
+    let a = m.grant("agent:1", "executor:default").unwrap();
+    let _b = m.grant("agent:2", "executor:embodied").unwrap();
+    let listed: Vec<_> = m.iter().map(|l| (l.scope.as_str(), l.holder.as_str(), l.epoch)).collect();
+    assert_eq!(listed, vec![("agent:1", "executor:default", 1), ("agent:2", "executor:embodied", 1)]);
+    let mut again = LeaseManager::new();
+    again.restore(m.iter().cloned().collect());
+    assert!(again.validate("agent:1", "executor:default", a.epoch).is_ok());
+    assert_eq!(again.transfer("agent:1", "executor:host").unwrap().epoch, 2, "the restored epoch fences the next grant");
+    assert!(again.iter().count() == 2);
+}
+
