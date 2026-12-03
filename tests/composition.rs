@@ -8,7 +8,7 @@ use nexus::provider::ProjectionPage;
 use nexus::{
     cap, Advance, Authority, Composition, ComponentCheckpoint, CoordinatedCheckpoint, Cursor, DecisionCollector, ErrorCode, Event, Fact, Frontier, HandoffRequest, Intent,
     InterventionClass, InterventionDecision, NarrativeRequest, NarrativeRunner, NexusError, Observer, Provider, Receipt, Result, Revision, ServiceDescriptor, SharedQuery, Slots,
-    Status, Tick, Value,
+    Status, Tick, TickReport, Value,
 };
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -34,6 +34,8 @@ struct ExternalWorld {
     queued: Vec<(Intent, u32)>,
     /// Action types submitted, in order: the agency's intents (B3) and the narrative's requests (B6).
     submitted: Vec<String>,
+    /// Every intent submitted, as it came.
+    intents: Vec<Intent>,
 }
 
 impl ExternalWorld {
@@ -54,6 +56,7 @@ impl ExternalWorld {
             queue_then_complete: false,
             completes_after: 1,
             queued: Vec::new(),
+            intents: Vec::new(),
             scopes: vec![family::ENTITIES.into(), family::FACTS.into(), family::HISTORY.into()],
         }
     }
@@ -163,6 +166,7 @@ impl Provider for ExternalWorld {
 
     fn submit(&mut self, intent: &Intent) -> Result<Receipt> {
         self.submitted.push(intent.action_type.clone());
+        self.intents.push(intent.clone());
         if self.queue_then_complete {
             let r = Receipt::new(&intent.operation_id, Status::Queued);
             self.receipts.insert(intent.operation_id.clone(), r.clone());
@@ -641,3 +645,137 @@ fn i17_a_receipt_owed_to_the_agency_survives_the_coordinator_checkpoint() {
 }
 
 
+
+// ------------------------------------------------------------------------------------------------------------- NEXUS 14
+
+/// A narrative that asks the world for an action, once for nobody in particular and once naming an actor.
+struct AskingNarrative {
+    requests: Vec<Value>,
+    inputs: Vec<(String, String, Value)>,
+}
+
+impl NarrativeRunner for AskingNarrative {
+    fn run_epoch(&mut self, _world: &dyn Provider, _observer: &Observer, _budget: usize) -> Result<Value> {
+        Ok(Value::Null)
+    }
+    fn pending_requests(&self) -> Vec<Value> {
+        self.requests.clone()
+    }
+    fn submit_narrative_input(&mut self, operation_id: &str, input_type: &str, payload: Value) -> Result<Receipt> {
+        self.inputs.push((operation_id.into(), input_type.into(), payload));
+        Ok(Receipt::new(operation_id, Status::Completed))
+    }
+}
+
+/// An agency that answers the narrative's requests as told, by request id; anything else is refused.
+struct AnsweringAgency {
+    answers: BTreeMap<String, InterventionDecision>,
+    asked: Vec<String>,
+}
+
+impl DecisionCollector for AnsweringAgency {
+    fn collect_decisions(&mut self, _tx_id: &str, _tick: Tick, _world: &dyn Provider, _observer: &Observer, _budget: usize) -> Result<Vec<Intent>> {
+        Ok(Vec::new())
+    }
+    fn commit_decisions(&mut self, _tx_id: &str) -> Result<()> {
+        Ok(())
+    }
+    fn abort_decisions(&mut self, _tx_id: &str) -> Result<()> {
+        Ok(())
+    }
+    fn observe_events(&mut self, _events: &[Event]) -> Result<()> {
+        Ok(())
+    }
+    fn apply_outcome(&mut self, _receipt: &Receipt) -> Result<()> {
+        Ok(())
+    }
+    fn narrative_request(&mut self, req: &NarrativeRequest) -> Result<InterventionDecision> {
+        self.asked.push(req.request_id.clone());
+        Ok(self.answers.get(&req.request_id).cloned().unwrap_or(InterventionDecision::Refuse { reason: "NO_DECISION_HANDLER".into() }))
+    }
+}
+
+fn two_requests() -> Vec<Value> {
+    vec![
+        Value::map([("request_id", "req:open".into()), ("target_adapter", "world".into()), ("action_type", "example:narrow".into()), ("parameters", Value::Map(BTreeMap::new()))]),
+        Value::map([("request_id", "req:actor".into()), ("target_adapter", "world".into()), ("action_type", "example:deliver".into()), ("actor_id", "actor:1".into()), ("parameters", Value::Map(BTreeMap::new()))]),
+    ]
+}
+
+fn routing(report: &TickReport, request_id: &str) -> Value {
+    report.routed_requests.iter().find(|r| r.get("request_id").and_then(Value::as_str) == Some(request_id)).map(|r| r.get("outcome").cloned().unwrap_or(Value::Null)).unwrap_or(Value::Null)
+}
+
+#[test]
+fn auth003_auth004_a_narrative_request_naming_an_actor_reaches_the_world_only_when_the_actor_accepts() {
+    // NEXUS 14, AUTH-003, AUTH-004: a narrative request is not an agent's decision. A request that names no one
+    // is an opportunity the world may take up; one that names an actor is a motivation request the actor's
+    // decision authority accepts or refuses (rule 3: a message with a fixed default, refusal), and the world
+    // sees it only on acceptance; on refusal the narrative is told; on defer it is asked again next tick. Only
+    // a graph registered as the actor's execution authority sends a request straight to the world.
+    let slots = Slots { clock: "host:clock".into(), world: Some("ext:world".into()), agency: Some("agency:1".into()), narrative: Some("narrative:1".into()), ..Slots::default() };
+    let obs = Observer::unrestricted("coord");
+
+    // Refused: the world gets the open request and not the actor's; the narrative is told why.
+    let mut world = ExternalWorld::new("ext:world");
+    let mut comp = Composition::new("sess:1", &slots, &[&world]).unwrap();
+    let mut agency = AnsweringAgency { answers: BTreeMap::new(), asked: Vec::new() };
+    let mut narrative = AskingNarrative { requests: two_requests(), inputs: Vec::new() };
+    let rep = comp.step_tick(&mut world, Some(&mut agency), Some(&mut narrative), &obs, 1, 100).unwrap();
+    assert_eq!(agency.asked, vec!["req:actor".to_string()], "only the request naming an actor is asked");
+    assert_eq!(world.submitted, vec!["example:narrow".to_string()], "the refused request never reaches the world");
+    assert_eq!(routing(&rep, "req:open"), "completed".into());
+    assert_eq!(routing(&rep, "req:actor"), "refused:NO_DECISION_HANDLER".into());
+    let told = narrative.inputs.iter().find(|(op, _, _)| op == "sess:1:request:req:actor:result").expect("the narrative is told the outcome");
+    assert_eq!(told.1, "core:record_task_result");
+    assert_eq!(told.2.get("status").and_then(Value::as_str), Some("failed"));
+    assert_eq!(told.2.get("result").and_then(|r| r.get("code")).and_then(Value::as_str), Some("NO_DECISION_HANDLER"));
+
+    // Accepted: the world gets it under the actor's reference, from the narrative's issuer.
+    let mut world = ExternalWorld::new("ext:world");
+    let mut comp = Composition::new("sess:2", &slots, &[&world]).unwrap();
+    let mut agency = AnsweringAgency { answers: BTreeMap::from([("req:actor".to_string(), InterventionDecision::Accept)]), asked: Vec::new() };
+    let mut narrative = AskingNarrative { requests: two_requests(), inputs: Vec::new() };
+    let rep = comp.step_tick(&mut world, Some(&mut agency), Some(&mut narrative), &obs, 1, 100).unwrap();
+    assert_eq!(world.submitted, vec!["example:narrow".to_string(), "example:deliver".to_string()]);
+    let deliver = world.intents.iter().find(|i| i.action_type == "example:deliver").expect("submitted");
+    assert_eq!((deliver.actor_ref.as_deref(), deliver.issuer_id.as_str()), (Some("actor:1"), "sess:2:narrative"));
+    assert_eq!(routing(&rep, "req:actor"), "completed".into());
+    assert!(narrative.inputs.is_empty(), "nothing to tell yet: the final receipt comes at a later B4");
+
+    // Deferred: asked, not sent, not told; it will be asked again.
+    let mut world = ExternalWorld::new("ext:world");
+    let mut comp = Composition::new("sess:3", &slots, &[&world]).unwrap();
+    let mut agency = AnsweringAgency { answers: BTreeMap::from([("req:actor".to_string(), InterventionDecision::Defer)]), asked: Vec::new() };
+    let mut narrative = AskingNarrative { requests: two_requests(), inputs: Vec::new() };
+    let rep = comp.step_tick(&mut world, Some(&mut agency), Some(&mut narrative), &obs, 1, 100).unwrap();
+    assert_eq!(agency.asked, vec!["req:actor".to_string()]);
+    assert_eq!(world.submitted, vec!["example:narrow".to_string()]);
+    assert_eq!(routing(&rep, "req:actor"), "deferred".into());
+    assert!(narrative.inputs.is_empty());
+
+    // No agency to ask: refused, and the narrative is told.
+    let mut world = ExternalWorld::new("ext:world");
+    let mut comp = Composition::new("sess:4", &slots, &[&world]).unwrap();
+    let mut narrative = AskingNarrative { requests: two_requests(), inputs: Vec::new() };
+    let rep = comp.step_tick(&mut world, None, Some(&mut narrative), &obs, 1, 100).unwrap();
+    assert_eq!(world.submitted, vec!["example:narrow".to_string()]);
+    assert_eq!(routing(&rep, "req:actor"), "refused:NO_DECISION_HANDLER".into());
+    assert_eq!(narrative.inputs.len(), 1);
+
+    // A graph registered as the actor's execution authority sends its request straight through (NEXUS 14: direct
+    // execution requires assigned authority).
+    let mut world = ExternalWorld::new("ext:world");
+    let mut comp = Composition::new("sess:5", &slots, &[&world]).unwrap();
+    comp.ownership.register(family::DECISIONS, Authority::Execution, "graph:1", Some("actor:1")).unwrap();
+    let mut agency = AnsweringAgency { answers: BTreeMap::new(), asked: Vec::new() };
+    let mut with_graph = two_requests();
+    if let Value::Map(m) = &mut with_graph[1] {
+        m.insert("graph_id".into(), "graph:1".into());
+    }
+    let mut narrative = AskingNarrative { requests: with_graph, inputs: Vec::new() };
+    let rep = comp.step_tick(&mut world, Some(&mut agency), Some(&mut narrative), &obs, 1, 100).unwrap();
+    assert!(agency.asked.is_empty(), "nobody is asked: the graph holds the actor's execution authority");
+    assert_eq!(world.submitted, vec!["example:narrow".to_string(), "example:deliver".to_string()]);
+    assert_eq!(routing(&rep, "req:actor"), "completed".into());
+}

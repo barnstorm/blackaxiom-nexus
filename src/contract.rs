@@ -35,6 +35,12 @@ pub trait DecisionCollector {
     fn observe_events(&mut self, events: &[Event]) -> Result<()>;
     /// Delivers a terminal or progress receipt for a submitted intent.
     fn apply_outcome(&mut self, receipt: &Receipt) -> Result<()>;
+    /// A narrative request addressed to an actor (NEXUS §14: a motivation request; AUTH-003, AUTH-004). The
+    /// actor's decision authority accepts, refuses or defers; nothing is sent until it accepts. The default
+    /// refuses (rule 3: a fixed default, no handler means nobody takes it up).
+    fn narrative_request(&mut self, _req: &NarrativeRequest) -> Result<InterventionDecision> {
+        Ok(InterventionDecision::Refuse { reason: "NO_DECISION_HANDLER".into() })
+    }
 }
 
 /// The input a narrative accepts for how a request ended. It is OMEN's own published name (`omen::InputType::

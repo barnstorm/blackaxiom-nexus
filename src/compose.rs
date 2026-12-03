@@ -365,7 +365,7 @@ impl Composition {
 
         // B6: collect outgoing narrative requests
         self.coordinator.advance_barrier(Barrier::B6RouteNarrative)?;
-        let narrative_requests = narrative.map(|n| n.pending_requests()).unwrap_or_default();
+        let narrative_requests = narrative.as_deref().map(|n| n.pending_requests()).unwrap_or_default();
         // Requests for the world go to the world through the contract, as intents under the registered action
         // schema (NEXUS §12.3, §14): the narrative never changes world state itself.
         let mut routed: Vec<Value> = Vec::new();
@@ -375,6 +375,57 @@ impl Composition {
             }
             let request_id = r.get("request_id").and_then(Value::as_str).unwrap_or_default().to_string();
             let operation_id = format!("{}:request:{}", self.coordinator.session_id, request_id);
+            let actor = r.get("actor_id").and_then(Value::as_str).map(str::to_string);
+            let graph_id = r.get("graph_id").and_then(Value::as_str).unwrap_or_default().to_string();
+            // NEXUS §14 (AUTH-003, AUTH-004): a request that names an actor is the narrative asking, not deciding.
+            // It is a motivation request put to the actor's decision authority, which accepts, refuses or defers
+            // (rule 3: a message with a fixed default, refusal); the world sees it only on acceptance. Only a graph
+            // registered as that actor's execution authority sends a request straight through; a request naming
+            // no one is an opportunity the world may take up.
+            let class = match &actor {
+                Some(a) if self.ownership.authorise(family::DECISIONS, Authority::Execution, &graph_id, Some(a)).is_err() => InterventionClass::RequestMotivation,
+                Some(_) => InterventionClass::DirectExecution,
+                None => InterventionClass::EstablishOpportunity,
+            };
+            if class == InterventionClass::RequestMotivation {
+                let text = |k: &str| r.get(k).and_then(Value::as_str).map(str::to_string);
+                let req = NarrativeRequest {
+                    request_id: request_id.clone(),
+                    class,
+                    graph_id: graph_id.clone(),
+                    occurrence_id: text("occurrence_id").unwrap_or_default(),
+                    role_id: text("role_id"),
+                    actor_id: actor.clone(),
+                    action_type: r.get("action_type").and_then(Value::as_str).unwrap_or_default().to_string(),
+                    parameters: r.get("parameters").cloned().unwrap_or_else(|| Value::Map(std::collections::BTreeMap::new())),
+                    expiry_tick: r.get("deadline_tick").and_then(Value::as_int),
+                    correlation_id: text("correlation_id").unwrap_or_default(),
+                };
+                let decision = match agency.as_deref_mut() {
+                    Some(ag) => ag.narrative_request(&req)?,
+                    None => InterventionDecision::Refuse { reason: "NO_DECISION_HANDLER".into() },
+                };
+                let outcome = match decision {
+                    InterventionDecision::Accept => None,
+                    InterventionDecision::Defer => Some("deferred".to_string()),
+                    InterventionDecision::Refuse { reason } => {
+                        // The narrative is told its request failed, and why, as a task result (NEXUS §12.3).
+                        let payload = Value::map([
+                            ("request_id", request_id.as_str().into()),
+                            ("status", "failed".into()),
+                            ("result", Value::map([("code", reason.as_str().into()), ("message", format!("refused by the actor's decision authority: {reason}").into())])),
+                        ]);
+                        if let Some(nar) = narrative.as_deref_mut() {
+                            nar.submit_narrative_input(&format!("{operation_id}:result"), INPUT_RECORD_TASK_RESULT, payload)?;
+                        }
+                        Some(format!("refused:{reason}"))
+                    }
+                };
+                if let Some(outcome) = outcome {
+                    routed.push(Value::map([("request_id", request_id.as_str().into()), ("operation_id", operation_id.as_str().into()), ("outcome", outcome.into())]));
+                    continue;
+                }
+            }
             let intent = Intent {
                 operation_id: operation_id.clone(),
                 issuer_id: format!("{}:narrative", self.coordinator.session_id),
