@@ -1,4 +1,4 @@
-//! Contract-only composition over NEXUS traits (NEXUS §7, §11, §14, I-01, I-02, I-05, I-07..I-10, AUTH-001..AUTH-005).
+//! Contract-only composition over NEXUS traits (NEXUS §7, §9, §11, §12.2, §14, I-01, I-02, I-05, I-07..I-10, AUTH-001..AUTH-005).
 //!
 //! This module links NO engine crate. Any slot (world, agency, narrative, host) can be filled by a
 //! BlackAxiom engine or by external/host code implementing `Provider` and the optional contract traits.
@@ -12,13 +12,18 @@ use crate::message::{Event, Intent, Receipt, Status};
 use crate::ownership::{family, Authority, OwnershipMap, Slots};
 use crate::provider::{Observer, Provider};
 use crate::value::Value;
+use std::collections::BTreeSet;
 
 /// Result of one coordinated tick across whichever slots are present.
 #[derive(Clone, Debug)]
 pub struct TickReport {
     pub tick: Tick,
     pub world_frontier: Option<Frontier>,
+    /// The receipts the world gave at B3 for the intents submitted this tick.
     pub submitted_receipts: Vec<Receipt>,
+    /// The final receipts delivered to the agency at B4 for intents the world queued at B3 (NEXUS §9, §12.2):
+    /// the outcomes the world committed since, this tick's and earlier ones'.
+    pub final_receipts: Vec<Receipt>,
     pub world_events: Vec<Event>,
     pub narrative_epoch: Option<Value>,
     pub narrative_requests: Vec<Value>,
@@ -35,6 +40,9 @@ pub struct Composition {
     tx_counter: u64,
     /// Narrative requests sent to the world and not yet answered (NEXUS §12.3): (request id, operation id, tick).
     outstanding_requests: Vec<(String, String, Tick)>,
+    /// Operation ids submitted at B3 whose receipt was not terminal: the world queued them, and the agency is owed
+    /// the final receipt once the world commits it (NEXUS §9, §12.2). Read again at each B4.
+    pending_outcomes: Vec<String>,
 }
 
 impl Composition {
@@ -59,6 +67,7 @@ impl Composition {
             world_cursor: 0,
             tx_counter: 0,
             outstanding_requests: Vec::new(),
+            pending_outcomes: Vec::new(),
         })
     }
 
@@ -106,8 +115,10 @@ impl Composition {
     /// - B1: world pre-decision boundary.
     /// - B2: collect decisions from `agency` (if present) against an immutable read-only world view.
     /// - B3: submit collected intents and advance the world; if advancing fails, abort provisional
-    ///   agency decisions (I-08) and return the error; otherwise commit them (I-07).
-    /// - B4: read committed world events since the last cursor and deliver them to `agency`.
+    ///   agency decisions (I-08) and return the error; otherwise commit them (I-07) and apply the receipts;
+    ///   an intent the world only queued is owed its final receipt.
+    /// - B4: read committed world events since the last cursor and deliver them to `agency`; deliver the final
+    ///   receipt of each intent the world has finished since; return the outcomes of finished narrative requests.
     /// - B5: run `narrative` epoch (if present) against the committed world frontier (I-10: does not advance world time).
     /// - B6: collect outgoing narrative requests.
     /// - B7: publish tick report.
@@ -163,6 +174,9 @@ impl Composition {
                         ag.apply_outcome(r)?;
                     }
                 }
+                // A receipt that is not terminal is progress, not the outcome (NEXUS §9): a world that resolves
+                // intents inside its tick answers `queued`, and the final receipt is read at the next B4.
+                self.pending_outcomes.extend(submitted_receipts.iter().filter(|r| !r.status.is_terminal()).map(|r| r.operation_id.clone()));
                 f
             }
             Err(e) => {
@@ -182,6 +196,32 @@ impl Composition {
             if !event_page.events.is_empty() {
                 ag.observe_events(&event_page.events)?;
             }
+        }
+
+        // B4 (continued): the final receipt of an intent the world queued at B3 (this tick's or an earlier one)
+        // goes to the agency as its outcome (NEXUS §9, §12.2). One still not terminal, or one the world cannot
+        // say, stays owed (NEXUS §9: the operation is reconciled, never issued again). Only what the agency
+        // accepted leaves the list.
+        let mut final_receipts: Vec<Receipt> = Vec::new();
+        if let Some(ag) = agency.as_deref_mut() {
+            let pending = std::mem::take(&mut self.pending_outcomes);
+            let mut outcome: Result<()> = Ok(());
+            for op in &pending {
+                let r = match world.status(op) {
+                    Ok(r) if r.status.is_terminal() => r,
+                    _ => continue,
+                };
+                match ag.apply_outcome(&r) {
+                    Ok(()) => final_receipts.push(r),
+                    Err(e) => {
+                        outcome = Err(e);
+                        break;
+                    }
+                }
+            }
+            let delivered: BTreeSet<&str> = final_receipts.iter().map(|r| r.operation_id.as_str()).collect();
+            self.pending_outcomes = pending.into_iter().filter(|op| !delivered.contains(op.as_str())).collect();
+            outcome?;
         }
 
         // B4 (continued): outcomes of narrative requests the world has finished go back to the narrative as task
@@ -263,6 +303,7 @@ impl Composition {
             tick: target_tick,
             world_frontier: Some(world_frontier),
             submitted_receipts,
+            final_receipts,
             world_events: event_page.events,
             narrative_epoch,
             narrative_requests,

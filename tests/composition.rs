@@ -1,4 +1,4 @@
-//! Contract-only composition tests (NEXUS §7, §8, §11, §13, §14; I-01, I-02, I-05, I-07, I-08, I-10; AUTH-001..AUTH-005).
+//! Contract-only composition tests (NEXUS §7, §8, §9, §11, §13, §14; I-01, I-02, I-05, I-07, I-08, I-10; AUTH-001..AUTH-005).
 //!
 //! Uses a small reference world written in this test — NOT EDICT — proving NEXUS composes
 //! any provider implementing `Provider` and the optional contract traits with no engine crates linked.
@@ -12,6 +12,7 @@ use nexus::{
 use std::collections::{BTreeMap, BTreeSet};
 
 /// A minimal external world provider (NOT EDICT) for I-02.
+#[derive(Clone)]
 struct ExternalWorld {
     id: String,
     tick: Tick,
@@ -25,6 +26,11 @@ struct ExternalWorld {
     events: Vec<Event>,
     receipts: BTreeMap<String, Receipt>,
     scopes: Vec<String>,
+    /// Answer `queued` at submit and complete the operation, with its event, after `completes_after` of the
+    /// world's advances: how a world that resolves intents inside its tick behaves (EDICT's `submit_command`).
+    queue_then_complete: bool,
+    completes_after: u32,
+    queued: Vec<(Intent, u32)>,
     /// Action types submitted, in order: the agency's intents (B3) and the narrative's requests (B6).
     submitted: Vec<String>,
 }
@@ -44,6 +50,9 @@ impl ExternalWorld {
             events: Vec::new(),
             receipts: BTreeMap::new(),
             submitted: Vec::new(),
+            queue_then_complete: false,
+            completes_after: 1,
+            queued: Vec::new(),
             scopes: vec![family::ENTITIES.into(), family::FACTS.into(), family::HISTORY.into()],
         }
     }
@@ -54,6 +63,31 @@ impl ExternalWorld {
             cursor: self.events.len() as u64,
             tick: self.tick,
         }
+    }
+
+    /// Commits an intent: its event in the journal and its final receipt.
+    fn commit(&mut self, intent: &Intent) -> Receipt {
+        self.rev += 1;
+        let seq = (self.events.len() + 1) as u64;
+        self.events.push(Event {
+            event_id: format!("{}:ev:{seq}", self.id),
+            source: self.id.clone(),
+            sequence: seq,
+            tick: self.tick,
+            event_type: intent.action_type.clone(),
+            actor_id: intent.actor_ref.clone(),
+            subject_ids: vec![],
+            payload: intent.parameters.clone(),
+            cause_event_ids: vec![],
+            correlation_id: Some(intent.operation_id.clone()),
+            visibility: nexus::provider::PUBLIC_POLICY.into(),
+            schema_version: 1,
+        });
+        let mut r = Receipt::new(&intent.operation_id, Status::Completed);
+        r.authority_revision = Some(format!("r{}", self.rev));
+        r.event_refs = vec![format!("{}:ev:{seq}", self.id)];
+        self.receipts.insert(intent.operation_id.clone(), r.clone());
+        r
     }
 }
 
@@ -120,27 +154,14 @@ impl Provider for ExternalWorld {
     }
 
     fn submit(&mut self, intent: &Intent) -> Result<Receipt> {
-        self.rev += 1;
-        let seq = (self.events.len() + 1) as u64;
-        self.events.push(Event {
-            event_id: format!("{}:ev:{seq}", self.id),
-            source: self.id.clone(),
-            sequence: seq,
-            tick: self.tick,
-            event_type: intent.action_type.clone(),
-            actor_id: intent.actor_ref.clone(),
-            subject_ids: vec![],
-            payload: intent.parameters.clone(),
-            cause_event_ids: vec![],
-            correlation_id: Some(intent.operation_id.clone()),
-            visibility: nexus::provider::PUBLIC_POLICY.into(),
-            schema_version: 1,
-        });
-        let mut r = Receipt::new(&intent.operation_id, Status::Completed);
-        r.authority_revision = Some(format!("r{}", self.rev));
         self.submitted.push(intent.action_type.clone());
-        self.receipts.insert(intent.operation_id.clone(), r.clone());
-        Ok(r)
+        if self.queue_then_complete {
+            let r = Receipt::new(&intent.operation_id, Status::Queued);
+            self.receipts.insert(intent.operation_id.clone(), r.clone());
+            self.queued.push((intent.clone(), self.completes_after.max(1)));
+            return Ok(r);
+        }
+        Ok(self.commit(intent))
     }
 
     fn status(&self, operation_id: &str) -> Result<Receipt> {
@@ -155,6 +176,13 @@ impl Advance for ExternalWorld {
         }
         self.tick = target;
         self.rev += 1;
+        for (intent, remaining) in std::mem::take(&mut self.queued) {
+            if remaining > 1 {
+                self.queued.push((intent, remaining - 1));
+            } else {
+                self.commit(&intent);
+            }
+        }
         Ok(self.frontier())
     }
 }
@@ -164,7 +192,8 @@ struct MockAgency {
     committed: Vec<String>,
     aborted: Vec<String>,
     observed_events: Vec<String>,
-    outcomes: Vec<String>,
+    /// Every receipt applied as an outcome, in order: (operation id, status).
+    outcomes: Vec<(String, Status)>,
 }
 
 impl MockAgency {
@@ -218,7 +247,7 @@ impl DecisionCollector for MockAgency {
     }
 
     fn apply_outcome(&mut self, receipt: &Receipt) -> Result<()> {
-        self.outcomes.push(receipt.operation_id.clone());
+        self.outcomes.push((receipt.operation_id.clone(), receipt.status));
         Ok(())
     }
 }
@@ -397,3 +426,60 @@ fn handoff_and_narrative_intervention_messages_and_default_refusal() {
         InterventionDecision::Refuse { reason: "NO_EXECUTION_AUTHORITY".into() }
     );
 }
+
+#[test]
+fn final_receipt_of_an_intent_the_world_queues_reaches_the_agency_at_the_next_b4() {
+    let slots = Slots { clock: "host:clock".into(), world: Some("ext:world".into()), agency: Some("agency:1".into()), ..Slots::default() };
+    let obs = Observer::unrestricted("coord");
+
+    // A world that resolves an intent in the tick it was submitted (EDICT's shape): the B3 receipt is progress,
+    // and the B4 that follows it delivers the final receipt with the tick's events (NEXUS §9, §12.2, I-07).
+    let mut world = ExternalWorld::new("ext:world");
+    world.queue_then_complete = true;
+    let mut comp = Composition::new("sess:q", &slots, &[&world]).unwrap();
+    let mut agency = MockAgency::new();
+    for tick in 1..=2 {
+        let rep = comp.step_tick(&mut world, Some(&mut agency), None, &obs, tick, 100).unwrap();
+        let op = format!("op:sess:q:tx:{tick}");
+        assert_eq!(rep.submitted_receipts.iter().map(|r| r.status).collect::<Vec<_>>(), vec![Status::Queued], "tick {tick}: queued at B3");
+        assert_eq!(rep.final_receipts.iter().map(|r| (r.operation_id.as_str(), r.status)).collect::<Vec<_>>(), vec![(op.as_str(), Status::Completed)], "tick {tick}: final at B4");
+    }
+    assert_eq!(
+        agency.outcomes,
+        vec![
+            ("op:sess:q:tx:1".to_string(), Status::Queued),
+            ("op:sess:q:tx:1".to_string(), Status::Completed),
+            ("op:sess:q:tx:2".to_string(), Status::Queued),
+            ("op:sess:q:tx:2".to_string(), Status::Completed),
+        ],
+        "each receipt is applied exactly once: progress at B3, outcome at the B4 that follows"
+    );
+    assert_eq!(agency.observed_events, vec!["example:act", "example:act"]);
+
+    // A world that completes an intent one advance later: at the first B4 the receipt is still not terminal, so
+    // the operation stays owed (NEXUS §9: reconciled, never issued again) until a later B4 delivers it.
+    let mut slow = ExternalWorld::new("ext:world");
+    slow.queue_then_complete = true;
+    slow.completes_after = 2;
+    let mut comp = Composition::new("sess:slow", &slots, &[&slow]).unwrap();
+    let mut agency = MockAgency::new();
+    let rep = comp.step_tick(&mut slow, Some(&mut agency), None, &obs, 1, 100).unwrap();
+    assert_eq!(rep.submitted_receipts[0].status, Status::Queued);
+    assert!(rep.final_receipts.is_empty(), "still queued after the world's advance: nothing to deliver yet");
+    assert_eq!(slow.status("op:sess:slow:tx:1").unwrap().status, Status::Queued);
+    let rep = comp.step_tick(&mut slow, Some(&mut agency), None, &obs, 2, 100).unwrap();
+    assert_eq!(rep.final_receipts.iter().map(|r| r.operation_id.as_str()).collect::<Vec<_>>(), vec!["op:sess:slow:tx:1"], "delivered at the next tick's B4");
+    let rep = comp.step_tick(&mut slow, Some(&mut agency), None, &obs, 3, 100).unwrap();
+    assert_eq!(rep.final_receipts.iter().map(|r| r.operation_id.as_str()).collect::<Vec<_>>(), vec!["op:sess:slow:tx:2"]);
+    assert_eq!(
+        agency.outcomes.iter().map(|(op, st)| (op.as_str(), *st)).collect::<Vec<_>>(),
+        vec![
+            ("op:sess:slow:tx:1", Status::Queued),
+            ("op:sess:slow:tx:2", Status::Queued),
+            ("op:sess:slow:tx:1", Status::Completed),
+            ("op:sess:slow:tx:3", Status::Queued),
+            ("op:sess:slow:tx:2", Status::Completed),
+        ]
+    );
+}
+
