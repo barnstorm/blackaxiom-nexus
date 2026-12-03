@@ -9,6 +9,11 @@ use std::collections::{BTreeMap, BTreeSet};
 /// The built-in observer policy meaning every observer may read the record.
 pub const PUBLIC_POLICY: &str = "public";
 
+/// The observer policy of an event only those present saw (NEXUS §8, §10). Its payload lists them under
+/// `witnesses`, as the ids the observer token carries. The provider filters by [`event_readable`] before an
+/// event leaves it; a consumer holding several actors' scopes applies the same rule per actor (I-06).
+pub const WITNESSED: &str = "witnessed";
+
 pub mod cap {
     pub const STATE_QUERY: &str = "state.query";
     pub const HISTORY_READ: &str = "history.read";
@@ -151,6 +156,13 @@ impl Observer {
     pub fn may_read(&self, policy: &str) -> bool {
         self.unrestricted || policy == PUBLIC_POLICY || self.policies.contains(policy)
     }
+}
+
+/// Whether `observer` may read `event`: by its visibility policy, or, for a witnessed event, by having been
+/// there. The one rule every provider and consumer applies (NEXUS §8: scoped reads through the observer token).
+pub fn event_readable(event: &Event, observer: &Observer) -> bool {
+    observer.may_read(&event.visibility)
+        || (event.visibility == WITNESSED && event.witnesses().iter().any(|w| w == &observer.id))
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]

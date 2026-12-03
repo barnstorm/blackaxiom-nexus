@@ -275,7 +275,7 @@ fn nexus_builtin_vocabulary_owns_the_25_families_and_public_policy() {
     }
     let pub_pol = v.get(SymbolKind::ObserverPolicy, nexus::provider::PUBLIC_POLICY).expect("public policy present");
     assert_eq!(pub_pol.owner, OWNER);
-    assert_eq!(v.len(), nexus::ownership::family::ALL.len() + 1);
+    assert_eq!(v.len(), nexus::ownership::family::ALL.len() + 2, "the families, public and witnessed");
 
     let file = v.to_file(OWNER, nexus::vocabulary::VERSION);
     let mut again = Vocabulary::new();

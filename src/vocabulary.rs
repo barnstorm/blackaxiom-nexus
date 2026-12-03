@@ -499,13 +499,17 @@ impl Vocabulary {
     }
 }
 
-/// Every name NEXUS itself defines: the 25 shared state-family `authority_scope` symbols and the
-/// `public` observer policy. Owned by `nexus:core` at the crate's version.
+/// Every name NEXUS itself defines: the 25 shared state-family `authority_scope` symbols and the `public`
+/// and `witnessed` observer policies of the provider contract. Owned by `nexus:core` at the crate's version.
 pub fn builtin_vocabulary() -> Vocabulary {
     let mut v = crate::ownership::family::vocabulary();
     let public = Symbol::new(SymbolKind::ObserverPolicy, crate::provider::PUBLIC_POLICY, OWNER, VERSION, Value::Map(BTreeMap::new()))
         .expect("public is a valid observer_policy symbol")
         .with_label("Every observer may read it");
     v.define(public).expect("public does not collide with family names");
+    let witnessed = Symbol::new(SymbolKind::ObserverPolicy, crate::provider::WITNESSED, OWNER, VERSION, Value::Map(BTreeMap::new()))
+        .expect("witnessed is a valid observer_policy symbol")
+        .with_label("Only those present may read it: the event lists them under witnesses");
+    v.define(witnessed).expect("witnessed does not collide with family names");
     v
 }

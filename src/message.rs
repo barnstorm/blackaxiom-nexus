@@ -343,6 +343,11 @@ pub struct Event {
 }
 
 impl Event {
+    /// The observers a `witnessed` event names (`crate::provider::WITNESSED`), in the order it lists them.
+    pub fn witnesses(&self) -> Vec<String> {
+        self.payload.get("witnesses").and_then(Value::as_list).map(|l| l.iter().filter_map(|w| w.as_str().map(str::to_string)).collect()).unwrap_or_default()
+    }
+
     /// Projects entity references in the event to actor IDs using the consumer's bindings.
     /// Call on an observer-scoped event. The committed payload and visibility stay intact.
     pub fn actor_fields(&self, mut actor_of: impl FnMut(&str) -> Option<String>) -> BTreeMap<String, Value> {

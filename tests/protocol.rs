@@ -2,6 +2,7 @@ use nexus::abi::*;
 use nexus::json;
 use nexus::message::{negotiate, ProtocolVersion};
 use nexus::*;
+use nexus::provider::{event_readable, Observer, PUBLIC_POLICY, WITNESSED};
 
 #[test]
 fn canonical_encoding_sorts_keys_and_hashes_stably() {
@@ -275,3 +276,43 @@ fn session_c_abi_lifecycle_and_checkpoint() {
         sim_destroy(sess);
     }
 }
+
+#[test]
+fn witnessed_events_reach_their_witnesses_and_public_events_reach_everyone() {
+    // NEXUS §8, §10: one visibility rule for every provider and consumer. A public event reaches every
+    // observer; a witnessed event reaches those its payload names under `witnesses`; any other policy reaches
+    // only an observer that holds it. The provider filters by this before an event leaves it.
+    let event = |visibility: &str, witnesses: Value| Event {
+        event_id: "pwse:world:1:event:1".into(),
+        source: "pwse:world:1".into(),
+        sequence: 1,
+        tick: 4,
+        event_type: "example:brawl".into(),
+        actor_id: Some("individual:1".into()),
+        subject_ids: vec!["individual:2".into()],
+        payload: Value::map([("witnesses", witnesses)]),
+        cause_event_ids: vec![],
+        correlation_id: None,
+        visibility: visibility.into(),
+        schema_version: 1,
+    };
+    let brawl = event(WITNESSED, Value::List(vec!["individual:3".into()]));
+    assert!(event_readable(&brawl, &Observer::scoped("individual:3", &[])), "a witness reads it");
+    assert!(!event_readable(&brawl, &Observer::scoped("individual:9", &[])), "one who was not there does not");
+    assert!(!event_readable(&brawl, &Observer::scoped("individual:9", &["private:individual:9"])), "no other policy lets it through");
+    assert!(event_readable(&brawl, &Observer::unrestricted("host")), "an unrestricted observer reads everything");
+    let open = event(PUBLIC_POLICY, Value::Null);
+    assert!(event_readable(&open, &Observer::scoped("anyone", &[])));
+    let own = event("private:individual:1", Value::Null);
+    assert!(event_readable(&own, &Observer::scoped("individual:1", &["private:individual:1"])));
+    assert!(!event_readable(&own, &Observer::scoped("individual:2", &["private:individual:2"])));
+}
+
+#[test]
+fn nexus_owns_the_witnessed_observer_policy_as_one_name() {
+    // Rule 2: EDICT, ANIMUS's reference world and OMEN read the same policy name; NEXUS defines it once.
+    let v = builtin_vocabulary();
+    let w = v.get(SymbolKind::ObserverPolicy, WITNESSED).expect("witnessed policy present");
+    assert_eq!(w.owner, "nexus:core");
+}
+
