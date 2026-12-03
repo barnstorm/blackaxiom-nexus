@@ -4,9 +4,16 @@
 use crate::error::{ErrorCode, NexusError, Result};
 use crate::id::{Cursor, Frontier, Revision, Tick};
 use crate::json;
-use crate::message::{req, req_int, req_str};
+use crate::message::{req, req_int, req_str, str_list};
 use crate::value::Value;
 use std::collections::{BTreeMap, BTreeSet};
+
+/// The `engine_type` of the coordinator's own component in a coordinated checkpoint (spec 18).
+pub const ENGINE_TYPE: &str = "nexus:coordinator";
+
+fn invalid(message: impl Into<String>) -> NexusError {
+    NexusError::new(ErrorCode::InvalidSchema, message)
+}
 
 /// Coordinated tick processing barriers B0–B7 (spec 11).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -22,12 +29,37 @@ pub enum Barrier {
     B7PublishHost = 7,
 }
 
+impl Barrier {
+    /// The eight barriers in order.
+    pub const ALL: [Barrier; 8] =
+        [Barrier::B0FreezeInputs, Barrier::B1WorldPreDecision, Barrier::B2DecisionCollect, Barrier::B3WorldCommit, Barrier::B4DeliverEvents, Barrier::B5NarrativeEpoch, Barrier::B6RouteNarrative, Barrier::B7PublishHost];
+}
+
 /// Durable transaction decision record for same-tick provisional commits (spec 11, I-07, I-08).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum TxDecision {
     Prepared,
     Committed,
     Aborted,
+}
+
+impl TxDecision {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            TxDecision::Prepared => "prepared",
+            TxDecision::Committed => "committed",
+            TxDecision::Aborted => "aborted",
+        }
+    }
+
+    pub fn parse(s: &str) -> Option<Self> {
+        match s {
+            "prepared" => Some(TxDecision::Prepared),
+            "committed" => Some(TxDecision::Committed),
+            "aborted" => Some(TxDecision::Aborted),
+            _ => None,
+        }
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -130,6 +162,42 @@ impl Coordinator {
 
     pub fn is_scope_suspended(&self, scope: &str) -> bool {
         self.suspended_scopes.contains(scope)
+    }
+
+    /// The coordinator's state for a checkpoint (spec 18): the tick, the barrier it stopped at, the durable
+    /// transaction decisions, the in-flight operations and the suspended scopes. Its session id and its limits
+    /// are its configuration, not its state, and are not in it.
+    pub fn to_value(&self) -> Value {
+        Value::map([
+            ("tick", self.tick.into()),
+            ("barrier", (self.barrier as u8 as i64).into()),
+            ("tx_decisions", Value::Map(self.tx_decisions.iter().map(|(tx, d)| (tx.clone(), d.as_str().into())).collect())),
+            ("in_flight", Value::List(self.in_flight.iter().map(|op| op.as_str().into()).collect())),
+            ("suspended_scopes", Value::List(self.suspended_scopes.iter().map(|s| s.as_str().into()).collect())),
+        ])
+    }
+
+    /// Restores what [`to_value`](Self::to_value) wrote into this coordinator, whose session id and limits stay.
+    /// Everything is read before anything is changed.
+    pub fn restore(&mut self, state: &Value) -> Result<()> {
+        let tick = req_int(state, "tick")?;
+        let barrier = u8::try_from(req_int(state, "barrier")?)
+            .ok()
+            .and_then(|b| Barrier::ALL.get(b as usize).copied())
+            .ok_or_else(|| invalid("barrier must be one of the eight barriers"))?;
+        let mut tx_decisions = BTreeMap::new();
+        for (tx, d) in req(state, "tx_decisions")?.as_map().ok_or_else(|| invalid("tx_decisions must be an object"))? {
+            let decision = d.as_str().and_then(TxDecision::parse).ok_or_else(|| invalid(format!("unknown transaction decision {d:?} for {tx}")))?;
+            tx_decisions.insert(tx.clone(), decision);
+        }
+        let in_flight: BTreeSet<String> = str_list(state, "in_flight")?.into_iter().collect();
+        let suspended_scopes: BTreeSet<String> = str_list(state, "suspended_scopes")?.into_iter().collect();
+        self.tick = tick;
+        self.barrier = barrier;
+        self.tx_decisions = tx_decisions;
+        self.in_flight = in_flight;
+        self.suspended_scopes = suspended_scopes;
+        Ok(())
     }
 }
 

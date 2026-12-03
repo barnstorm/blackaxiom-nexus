@@ -1,4 +1,4 @@
-//! Contract-only composition tests (NEXUS §7, §8, §9, §11, §13, §14; I-01, I-02, I-05, I-07, I-08, I-10; AUTH-001..AUTH-005).
+//! Contract-only composition tests (NEXUS §7, §8, §9, §11, §13, §14, §18; I-01, I-02, I-05, I-07, I-08, I-10, I-17, I-18; AUTH-001..AUTH-005).
 //!
 //! Uses a small reference world written in this test — NOT EDICT — proving NEXUS composes
 //! any provider implementing `Provider` and the optional contract traits with no engine crates linked.
@@ -6,13 +6,14 @@
 use nexus::ownership::family;
 use nexus::provider::ProjectionPage;
 use nexus::{
-    cap, Advance, Composition, Cursor, DecisionCollector, ErrorCode, Event, Fact, Frontier, HandoffRequest, Intent, InterventionClass, InterventionDecision, NarrativeRequest,
-    NarrativeRunner, NexusError, Observer, Provider, Receipt, Result, Revision, ServiceDescriptor, SharedQuery, Slots, Status, Tick, Value,
+    cap, Advance, Authority, Composition, ComponentCheckpoint, CoordinatedCheckpoint, Cursor, DecisionCollector, ErrorCode, Event, Fact, Frontier, HandoffRequest, Intent,
+    InterventionClass, InterventionDecision, NarrativeRequest, NarrativeRunner, NexusError, Observer, Provider, Receipt, Result, Revision, ServiceDescriptor, SharedQuery, Slots,
+    Status, Tick, Value,
 };
 use std::collections::{BTreeMap, BTreeSet};
 
 /// A minimal external world provider (NOT EDICT) for I-02.
-#[derive(Clone)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 struct ExternalWorld {
     id: String,
     tick: Tick,
@@ -187,6 +188,7 @@ impl Advance for ExternalWorld {
     }
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
 struct MockAgency {
     provisional: BTreeMap<String, Vec<String>>,
     committed: Vec<String>,
@@ -252,6 +254,7 @@ impl DecisionCollector for MockAgency {
     }
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
 struct MockNarrative {
     epochs: usize,
     seen_open: bool,
@@ -482,4 +485,152 @@ fn final_receipt_of_an_intent_the_world_queues_reaches_the_agency_at_the_next_b4
         ]
     );
 }
+#[test]
+fn i17_i18_coordinator_checkpoint_restores_into_a_new_composition_and_the_next_tick_is_the_originals() {
+    fn slots() -> Slots {
+        Slots { clock: "host:clock".into(), world: Some("ext:world".into()), agency: Some("agency:1".into()), narrative: Some("narrative:1".into()), ..Slots::default() }
+    }
+    fn narrative() -> MockNarrative {
+        MockNarrative { epochs: 0, seen_open: false, requests: Vec::new(), inputs: Vec::new() }
+    }
+    let obs = Observer::unrestricted("coord");
+    let mut world = ExternalWorld::new("ext:world");
+    world.facts.push(Fact::new("market:1", "open", true.into(), 0, "r0", "ext:world"));
+    let mut original = Composition::new("sess:cp", &slots(), &[&world]).unwrap();
+    original.register_decision_controller("actor:1", "agency:1").unwrap();
+    let mut agency_a = MockAgency::new();
+    let mut narrative_a = narrative();
+    original.step_tick(&mut world, Some(&mut agency_a), Some(&mut narrative_a), &obs, 1, 100).unwrap();
+    // Tick 1 left the composition with one event delivered at B4 (the agency's act) and one not yet read (the
+    // narrative's request, which this world answers at once at B6, after B4): the unread suffix. One narrative
+    // request is outstanding and one transaction is recorded.
+    //
+    // What each part was at the save. Each engine has its own checkpoint (the world's, the agency's, the
+    // narrative's); copies of the saved state stand in for those, so that only the composition's own restore
+    // differs between the original and the composition restored from `saved`.
+    let after_tick_1 = (world.clone(), agency_a.clone(), narrative_a.clone());
+
+    let saved = original.checkpoint();
+    let component = ComponentCheckpoint::from_value(&saved).unwrap();
+    assert_eq!(component.engine_type, nexus::coordinator::ENGINE_TYPE);
+    assert_eq!(component.instance_id, "sess:cp", "the coordinator of a session is keyed by the session id");
+    assert_eq!(component.frontier.tick, 1);
+    assert_eq!(component.unread_suffix_start, 1, "I-17: the cursor the agency was shown up to");
+    assert_eq!(component.frontier.cursor, 1);
+    assert_eq!(component.state_hash, nexus::json::hash(&component.payload), "the state hash is the payload's checksum");
+    let p = &component.payload;
+    assert_eq!(p.get("world_cursor").and_then(Value::as_int), Some(1));
+    assert_eq!(p.get("tx_counter").and_then(Value::as_int), Some(1));
+    assert_eq!(p.get("pending_outcomes"), Some(&Value::List(Vec::new())), "nothing was queued: nothing is owed");
+    let outstanding = p.get("outstanding_requests").and_then(Value::as_list).unwrap();
+    assert_eq!(outstanding.len(), 1);
+    assert_eq!(outstanding[0].get("request_id").and_then(Value::as_str), Some("req:1"));
+    assert_eq!(outstanding[0].get("operation_id").and_then(Value::as_str), Some("sess:cp:request:req:1"));
+    assert_eq!(p.get("coordinator").and_then(|c| c.get("tick")).and_then(Value::as_int), Some(1));
+    // AUTH-005: a decision controller registered before the save is in the authority map.
+    let ownership = nexus::OwnershipMap::from_value(p.get("ownership").unwrap()).unwrap();
+    assert_eq!(ownership.owner(family::DECISIONS, Authority::Decision, Some("actor:1")), Some("agency:1"));
+
+    // It is one component of a coordinated checkpoint: the manifest's checksum and content lock cover it.
+    let mut manifest = CoordinatedCheckpoint::new("sess:cp", 1);
+    manifest.add_component(component.clone());
+    let decoded = CoordinatedCheckpoint::decode_and_verify(&manifest.encode(), &BTreeMap::new()).unwrap();
+    assert_eq!(decoded.components["sess:cp"], component);
+
+    // Restored into a new composition, with the world, the agency and the narrative each back at what they were
+    // at the save, the next tick is the original's in every part (I-17, I-18): the report, each engine's state
+    // afterwards, and the coordinator's component hash.
+    let (mut world_b, mut agency_b, mut narrative_b) = after_tick_1.clone();
+    let mut restored = Composition::new("sess:cp", &slots(), &[&world_b]).unwrap();
+    restored.restore(&saved).unwrap();
+    assert_eq!(restored.checkpoint(), saved, "a restored composition's checkpoint is the one it restored");
+    assert_eq!(restored.ownership.owner(family::DECISIONS, Authority::Decision, Some("actor:1")), Some("agency:1"));
+    let rep_a = original.step_tick(&mut world, Some(&mut agency_a), Some(&mut narrative_a), &obs, 2, 100).unwrap();
+    let rep_b = restored.step_tick(&mut world_b, Some(&mut agency_b), Some(&mut narrative_b), &obs, 2, 100).unwrap();
+    assert_eq!(rep_a, rep_b, "the same events from the saved cursor, the same requests routed, the same receipts");
+    assert_eq!(agency_a, agency_b, "the agency is given the same events and outcomes");
+    assert_eq!(narrative_a, narrative_b);
+    assert_eq!(narrative_b.inputs.len(), 1, "the narrative is given the saved request's receipt at the next B4");
+    assert_eq!(world, world_b);
+    assert_eq!(original.checkpoint(), restored.checkpoint(), "I-18: the same inputs give matching component hashes");
+
+    // A new composition that was not restored, over the same saved parts, does not route the tick the same way:
+    // its cursor is 0, so tick 1's events are delivered again; it does not hold req:1 outstanding, so the
+    // narrative never hears its receipt; and its transaction counter restarted.
+    let (mut world_c, mut agency_c, mut narrative_c) = after_tick_1.clone();
+    let mut fresh = Composition::new("sess:cp", &slots(), &[&world_c]).unwrap();
+    fresh.step_tick(&mut world_c, Some(&mut agency_c), Some(&mut narrative_c), &obs, 2, 100).unwrap();
+    assert_eq!(
+        agency_c.observed_events,
+        vec!["example:act", "example:act", "example:narrow", "example:act"],
+        "tick 1's events (the act it had seen and the request it had not) are delivered again"
+    );
+    assert_eq!(agency_a.observed_events, vec!["example:act", "example:narrow", "example:act"], "whereas the original read from the saved cursor");
+    assert!(narrative_c.inputs.is_empty(), "req:1's receipt is never given to the narrative");
+    assert_eq!(fresh.checkpoint().get("payload").and_then(|p| p.get("tx_counter")).and_then(Value::as_int), Some(1));
+    assert_eq!(original.checkpoint().get("payload").and_then(|p| p.get("tx_counter")).and_then(Value::as_int), Some(2));
+
+    // Refused, and nothing changed: another session's coordinator; a component of another engine; a payload
+    // that does not match its state hash; a composition whose authority map is not the saved one's (I-22); a
+    // composition that has already stepped (NEXUS §18).
+    let mut other_session = Composition::new("sess:other", &slots(), &[&ExternalWorld::new("ext:world")]).unwrap();
+    assert_eq!(other_session.restore(&saved).unwrap_err().code, ErrorCode::IncompatibleVersion);
+    let mut not_a_coordinator = ComponentCheckpoint::from_value(&saved).unwrap();
+    not_a_coordinator.engine_type = "edict".into();
+    let mut fresh = Composition::new("sess:cp", &slots(), &[&ExternalWorld::new("ext:world")]).unwrap();
+    assert_eq!(fresh.restore(&not_a_coordinator.to_value()).unwrap_err().code, ErrorCode::IncompatibleVersion);
+    let mut tampered = ComponentCheckpoint::from_value(&saved).unwrap();
+    if let Value::Map(m) = &mut tampered.payload {
+        m.insert("world_cursor".into(), 0.into());
+    }
+    let mut fresh = Composition::new("sess:cp", &slots(), &[&ExternalWorld::new("ext:world")]).unwrap();
+    assert_eq!(fresh.restore(&tampered.to_value()).unwrap_err().code, ErrorCode::InvalidSchema);
+    assert_eq!(fresh.checkpoint().get("payload").and_then(|p| p.get("tx_counter")).and_then(Value::as_int), Some(0), "a refused restore changes nothing");
+    let without_narrative = Slots { clock: "host:clock".into(), world: Some("ext:world".into()), agency: Some("agency:1".into()), ..Slots::default() };
+    let mut configured_otherwise = Composition::new("sess:cp", &without_narrative, &[&ExternalWorld::new("ext:world")]).unwrap();
+    assert_eq!(configured_otherwise.restore(&saved).unwrap_err().code, ErrorCode::IncompatibleVersion);
+    assert_eq!(restored.restore(&saved).unwrap_err().code, ErrorCode::InvalidTransition);
+}
+
+#[test]
+fn i17_a_receipt_owed_to_the_agency_survives_the_coordinator_checkpoint() {
+    let slots = Slots { clock: "host:clock".into(), world: Some("ext:world".into()), agency: Some("agency:1".into()), ..Slots::default() };
+    let obs = Observer::unrestricted("coord");
+    // A world that completes an intent one advance after queueing it: at tick 1's B4 the receipt is still not
+    // terminal, so tick 1's intent is owed to the agency when the composition is checkpointed.
+    let mut world = ExternalWorld::new("ext:world");
+    world.queue_then_complete = true;
+    world.completes_after = 2;
+    let mut original = Composition::new("sess:debt", &slots, &[&world]).unwrap();
+    let mut agency_a = MockAgency::new();
+    let rep = original.step_tick(&mut world, Some(&mut agency_a), None, &obs, 1, 100).unwrap();
+    assert!(rep.final_receipts.is_empty());
+    // What each part was at the save: the world's and the agency's state (copies stand in for their checkpoints).
+    let owed = (world.clone(), agency_a.clone());
+
+    let saved = original.checkpoint();
+    let owed_ids = saved.get("payload").and_then(|p| p.get("pending_outcomes")).and_then(Value::as_list).unwrap();
+    assert_eq!(owed_ids.iter().map(|v| v.as_str().unwrap()).collect::<Vec<_>>(), vec!["op:sess:debt:tx:1"], "I-17: the pending operation is in the checkpoint");
+
+    // The restored composition pays the debt at its first B4, as the original does at tick 2's: with the agency
+    // back at what it was at the save, the next tick leaves it in the same state as the original's.
+    let (mut world_b, mut agency_b) = owed.clone();
+    let mut restored = Composition::new("sess:debt", &slots, &[&world_b]).unwrap();
+    restored.restore(&saved).unwrap();
+    let rep_a = original.step_tick(&mut world, Some(&mut agency_a), None, &obs, 2, 100).unwrap();
+    let rep_b = restored.step_tick(&mut world_b, Some(&mut agency_b), None, &obs, 2, 100).unwrap();
+    assert_eq!(rep_a, rep_b);
+    assert_eq!(rep_a.final_receipts.iter().map(|r| r.operation_id.as_str()).collect::<Vec<_>>(), vec!["op:sess:debt:tx:1"]);
+    assert_eq!(agency_a, agency_b);
+    assert_eq!(world, world_b);
+
+    // One that was not restored restarts its transaction ids: its first intent goes out under the owed intent's
+    // operation id, and the world's receipts for two different intents cannot be told apart (NEXUS §9).
+    let (mut world_c, _agency_c) = owed.clone();
+    let mut fresh = Composition::new("sess:debt", &slots, &[&world_c]).unwrap();
+    let mut agency_c = MockAgency::new();
+    let rep = fresh.step_tick(&mut world_c, Some(&mut agency_c), None, &obs, 2, 100).unwrap();
+    assert_eq!(rep.submitted_receipts[0].operation_id, "op:sess:debt:tx:1", "the id of the intent tick 1 queued, reused for another intent");
+}
+
 

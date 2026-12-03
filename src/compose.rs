@@ -1,21 +1,22 @@
-//! Contract-only composition over NEXUS traits (NEXUS §7, §9, §11, §12.2, §14, I-01, I-02, I-05, I-07..I-10, AUTH-001..AUTH-005).
+//! Contract-only composition over NEXUS traits (NEXUS §7, §9, §11, §12.2, §14, §18, I-01, I-02, I-05, I-07..I-10, I-17, I-18, AUTH-001..AUTH-005).
 //!
 //! This module links NO engine crate. Any slot (world, agency, narrative, host) can be filled by a
 //! BlackAxiom engine or by external/host code implementing `Provider` and the optional contract traits.
 
 use crate::contract::{Advance, DecisionCollector, InterventionClass, InterventionDecision, NarrativeRequest, NarrativeRunner};
-use crate::coordinator::{Barrier, Coordinator, CoordinatorLimits, TxDecision};
-use crate::error::{ErrorCode, NexusError, Result};
-use crate::id::{Cursor, Frontier, Tick};
 use crate::contract::INPUT_RECORD_TASK_RESULT;
-use crate::message::{Event, Intent, Receipt, Status};
+use crate::coordinator::{Barrier, ComponentCheckpoint, Coordinator, CoordinatorLimits, TxDecision, ENGINE_TYPE};
+use crate::error::{ErrorCode, NexusError, Result};
+use crate::id::{Cursor, Frontier, Revision, Tick};
+use crate::json;
+use crate::message::{req, req_int, req_str, str_list, Event, Intent, Receipt, Status};
 use crate::ownership::{family, Authority, OwnershipMap, Slots};
 use crate::provider::{Observer, Provider};
 use crate::value::Value;
 use std::collections::BTreeSet;
 
 /// Result of one coordinated tick across whichever slots are present.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct TickReport {
     pub tick: Tick,
     pub world_frontier: Option<Frontier>,
@@ -43,6 +44,9 @@ pub struct Composition {
     /// Operation ids submitted at B3 whose receipt was not terminal: the world queued them, and the agency is owed
     /// the final receipt once the world commits it (NEXUS §9, §12.2). Read again at each B4.
     pending_outcomes: Vec<String>,
+    /// The authority map as `new` built it from the slots and the declared scopes. The content hash of the
+    /// coordinator's checkpoint (I-22): a checkpoint restores only into a composition configured the same way.
+    content_hash: String,
 }
 
 impl Composition {
@@ -61,9 +65,12 @@ impl Composition {
                 ownership.register(scope, Authority::Write, &desc.instance_id, None)?;
             }
         }
+        // The reference profile and the declared scopes, before anything is registered at run time (AUTH-005).
+        let content_hash = json::hash(&ownership.to_value());
         Ok(Composition {
             coordinator: Coordinator::new(session_id, CoordinatorLimits::default()),
             ownership,
+            content_hash,
             world_cursor: 0,
             tx_counter: 0,
             outstanding_requests: Vec::new(),
@@ -107,6 +114,99 @@ impl Composition {
                 }
             }
         }
+    }
+
+    /// The coordinator's own component of a coordinated checkpoint (NEXUS §18, I-17, I-18): a
+    /// [`ComponentCheckpoint`] of engine type [`ENGINE_TYPE`], keyed by the session id, whose state hash is the
+    /// checksum of its payload and whose content hash is the authority map as [`new`](Self::new) built it (I-22).
+    /// The payload is the composition's coordination state: the world cursor (the events delivered at B4 so far),
+    /// the narrative requests outstanding at the world with their operation ids, the final receipts owed to the
+    /// agency, the transaction counter with the coordinator's record (tick, barrier, transaction decisions), and
+    /// the authority map as registered (decision controllers included, AUTH-005). A host adds it to its
+    /// [`CoordinatedCheckpoint`](crate::CoordinatedCheckpoint) beside the engines' components.
+    pub fn checkpoint(&self) -> Value {
+        let payload = Value::map([
+            ("world_cursor", (self.world_cursor as i64).into()),
+            ("tx_counter", (self.tx_counter as i64).into()),
+            (
+                "outstanding_requests",
+                Value::List(
+                    self.outstanding_requests
+                        .iter()
+                        .map(|(request_id, operation_id, tick)| {
+                            Value::map([("request_id", request_id.as_str().into()), ("operation_id", operation_id.as_str().into()), ("tick", (*tick).into())])
+                        })
+                        .collect(),
+                ),
+            ),
+            ("pending_outcomes", Value::List(self.pending_outcomes.iter().map(|op| op.as_str().into()).collect())),
+            ("coordinator", self.coordinator.to_value()),
+            ("ownership", self.ownership.to_value()),
+        ]);
+        ComponentCheckpoint {
+            instance_id: self.coordinator.session_id.clone(),
+            engine_type: ENGINE_TYPE.into(),
+            engine_version: env!("CARGO_PKG_VERSION").into(),
+            content_hash: self.content_hash.clone(),
+            state_hash: json::hash(&payload),
+            frontier: Frontier {
+                revision: Revision(format!("{}:tx:{}", self.coordinator.session_id, self.tx_counter)),
+                cursor: self.world_cursor,
+                tick: self.coordinator.tick(),
+            },
+            unread_suffix_start: self.world_cursor,
+            payload,
+        }
+        .to_value()
+    }
+
+    /// Restores what [`checkpoint`](Self::checkpoint) wrote into this composition, which must be new: a component
+    /// is never restored into a live composite session (NEXUS §18). Refused, with nothing changed: a component of
+    /// another engine type or another session, one whose payload does not match its state hash (`InvalidSchema`),
+    /// a composition whose authority map `new` built is not the saved one's (I-22, `IncompatibleVersion`), and
+    /// one that has already stepped (`InvalidTransition`).
+    pub fn restore(&mut self, checkpoint: &Value) -> Result<()> {
+        let c = ComponentCheckpoint::from_value(checkpoint)?;
+        if c.engine_type != ENGINE_TYPE {
+            return Err(NexusError::new(ErrorCode::IncompatibleVersion, format!("not a coordinator checkpoint: engine type is {}", c.engine_type)));
+        }
+        if c.instance_id != self.coordinator.session_id {
+            return Err(NexusError::new(
+                ErrorCode::IncompatibleVersion,
+                format!("the coordinator checkpoint is of session {}; this composition is {}", c.instance_id, self.coordinator.session_id),
+            ));
+        }
+        if json::hash(&c.payload) != c.state_hash {
+            return Err(NexusError::new(ErrorCode::InvalidSchema, "coordinator checkpoint checksum mismatch"));
+        }
+        if self.tx_counter != 0 || self.coordinator.tick() != 0 {
+            return Err(NexusError::new(ErrorCode::InvalidTransition, "a coordinator checkpoint restores into a new composition, not one that has stepped (NEXUS §18)"));
+        }
+        if c.content_hash != self.content_hash {
+            return Err(NexusError::new(
+                ErrorCode::IncompatibleVersion,
+                format!("content hash mismatch for {}: the composition is configured otherwise (slots or declared authority scopes)", c.instance_id),
+            ));
+        }
+        let p = &c.payload;
+        let count = |key: &str| u64::try_from(req_int(p, key)?).map_err(|_| NexusError::new(ErrorCode::InvalidSchema, format!("{key} must not be negative")));
+        let world_cursor = count("world_cursor")?;
+        let tx_counter = count("tx_counter")?;
+        let mut outstanding_requests = Vec::new();
+        for o in req(p, "outstanding_requests")?.as_list().ok_or_else(|| NexusError::new(ErrorCode::InvalidSchema, "outstanding_requests must be a list"))? {
+            outstanding_requests.push((req_str(o, "request_id")?, req_str(o, "operation_id")?, req_int(o, "tick")?));
+        }
+        let pending_outcomes = str_list(p, "pending_outcomes")?;
+        let ownership = OwnershipMap::from_value(req(p, "ownership")?)?;
+        let mut coordinator = self.coordinator.clone();
+        coordinator.restore(req(p, "coordinator")?)?;
+        self.world_cursor = world_cursor;
+        self.tx_counter = tx_counter;
+        self.outstanding_requests = outstanding_requests;
+        self.pending_outcomes = pending_outcomes;
+        self.ownership = ownership;
+        self.coordinator = coordinator;
+        Ok(())
     }
 
     /// Drives one coordinated tick through barriers B0–B7 (NEXUS §11, I-07 to I-10).

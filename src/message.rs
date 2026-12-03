@@ -28,7 +28,8 @@ fn opt_str(v: &Value, key: &str) -> Option<String> {
     v.get(key).and_then(Value::as_str).map(str::to_string)
 }
 
-fn str_list(v: &Value, key: &str) -> Result<Vec<String>> {
+/// A list of strings, or empty when the key is absent.
+pub fn str_list(v: &Value, key: &str) -> Result<Vec<String>> {
     match v.get(key) {
         None => Ok(Vec::new()),
         Some(Value::List(l)) => l
