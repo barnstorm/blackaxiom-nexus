@@ -343,6 +343,18 @@ pub struct Event {
 }
 
 impl Event {
+    /// Projects entity references in the event to actor IDs using the consumer's bindings.
+    /// Call on an observer-scoped event. The committed payload and visibility stay intact.
+    pub fn actor_fields(&self, mut actor_of: impl FnMut(&str) -> Option<String>) -> BTreeMap<String, Value> {
+        let mut fields: BTreeMap<_, _> = self.payload.as_map().into_iter().flatten()
+            .filter_map(|(field, value)| Some((field.clone(), actor_of(value.as_str()?)?.into())))
+            .collect();
+        if let Some(actor) = self.actor_id.as_deref().and_then(actor_of) {
+            fields.insert("actor".into(), actor.into());
+        }
+        fields
+    }
+
     pub fn to_value(&self) -> Value {
         let mut m: BTreeMap<String, Value> = BTreeMap::new();
         m.insert("event_id".into(), self.event_id.as_str().into());
