@@ -332,3 +332,14 @@ fn lease_manager_lists_and_restores_its_leases_for_a_checkpoint() {
     assert!(again.iter().count() == 2);
 }
 
+
+#[test]
+fn shared_query_asks_what_a_holder_believes() {
+    // NEXUS 7 / ANIMUS 6.3: an agency reads a world-owned belief store through the contract, beside the events.
+    let q = SharedQuery::Beliefs { holder: "individual:1".into(), subject: Some("shelf:1".into()) };
+    let v = q.to_value();
+    assert_eq!(v.get("kind").and_then(Value::as_str), Some("beliefs"));
+    assert_eq!(SharedQuery::try_from_value(&v).unwrap(), Some(q));
+    assert_eq!(SharedQuery::try_from_value(&SharedQuery::Beliefs { holder: "individual:1".into(), subject: None }.to_value()).unwrap(), Some(SharedQuery::Beliefs { holder: "individual:1".into(), subject: None }));
+}
+

@@ -83,6 +83,11 @@ pub enum SharedQuery {
     ObserverKnows { observer_id: String, predicate: String },
     /// Value of a world fact by predicate (and optional subject). Returns `[{value: ...}]`.
     WorldFact { predicate: String, subject: Option<String> },
+    /// What a holder believes, as the world keeps it (NEXUS §7: persistent beliefs are the world's, with
+    /// authorised updates from agency), optionally about one subject. Returns `{id, holder, subject, predicate,
+    /// value, confidence, sources, fact?}` items; the observer must hold the holder's belief policy or be
+    /// unrestricted, else nothing.
+    Beliefs { holder: String, subject: Option<String> },
 }
 
 impl SharedQuery {
@@ -117,6 +122,15 @@ impl SharedQuery {
                 }
                 Value::Map(m)
             }
+            SharedQuery::Beliefs { holder, subject } => {
+                let mut m = BTreeMap::new();
+                m.insert("kind".into(), "beliefs".into());
+                m.insert("holder".into(), holder.as_str().into());
+                if let Some(s) = subject {
+                    m.insert("subject".into(), s.as_str().into());
+                }
+                Value::Map(m)
+            }
         }
     }
 
@@ -142,6 +156,7 @@ impl SharedQuery {
                 predicate: req_str(v, "predicate")?,
             })),
             "world_fact" => Ok(Some(SharedQuery::WorldFact { predicate: req_str(v, "predicate")?, subject: opt_s("subject") })),
+            "beliefs" => Ok(Some(SharedQuery::Beliefs { holder: req_str(v, "holder")?, subject: opt_s("subject") })),
             _ => Ok(None),
         }
     }

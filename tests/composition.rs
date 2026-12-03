@@ -134,6 +134,13 @@ impl Provider for ExternalWorld {
                 .find(|f| f.predicate == predicate && subject.as_deref().map_or(true, |s| f.subject == s))
                 .map(|f| vec![Value::map([("value", f.value.clone())])])
                 .unwrap_or_default(),
+            // The mock keeps only what a holder knows, so a belief reads as known with full confidence.
+            SharedQuery::Beliefs { holder, subject: _ } => self
+                .beliefs
+                .iter()
+                .filter(|((o, _), knows)| o == &holder && **knows)
+                .map(|((_, p), _)| Value::map([("holder", holder.as_str().into()), ("subject", Value::Null), ("predicate", p.as_str().into()), ("value", true.into()), ("confidence", 1000.into())]))
+                .collect(),
         };
         Ok(ProjectionPage { frontier: self.frontier(), items })
     }
