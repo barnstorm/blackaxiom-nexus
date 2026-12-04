@@ -398,6 +398,20 @@ package and kind:
   across all 20 seeds. The difference against the legacy backend persists. The live Corvasse project still uses
   `BlackAxiomLiving`. Its project needs the symbol declarations from
   `spike/corvasse/blackaxiom-vs-game.patch` before SCRIBE can regenerate its bundle.
+- **The machinery validated in the game** (2026-12-04, after phase 8; `blackaxiom-vision/baseline/ingame-phase9c`):
+  on a fresh export of the patched project, the game copy runs over `BlackAxiomSession` with the engines behind the
+  NEXUS contract and no link. Its seven headless tests pass; the 43-step campaign replayed for 20 seeds and 2 repeats
+  matches the living curve week by week (largest notice gap 0.2; reprisals 45 against 45; the same seed twice gives the
+  same state hashes); save and load keep every slot and the week after a restore decides and commits the same
+  (`baseline/corvasse/game/tests/spike_save_load_corvasse.gd`, 17 checks); the patched project's 52 proof runs and 168
+  expectations pass on today's scribe. The validation found three defects in the machinery, each fixed with its test:
+  ANIMUS's snapshot dropped the observations perceived at the saved tick and not yet delivered, so a loaded game's
+  actors decided nothing and put no belief (V-015; animus `4a77018`, which also keeps the scheduler queue and its
+  tokens); the session's save lacked the composition's own record, so a loaded session lost the narrative requests
+  outstanding at the world and the receipts owed, and the narrative's first epoch after a load ran short (godot
+  `017c30e`); and a claimed actor's beliefs and goals were held for the host instead of reaching the world (godot
+  `017c30e`: execution authority is over an actor's actions, not over the writes the state's owner takes from agency).
+  The 52 proof runs still run through link's living runs: the 168 expectations on the composition wait on D4.
 
 
 ## blackaxiom-link: what it is doing, and where each piece goes
