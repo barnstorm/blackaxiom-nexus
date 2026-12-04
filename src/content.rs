@@ -148,3 +148,16 @@ impl ContentRegistry {
         Ok(json::hash(&v))
     }
 }
+
+/// The format name of the bundle a host loads: one data document holding the packages of the slots (the world's,
+/// the agency's, the narrative's), the symbol file and the graphs to start (NEXUS §15; SCRIBE §15): data that a
+/// GDScript function could read (AGENTS.md rule 1). It was `blackaxiom-link`'s; it is the protocol's.
+pub const BUNDLE_FORMAT: &str = "blackaxiom.bundle";
+
+/// The hash a bundle carries under `hash` and a save records: the bundle without that field.
+pub fn bundle_hash(bundle: &Value) -> String {
+    match bundle {
+        Value::Map(m) => json::hash(&Value::Map(m.iter().filter(|(k, _)| k.as_str() != "hash").map(|(k, v)| (k.clone(), v.clone())).collect())),
+        other => json::hash(other),
+    }
+}

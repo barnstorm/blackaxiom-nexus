@@ -17,7 +17,7 @@ pub mod query;
 pub mod value;
 pub mod vocabulary;
 
-pub use content::{ContentManifest, ContentRegistry};
+pub use content::{bundle_hash, ContentManifest, ContentRegistry, BUNDLE_FORMAT};
 pub use coordinator::{Barrier, ComponentCheckpoint, CoordinatedCheckpoint, Coordinator, CoordinatorLimits, TxDecision};
 pub use error::{ErrorCode, NexusError, Result};
 pub use id::{Cursor, Frontier, QualifiedId, RecordRef, Revision, Tick};
