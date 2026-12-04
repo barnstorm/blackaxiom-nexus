@@ -25,7 +25,7 @@ pub use ownership::{Authority, Grant, OwnershipMap, Slots};
 pub use message::{Envelope, Event, Intent, ProtocolVersion, Receipt, Status, PROTOCOL};
 pub use provider::{cap, journal, EventFilter, Lease, LeaseManager, LocalBus, Observer, Profile, ProfileKind, Provider, Registry, ServiceDescriptor};
 pub use compose::{Composition, TickReport};
-pub use contract::{Advance, Checkpoint, DecisionCollector, HandoffRequest, InterventionClass, InterventionDecision, NarrativeRequest, NarrativeRunner, Reservation, ReservationProvider};
+pub use contract::{ActivityHandoff, Advance, Checkpoint, DecisionCollector, HandoffRequest, InterventionClass, InterventionDecision, NarrativeRequest, NarrativeRunner, Reservation, ReservationProvider};
 pub use query::{Fact, SharedQuery};
 pub use value::{Value, FIXED_SCALE};
 pub use vocabulary::{builtin_vocabulary, FieldType, Reference, Symbol, SymbolKind, Vocabulary};

@@ -6,9 +6,9 @@
 use nexus::ownership::family;
 use nexus::provider::ProjectionPage;
 use nexus::{
-    cap, Advance, Authority, Composition, ComponentCheckpoint, CoordinatedCheckpoint, Cursor, DecisionCollector, ErrorCode, Event, Fact, Frontier, HandoffRequest, Intent,
+    Barrier, cap, ActivityHandoff, Advance, Authority, Composition, ComponentCheckpoint, CoordinatedCheckpoint, Cursor, DecisionCollector, ErrorCode, Event, Fact, Frontier, HandoffRequest, Intent,
     InterventionClass, InterventionDecision, NarrativeRequest, NarrativeRunner, NexusError, Observer, Provider, Receipt, Result, Revision, ServiceDescriptor, SharedQuery, Slots,
-    Status, Tick, TickReport, Value,
+    LeaseManager, Status, Tick, TickReport, Value,
 };
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -804,3 +804,75 @@ fn auth003_auth004_a_narrative_request_naming_an_actor_reaches_the_world_only_wh
     assert_eq!(world.submitted, vec!["example:narrow".to_string(), "example:deliver".to_string()]);
     assert_eq!(routing(&rep, "req:actor"), "completed".into());
 }
+
+// ------------------------------------------------------------------------------------------------------------- NEXUS 13
+
+/// An agency that hands an actor between executors as the contract asks: the executor named must hold the
+/// actor's lease at the revoked epoch (I-14), the checkpoint version must be one it supports, and the lease
+/// moves to the new executor at the granted epoch.
+struct HandoffAgency {
+    leases: LeaseManager,
+    checkpoints: Vec<String>,
+    supports: u32,
+}
+
+impl ActivityHandoff for HandoffAgency {
+    fn execution_checkpoint(&self, actor_id: &str) -> Result<Value> {
+        self.leases.current(actor_id).ok_or_else(|| NexusError::new(ErrorCode::UnknownReference, format!("no lease for {actor_id}")))?;
+        Ok(Value::map([("actor", actor_id.into()), ("progress", 3.into())]))
+    }
+
+    fn hand_off(&mut self, req: &HandoffRequest) -> Result<Receipt> {
+        self.leases.validate(&req.actor_id, &req.from_executor, req.revoked_epoch)?;
+        if req.checkpoint_version != self.supports {
+            return Err(NexusError::new(ErrorCode::IncompatibleVersion, format!("checkpoint version {} not supported", req.checkpoint_version)));
+        }
+        let lease = self.leases.transfer(&req.actor_id, &req.to_executor)?;
+        if lease.epoch != req.granted_epoch {
+            return Err(NexusError::new(ErrorCode::PreconditionFailed, format!("the granted epoch is {}, not {}", lease.epoch, req.granted_epoch)));
+        }
+        let mut r = Receipt::new(&req.operation_id, Status::Completed);
+        r.authority_revision = Some(format!("epoch:{}", lease.epoch));
+        Ok(r)
+    }
+}
+
+fn handoff(id: &str, from: &str, to: &str, revoked: u64, granted: u64, version: u32) -> HandoffRequest {
+    HandoffRequest { actor_id: "actor:1".into(), operation_id: id.into(), from_executor: from.into(), to_executor: to.into(), revoked_epoch: revoked, granted_epoch: granted, checkpoint_version: version, checkpoint: Value::map([("progress", 3.into())]), resource_claims: vec!["claim:1".into()] }
+}
+
+#[test]
+fn a_hand_over_happens_at_a_barrier_fences_the_old_epoch_and_moves_the_execution_authority() {
+    // NEXUS 13, AUTH-006, I-14: at a barrier the agency revokes the old lease and grants a higher epoch; the
+    // execution authority over the actor moves in the ownership map with it; a stale request, an unsupported
+    // checkpoint or a mid-tick attempt changes nothing.
+    let slots = Slots { clock: "host:clock".into(), agency: Some("agency:1".into()), ..Slots::default() };
+    let mut comp = Composition::new("sess:h", &slots, &[]).unwrap();
+    let mut agency = HandoffAgency { leases: LeaseManager::new(), checkpoints: Vec::new(), supports: 1 };
+    agency.leases.grant("actor:1", "executor:default").unwrap();
+    let checkpoint = agency.execution_checkpoint("actor:1").unwrap();
+    assert_eq!(checkpoint.get("progress"), Some(&Value::Int(3)));
+    let mut req = handoff("host:claim:1", "executor:default", "host:view", 1, 2, 1);
+    req.checkpoint = checkpoint;
+    let r = comp.hand_off(&mut agency, req).unwrap();
+    assert_eq!((r.status.clone(), r.authority_revision.as_deref()), (Status::Completed, Some("epoch:2")));
+    assert_eq!(comp.ownership.owner(family::DECISIONS, Authority::Execution, Some("actor:1")), Some("host:view"), "the new executor holds the actor's execution authority");
+    assert!(agency.leases.validate("actor:1", "executor:default", 1).is_err(), "the old executor's epoch is fenced (I-14)");
+    assert!(agency.leases.validate("actor:1", "host:view", 2).is_ok());
+    // A stale request names the old executor and epoch: refused, nothing moves.
+    let e = comp.hand_off(&mut agency, handoff("host:claim:2", "executor:default", "host:other", 1, 2, 1)).unwrap_err();
+    assert_eq!(e.code, ErrorCode::NotAuthorised);
+    assert_eq!(comp.ownership.owner(family::DECISIONS, Authority::Execution, Some("actor:1")), Some("host:view"));
+    // An unsupported checkpoint version: refused, nothing moves.
+    let e = comp.hand_off(&mut agency, handoff("host:claim:3", "host:view", "host:other", 2, 3, 7)).unwrap_err();
+    assert_eq!(e.code, ErrorCode::IncompatibleVersion);
+    assert_eq!(comp.ownership.owner(family::DECISIONS, Authority::Execution, Some("actor:1")), Some("host:view"), "a refused hand-over leaves the authority where it was");
+    assert_eq!(agency.leases.current("actor:1").unwrap().holder, "host:view");
+    // A granted epoch that is not higher, and a hand-over in the middle of a tick, are refused before anyone is asked.
+    assert_eq!(comp.hand_off(&mut agency, handoff("host:claim:4", "host:view", "host:other", 2, 2, 1)).unwrap_err().code, ErrorCode::PreconditionFailed);
+    comp.coordinator.begin_tick(1, "sess:h:tx:1").unwrap();
+    comp.coordinator.advance_barrier(Barrier::B3WorldCommit).unwrap();
+    assert_eq!(comp.hand_off(&mut agency, handoff("host:claim:5", "host:view", "host:other", 2, 3, 1)).unwrap_err().code, ErrorCode::InvalidTransition);
+    assert_eq!(agency.leases.current("actor:1").unwrap().holder, "host:view");
+}
+

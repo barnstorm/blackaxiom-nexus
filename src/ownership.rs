@@ -291,6 +291,19 @@ impl OwnershipMap {
         }
     }
 
+    /// Removes the grant held over `family`/`authority` for `partition`, returning its holder; `UnknownReference`
+    /// when none is held. Used to put a map back as it was after a failed transfer.
+    pub fn revoke(&mut self, family: &str, authority: Authority, partition: Option<&str>) -> Result<Option<String>> {
+        let held = self.exclusive_grants(family, authority).find(|g| g.partition.as_deref() == partition).cloned();
+        match held {
+            Some(g) => {
+                self.grants.remove(&g);
+                Ok(Some(g.owner))
+            }
+            None => Err(NexusError::new(ErrorCode::UnknownReference, format!("no {} authority over {} to revoke", authority.as_str(), scope(family, partition)))),
+        }
+    }
+
     pub fn grants(&self) -> impl Iterator<Item = &Grant> {
         self.grants.iter()
     }

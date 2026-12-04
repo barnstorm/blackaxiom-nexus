@@ -54,6 +54,21 @@ pub trait NarrativeRunner {
     fn submit_narrative_input(&mut self, operation_id: &str, input_type: &str, payload: Value) -> Result<Receipt>;
 }
 
+// ------------------------------------------------------------------------------------------- NEXUS §13: Activity hand-over
+
+/// Handing an actor's activity between executors at a barrier (NEXUS §13; `execution.checkpoint` and
+/// `execution.fencing`; AUTH-006, AUTH-007, I-14). The agency that executes an actor's activity implements it.
+pub trait ActivityHandoff {
+    /// The actor's resumable activity at a safe point: what the destination executor needs to carry it on
+    /// (profile, progress, outstanding intents and their reservations), as data.
+    fn execution_checkpoint(&self, actor_id: &str) -> Result<Value>;
+    /// Transfers the actor: the executor named must hold the actor's current lease at `revoked_epoch` (I-14), the
+    /// checkpoint version must be one this agency supports, and the lease is revoked and granted to
+    /// `to_executor` at the higher `granted_epoch`. On any refusal nothing changes: the prior executor keeps its
+    /// lease. The receipt's `authority_revision` names the new epoch.
+    fn hand_off(&mut self, req: &HandoffRequest) -> Result<Receipt>;
+}
+
 /// Resource reservation request (NEXUS §13, `reservation.acquire`).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Reservation {

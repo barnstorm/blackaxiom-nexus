@@ -3,7 +3,7 @@
 //! This module links NO engine crate. Any slot (world, agency, narrative, host) can be filled by a
 //! BlackAxiom engine or by external/host code implementing `Provider` and the optional contract traits.
 
-use crate::contract::{Advance, DecisionCollector, InterventionClass, InterventionDecision, NarrativeRequest, NarrativeRunner};
+use crate::contract::{ActivityHandoff, Advance, DecisionCollector, HandoffRequest, InterventionClass, InterventionDecision, NarrativeRequest, NarrativeRunner};
 use crate::contract::INPUT_RECORD_TASK_RESULT;
 use crate::coordinator::{Barrier, ComponentCheckpoint, Coordinator, CoordinatorLimits, TxDecision, ENGINE_TYPE};
 use crate::error::{ErrorCode, NexusError, Result};
@@ -87,6 +87,37 @@ impl Composition {
     pub fn submit_as<W: Provider + ?Sized>(&self, issuer: &str, state_family: &str, partition: Option<&str>, world: &mut W, intent: &Intent) -> Result<Receipt> {
         self.ownership.authorise(state_family, Authority::Write, issuer, partition)?;
         world.submit(intent)
+    }
+
+    /// Hands an actor's activity between executors at a barrier (NEXUS §13, AUTH-006): the composition is at one
+    /// (B7 after a tick, B0 before the next), the granted epoch is higher than the revoked, the agency revokes
+    /// the old lease and grants the new one (`ActivityHandoff::hand_off`), and the execution authority over the
+    /// actor moves in the ownership map with it. Any refusal leaves the map, and the agency, as they were.
+    pub fn hand_off(&mut self, agency: &mut dyn ActivityHandoff, req: HandoffRequest) -> Result<Receipt> {
+        if !matches!(self.coordinator.barrier(), Barrier::B0FreezeInputs | Barrier::B7PublishHost) {
+            return Err(NexusError::new(ErrorCode::InvalidTransition, format!("an activity changes hands at a barrier, not at {:?}", self.coordinator.barrier())));
+        }
+        if req.granted_epoch <= req.revoked_epoch {
+            return Err(NexusError::new(ErrorCode::PreconditionFailed, format!("the granted epoch {} must be higher than the revoked {}", req.granted_epoch, req.revoked_epoch)));
+        }
+        let actor = req.actor_id.as_str();
+        let before = self.ownership.owner(family::DECISIONS, Authority::Execution, Some(actor)).map(str::to_string);
+        self.ownership.transfer(family::DECISIONS, Authority::Execution, Some(actor), &req.to_executor)?;
+        match agency.hand_off(&req) {
+            Ok(r) => Ok(r),
+            Err(e) => {
+                // Put the authority back as it was (NEXUS §13: a failed transfer changes nothing).
+                match before {
+                    Some(prev) => {
+                        self.ownership.transfer(family::DECISIONS, Authority::Execution, Some(actor), &prev)?;
+                    }
+                    None => {
+                        self.ownership.revoke(family::DECISIONS, Authority::Execution, Some(actor))?;
+                    }
+                }
+                Err(e)
+            }
+        }
     }
 
     /// Evaluates a narrative request against registered authority (AUTH-003, AUTH-004) and an optional

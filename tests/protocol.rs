@@ -79,7 +79,7 @@ fn version_negotiation() {
 }
 
 #[test]
-fn intent_hash_ignores_operation_id_only() {
+fn intent_hash_ignores_the_operation_id_the_tick_and_the_expected_revisions() {
     let mut i = Intent {
         operation_id: "operation:1".into(),
         issuer_id: "host:a".into(),
@@ -93,7 +93,11 @@ fn intent_hash_ignores_operation_id_only() {
     };
     let h = i.payload_hash();
     i.operation_id = "operation:2".into();
-    assert_eq!(h, i.payload_hash());
+    i.effective_tick = Some(9);
+    i.expected_revisions.insert("edict:w1".into(), "r7".into());
+    assert_eq!(h, i.payload_hash(), "the id, the tick and the expected revisions are not what the operation does");
+    i.execution_epoch = Some(5);
+    assert_ne!(h, i.payload_hash(), "the execution epoch is");
     i.parameters = Value::map([("q", 6.into())]);
     assert_ne!(h, i.payload_hash());
     assert_eq!(Intent::from_value(&i.to_value()).unwrap(), i);
