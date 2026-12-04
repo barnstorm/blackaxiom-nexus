@@ -432,7 +432,7 @@ over NEXUS. Its 48 behaviours (audited 2026-12-01, `blackaxiom-vision/audit/link
 | What link does | Specification | Where it goes |
 |---|---|---|
 | Creating and retiring agents | ANIMUS §7 | ANIMUS (`agent.create` through the contract, built) |
-| An actor's location following the individual's arrival | ANIMUS AUTH-005 | ANIMUS's projection from provider events (to do) |
+| An actor's location following the individual's arrival | ANIMUS AUTH-005 | Built (animus `6a5085f`): the kernel writes an actor's location from the world's committed `individual.arrived`, whoever may see it (5.3: projections in step 2, observations sorted in step 3), and an actor with no location of its own takes up its individual's `place_id` (`SharedQuery::EntityAttr`, asked of the world its entity names) at registration, creation and restore (`tests/location_world.rs`). The legacy link path keeps its own until link goes |
 | Updating the actor's beliefs from the world's committed records | ANIMUS A11 | ANIMUS's projection over the world's `belief.updated` and `SharedQuery::Beliefs`, built (animus `c3f7ae6`, `067445f`); the copy *rule* stays frozen in link (below) |
 
 **Frozen by the project owner (D4): not moved, not extended, not removed.** These are rule-3 machinery: choosing or
