@@ -24,6 +24,8 @@ struct ExternalWorld {
     entities: BTreeMap<String, (String, bool)>,
     rels: BTreeMap<(String, String, String), i64>,
     beliefs: BTreeMap<(String, String), bool>,
+    /// Goals the mock world keeps: (holder, name) -> status.
+    goals: BTreeMap<(String, String), String>,
     events: Vec<Event>,
     receipts: BTreeMap<String, Receipt>,
     scopes: Vec<String>,
@@ -50,6 +52,7 @@ impl ExternalWorld {
             entities: BTreeMap::new(),
             rels: BTreeMap::new(),
             beliefs: BTreeMap::new(),
+            goals: BTreeMap::new(),
             events: Vec::new(),
             receipts: BTreeMap::new(),
             submitted: Vec::new(),
@@ -137,6 +140,14 @@ impl Provider for ExternalWorld {
                 .find(|f| f.predicate == predicate && subject.as_deref().map_or(true, |s| f.subject == s))
                 .map(|f| vec![Value::map([("value", f.value.clone())])])
                 .unwrap_or_default(),
+            SharedQuery::Goals { holder, name } => self
+                .goals
+                .iter()
+                .filter(|((h, n), _)| h == &holder && name.as_deref().map_or(true, |want| n == want))
+                .map(|((h, n), status)| {
+                    Value::map([("id", format!("goal:{h}:{n}").into()), ("holder", h.as_str().into()), ("name", n.as_str().into()), ("status", status.as_str().into())])
+                })
+                .collect(),
             // The mock keeps only what a holder knows, so a belief reads as known with full confidence.
             SharedQuery::Beliefs { holder, subject: _ } => self
                 .beliefs

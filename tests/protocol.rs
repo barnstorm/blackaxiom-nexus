@@ -311,6 +311,16 @@ fn an_intent_carries_the_revision_each_authority_is_expected_at() {
 }
 
 #[test]
+fn shared_query_asks_what_a_holder_wants() {
+    // NEXUS 7 / ANIMUS A11: an agency reads a world-owned goal record through the contract, beside the events.
+    let q = SharedQuery::Goals { holder: "individual:1".into(), name: Some("example:find_report".into()) };
+    let v = q.to_value();
+    assert_eq!(v.get("kind").and_then(Value::as_str), Some("goals"));
+    assert_eq!(SharedQuery::try_from_value(&v).unwrap(), Some(q));
+    assert_eq!(SharedQuery::try_from_value(&SharedQuery::Goals { holder: "individual:1".into(), name: None }.to_value()).unwrap(), Some(SharedQuery::Goals { holder: "individual:1".into(), name: None }));
+}
+
+#[test]
 fn an_event_filter_matches_each_of_its_fields_and_the_journal_scope_is_checked() {
     let ev = |tick: Tick, ty: &str, actor: Option<&str>, corr: Option<&str>| Event {
         event_id: format!("w:ev:{ty}"),

@@ -88,6 +88,10 @@ pub enum SharedQuery {
     /// value, confidence, sources, fact?}` items; the observer must hold the holder's belief policy or be
     /// unrestricted, else nothing.
     Beliefs { holder: String, subject: Option<String> },
+    /// The goals a holder has, as the world keeps them (NEXUS §7: persistent goals are the world's, with
+    /// authorised updates from agency), optionally one by name. Returns `{id, holder, name, status, deadline_tick?,
+    /// priority?}` items with the world's status (active, completed, expired, cancelled).
+    Goals { holder: String, name: Option<String> },
 }
 
 impl SharedQuery {
@@ -131,6 +135,15 @@ impl SharedQuery {
                 }
                 Value::Map(m)
             }
+            SharedQuery::Goals { holder, name } => {
+                let mut m = BTreeMap::new();
+                m.insert("kind".into(), "goals".into());
+                m.insert("holder".into(), holder.as_str().into());
+                if let Some(n) = name {
+                    m.insert("name".into(), n.as_str().into());
+                }
+                Value::Map(m)
+            }
         }
     }
 
@@ -157,6 +170,7 @@ impl SharedQuery {
             })),
             "world_fact" => Ok(Some(SharedQuery::WorldFact { predicate: req_str(v, "predicate")?, subject: opt_s("subject") })),
             "beliefs" => Ok(Some(SharedQuery::Beliefs { holder: req_str(v, "holder")?, subject: opt_s("subject") })),
+            "goals" => Ok(Some(SharedQuery::Goals { holder: req_str(v, "holder")?, name: opt_s("name") })),
             _ => Ok(None),
         }
     }
