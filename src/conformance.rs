@@ -2,14 +2,14 @@
 
 use crate::error::ErrorCode;
 use crate::message::{Intent, Status};
-use crate::provider::{journal, EventFilter, Observer, Provider};
+use crate::provider::{EventFilter, Observer, Provider};
 use crate::value::Value;
 
-/// Checks the submission contract: idempotent resubmission, payload-conflict rejection,
-/// status lookup, side-effect-free reads and monotonic frontiers.
-pub fn check_submission_contract(p: &mut dyn Provider, intent: &Intent) -> Result<(), String> {
+/// Checks the submission contract on the provider's journal `scope`: idempotent resubmission, payload-conflict
+/// rejection, status lookup, side-effect-free reads and monotonic frontiers.
+pub fn check_submission_contract(p: &mut dyn Provider, scope: &str, intent: &Intent) -> Result<(), String> {
     let obs = Observer::unrestricted("conformance");
-    let before = p.get_frontier("world").map_err(|e| e.to_string())?;
+    let before = p.get_frontier(scope).map_err(|e| e.to_string())?;
 
     let r1 = p.submit(intent).map_err(|e| format!("submit: {e}"))?;
     if r1.operation_id != intent.operation_id {
@@ -33,14 +33,14 @@ pub fn check_submission_contract(p: &mut dyn Provider, intent: &Intent) -> Resul
         return Err("status operation id mismatch".into());
     }
 
-    let f1 = p.get_frontier("world").map_err(|e| e.to_string())?;
+    let f1 = p.get_frontier(scope).map_err(|e| e.to_string())?;
     match p.query_at(None, &Value::map([]), &obs) {
         Ok(_) => {}
         Err(e) if e.code == crate::ErrorCode::InvalidSchema => {}
         Err(e) => return Err(format!("query: {e}")),
     }
-    p.read_events(journal::WORLD, 0, None, &EventFilter::any(), &obs, 1000).map_err(|e| format!("read_events: {e}"))?;
-    let f2 = p.get_frontier("world").map_err(|e| e.to_string())?;
+    p.read_events(scope, 0, None, &EventFilter::any(), &obs, 1000).map_err(|e| format!("read_events: {e}"))?;
+    let f2 = p.get_frontier(scope).map_err(|e| e.to_string())?;
     if f1 != f2 {
         return Err("reads must not change the frontier".into());
     }
@@ -51,20 +51,20 @@ pub fn check_submission_contract(p: &mut dyn Provider, intent: &Intent) -> Resul
 }
 
 /// Checks stale-cursor detection: reading beyond the provider head must return `StaleCursor`.
-pub fn check_stale_cursor(p: &dyn Provider) -> Result<(), String> {
+pub fn check_stale_cursor(p: &dyn Provider, scope: &str) -> Result<(), String> {
     let obs = Observer::unrestricted("conformance");
-    let head = p.get_frontier("world").map_err(|e| e.to_string())?.cursor;
-    match p.read_events(journal::WORLD, head + 100, None, &EventFilter::any(), &obs, 10) {
+    let head = p.get_frontier(scope).map_err(|e| e.to_string())?.cursor;
+    match p.read_events(scope, head + 100, None, &EventFilter::any(), &obs, 10) {
         Err(e) if e.code == ErrorCode::StaleCursor => Ok(()),
         other => Err(format!("expected STALE_CURSOR beyond head {head}, got {other:?}")),
     }
 }
 
 /// Checks that an unauthorised observer cannot read restricted events and that its cursor still advances (I-06, I-16).
-pub fn check_filtered_cursor(p: &dyn Provider, restricted_policy: &str) -> Result<(), String> {
-    let head = p.get_frontier("world").map_err(|e| e.to_string())?.cursor;
+pub fn check_filtered_cursor(p: &dyn Provider, scope: &str, restricted_policy: &str) -> Result<(), String> {
+    let head = p.get_frontier(scope).map_err(|e| e.to_string())?.cursor;
     let restricted = Observer::scoped("conformance:unauthorised", &[]);
-    let page = p.read_events(journal::WORLD, 0, None, &EventFilter::any(), &restricted, (head as usize).saturating_add(1)).map_err(|e| e.to_string())?;
+    let page = p.read_events(scope, 0, None, &EventFilter::any(), &restricted, (head as usize).saturating_add(1)).map_err(|e| e.to_string())?;
     if page.next_cursor != head {
         return Err(format!("filtered cursor must advance to head {head}, got {}", page.next_cursor));
     }
