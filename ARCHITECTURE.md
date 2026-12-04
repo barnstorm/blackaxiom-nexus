@@ -278,8 +278,8 @@ OMEN 1f496af, ORACLE 2159ac1, SCRIBE 91c34ca, link f6c60f6). Each line was read 
 unless it says so. Check the source before relying on any line here. The full list, one task for each gap with
 its evidence, is in the task list: `tw project:blackaxiom +vision`.
 Re-checked on 2026-12-04 (evening) at NEXUS a012fa2, EDICT 8359044, ANIMUS 7b8de79, OMEN 3acff46, ORACLE 807b90f,
-SCRIBE 347161e, link 56de48c, godot 96da692, game 638be85, settlement df91bed and the new host library
-`blackaxiom-host` 86ae3e8; a row or bullet that names a commit is that commit's.
+SCRIBE 226f206, link 56de48c, godot 96da692, game 638be85, settlement df91bed and the new host library
+`blackaxiom-host` 2dc2b4c; a row or bullet that names a commit is that commit's.
 
 **Specified and not built.**
 
@@ -439,10 +439,10 @@ package and kind:
   `23eb1da`); the first tick replaying the whole setup journal and overflowing the observation queue (nexus `8a695be`,
   host `86ae3e8`, animus `7b8de79`). On the heads of that evening (`baseline/ingame-phase9f`, parity against the
   link-based baseline binary): seven tests, save and load, 22-seed replay, notice gap 0.2, reprisals 45 against 45,
-  deterministic, 28 ticks/s. The proofs on the composition: alife's 7 runs and 33 expectations pass; Corvasse's 49 of
-  52 runs and 165 of 168, the three left being the `every_week` checks (kind `each_tick`), which read every stepped
-  tick from tick 2 while under NEXUS §11 the first hanging lands at tick 3. A first-tick bound on `each_tick` is a
-  field in SCRIBE's frozen run language, so the owner's; the proofs that had a tick constant moved (Bill, 2026-12-04).
+  deterministic, 28 ticks/s. The proofs on the composition all pass: alife's 7 runs and 33 expectations, Corvasse's 52
+  runs and 168 expectations (scribe `226f206`: `each_tick` reads from a stated tick, and the campaign proofs read
+  from tick 3, the first week the order of NEXUS §11 gives a hanging). The game copy's adapter hands the project's
+  promotion declarations to the session and keeps no rule of its own.
 
 
 ## blackaxiom-link: what it is doing, and where each piece goes
@@ -521,6 +521,12 @@ the composition does, and link executed it in the same tick. The proof scenarios
 to the specified one: alife `run:brawl`'s two `core:deactivate_individual` steps from tick 5 to 4 (the hold is probed while it
 is still on), and the Corvasse campaign expectations by one tick (the first hanging lands at tick 3). No tolerance changes;
 every check keeps its meaning.
+
+**`each_tick`'s window (Bill, 2026-12-04: "link was a stopgap, it should not taint our work").** A proof that recurs
+states the first tick it reads (`from`); the default is unchanged, so no other proof moves. The Corvasse campaign
+proofs read from tick 3, the first week the specified order gives a hanging. A rule of a game that assumed a narrative
+effect in the same tick as its trigger (link's order) moves one tick or is made robust to that latency; the
+composition's order stays (NEXUS §11: a request that observes tick T lands at T+1).
 
 **Bill's working rule of 2026-12-02** (tw 553), which governs everything from the host proofs on: "Godot and any game
 are implementors of these engines, NOT the other way round. Keep the split clean." Applied: no engine, NEXUS, SCRIBE
