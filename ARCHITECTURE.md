@@ -356,7 +356,8 @@ package and kind:
     adjustments written as data;
   - ORACLE: its algorithm library (specified as optional, §16);
   - `blackaxiom-link`: promotion rules, the template that turns an actor's action into a world command, the
-    `resolve_priority` request parameter, and the rule that copies beliefs;
+    `resolve_priority` request parameter, and the rule that copies beliefs (released 2026-12-04: not extended, they go
+    with link; see D4, blackaxiom-link only, under Decisions);
   - SCRIBE: the step and expectation languages of its runs, including a `check` expectation that is an EDICT
     expression; the stand-in host policy;
   - the settlement composition: a hand-written table of candidates ranked by ORACLE.
@@ -449,13 +450,14 @@ over NEXUS. Its 48 behaviours (audited 2026-12-01, `blackaxiom-vision/audit/link
 | An actor's location following the individual's arrival | ANIMUS AUTH-005 | Built (animus `6a5085f`): the kernel writes an actor's location from the world's committed `individual.arrived`, whoever may see it (5.3: projections in step 2, observations sorted in step 3), and an actor with no location of its own takes up its individual's `place_id` (`SharedQuery::EntityAttr`, asked of the world its entity names) at registration, creation and restore (`tests/location_world.rs`). The legacy link path keeps its own until link goes |
 | Updating the actor's beliefs from the world's committed records | ANIMUS A11 | ANIMUS's projection over the world's `belief.updated` and `SharedQuery::Beliefs`, built (animus `c3f7ae6`, `067445f`); the copy *rule* stays frozen in link (below) |
 
-**Frozen by the project owner (D4): not moved, not extended, not removed.** These are rule-3 machinery: choosing or
-policy written as data. Each is listed with what depends on it until the owner rules.
+**Released by the project owner (D4, blackaxiom-link only, 2026-12-04): not extended, not replaced in place; they go
+with link.** These were rule-3 machinery, choosing or policy written as data. What stands in their place is built in the
+session and the composition, and SCRIBE's living runs move onto it:
 
-- promotion rules (who becomes an actor; `WhenFull`, `PromotionRule`);
-- the action template that turns an actor's action into a world command (`performs`, `fill_text`, `$account`);
-- `resolve_priority`;
-- the rule that copies the world's beliefs into an actor's record.
+- promotion rules (who becomes an actor): a host question with a fixed-order default (`BlackAxiomSession::set_promotion_callback`);
+- the action template: an action's `performs` in the vocabulary, its `params` mapping filled by the session;
+- `resolve_priority`: the composition routes narrative requests in its own order (NEXUS §11);
+- the rule that copies beliefs: none; beliefs are the world's, with ANIMUS's puts through the contract.
 
 **Stays with the host (it is not glue).**
 
@@ -488,6 +490,13 @@ are implementors of these engines, NOT the other way round. Keep the split clean
 or link source names a host; a host fills a slot by implementing a NEXUS contract and the composition drives it like any
 engine; the engines are optional modules behind build features in the host library; proofs 6a to 6c are built that way
 round; `scribe bundle` and its `bindings` are a stopgap for link until the game composes itself from the exports.
+
+**D4, blackaxiom-link only (Bill, 2026-12-04): "You can't be blocked by changes to a thing that shouldn't exist."** The four
+frozen pieces in `blackaxiom-link` are released from D4 (a): they are not extended, and they go with link. Their
+replacements are the ones the session already runs on: promotion as a host question with a fixed-order default, an
+action's `performs` from the vocabulary, the composition's routing of narrative requests, and no belief copy (beliefs are
+the world's). SCRIBE's living runs move onto the composition on them; link is deleted once the game has moved. Every
+other frozen piece on the list above stays frozen as D4 (a) says.
 
 ## For people and agents changing these repositories
 
