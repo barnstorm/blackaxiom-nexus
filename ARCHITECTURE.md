@@ -330,8 +330,8 @@ package and kind:
   longer SCRIBE: it loads the narrative as the readable pack with OMEN alone. The Godot host links the settlement
   composition and `blackaxiom-link`; the host library no longer contains the editor.
 - The `vision` composition registers its ownership map (NEXUS §7). ANIMUS projects relationship dimensions,
-  memberships and capabilities from committed world events in that profile. Persistent beliefs still need an
-  authoritative write path through the world. The legacy `blackaxiom-link` path also copies world belief updates
+  memberships and capabilities from committed world events in that profile. Persistent beliefs and goals are the
+  world's when a world declares the family, with ANIMUS's authorised puts (animus `b25a2bd`, `4023aae`; EDICT `7ee0561`, `99c5d5c`). The legacy `blackaxiom-link` path also copies world belief updates
   into the actor and writes beliefs into ANIMUS at promotion and release.
 - Second copies of shared things (rule 2): ORACLE's own message envelope; EDICT's two stores for one relationship.
   (Removed on 2026-12-03: ANIMUS's own lease and ANIMUS's and OMEN's own world-event types, now NEXUS's. Earlier, in
@@ -390,7 +390,10 @@ package and kind:
   the expectations that go through the shared query are checked through it, and the run's `check` form (an EDICT
   expression) was not extended. In the Corvasse game copy, the `session_world.gd` adapter used `BlackAxiomSession`
   and passed all seven headless game tests. Over 20 seeds it matched the legacy backend's 45 reprisals and had
-  a largest mean weekly notice gap of 0.2. Seeds 7 and 17 still had different late-campaign marching patterns.
+  a largest mean weekly notice gap of 0.2. Seeds 7 and 17 still had different late-campaign marching patterns; the
+  first divergence is traced (tw 0ecca2b2, closed; `audit/divergence-seeds-7-17.json`): the game's rules react to
+  where a narrative request's commit sits within a tick, and the composition routes it at B6 for the next boundary
+  (NEXUS §11). The game agent was told on the bus.
   The phase 7 projection rerun matched the prior session's notice, reprisals and reprisal attempts week by week
   across all 20 seeds. The difference against the legacy backend persists. The live Corvasse project still uses
   `BlackAxiomLiving`. Its project needs the symbol declarations from
@@ -415,7 +418,7 @@ over NEXUS. Its 48 behaviours (audited 2026-12-01, `blackaxiom-vision/audit/link
 | Handing host tasks out at B7 | §11 B7 | the host SDK over the NEXUS session (§16) |
 | The narrative epoch, its requests to the world, receipts back into OMEN | §11 B5/B6, §12.3 | `omen::ProviderView` + `nexus::NarrativeRunner` (built); requests routed to the world and outcomes returned in `Composition::step_tick` (built; `nexus/tests/composition.rs`) |
 | A bound role acting as an individual | §14, AUTH-003 | the ownership map's execution authority (built in `Composition::handle_narrative_request`) |
-| Claiming and releasing an actor between executors, fencing epochs | §13, AUTH-006 | `nexus::HandoffRequest` (message built; procedure to do) |
+| Claiming and releasing an actor between executors, fencing epochs | §13, AUTH-006 | `nexus::ActivityHandoff` and `Composition::hand_off` (built, nexus `e0d27b1`), over ANIMUS's NEXUS leases (animus `9e5292c`); the Godot session's `claim` and `release` use it (godot `126f2d4`). The legacy link path keeps its own until link goes |
 | Checkpoint, save, replay by log | §18, §19 | `Composition::checkpoint` and `restore` retain the coordinator's state. The host session uses a coordinated checkpoint for its save. Replay and first-divergence reporting in NEXUS remain open |
 | The identity map (agent id to world id) | §4, §7 | The world owns entity identity. `BlackAxiomSession` supplies the export's bindings to ANIMUS as world record references. ANIMUS retains the references in its checkpoint and uses them to resolve actor fields against the event's source. |
 | Operation-id mapping | §9, §12.1 | the composition |
@@ -465,6 +468,12 @@ The tasks are `tw project:blackaxiom +vision +decide`.
 | **D6** Shared vocabulary questions | As recommended: keep the `core:` names with true owners `edict:core`/`omen:core`; one predicate symbol for a fact and a belief; keep unqualified built-in names; needs and preferences are attributes of the actor's entity type, archetypes are not shared; the actor's action is the shared action symbol and its definition names the world action that carries it out; attribute ids are bare keys with an optional `of` list. | Renaming built-ins (changes saved data and the game); a second symbol kind for beliefs. | A clash in the `core:` namespace, or a saved-data migration. |
 | **D7** Reference scenarios in engine crates | Keep them as neutral reference content; do not add to them. | Remove them from the engines. | A scenario grows game-specific content. |
 | **D8** Document disagreements found by the audit | They stand as reported. Where the documents are already aligned, the aligned reading applies and rules: a specification over ARCHITECTURE.md, a README and the code; rule 3 over a specification; the three rules over everything. No separate rulings. | A ruling per disagreement now. | A phase reaches a disagreement that the aligned reading does not settle. |
+
+**Bill's working rule of 2026-12-02** (tw 553), which governs everything from the host proofs on: "Godot and any game
+are implementors of these engines, NOT the other way round. Keep the split clean." Applied: no engine, NEXUS, SCRIBE
+or link source names a host; a host fills a slot by implementing a NEXUS contract and the composition drives it like any
+engine; the engines are optional modules behind build features in the host library; proofs 6a to 6c are built that way
+round; `scribe bundle` and its `bindings` are a stopgap for link until the game composes itself from the exports.
 
 ## For people and agents changing these repositories
 
