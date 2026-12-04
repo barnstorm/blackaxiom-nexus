@@ -485,6 +485,12 @@ The tasks are `tw project:blackaxiom +vision +decide`.
 | **D7** Reference scenarios in engine crates | Keep them as neutral reference content; do not add to them. | Remove them from the engines. | A scenario grows game-specific content. |
 | **D8** Document disagreements found by the audit | They stand as reported. Where the documents are already aligned, the aligned reading applies and rules: a specification over ARCHITECTURE.md, a README and the code; rule 3 over a specification; the three rules over everything. No separate rulings. | A ruling per disagreement now. | A phase reaches a disagreement that the aligned reading does not settle. |
 
+**F5, the proofs' order (Bill, 2026-12-04: "do it").** NEXUS §11 routes a narrative request for the next permitted world boundary;
+the composition does, and link executed it in the same tick. The proof scenarios that were written against link's order move
+to the specified one: alife `run:brawl`'s two `core:deactivate_individual` steps from tick 5 to 4 (the hold is probed while it
+is still on), and the Corvasse campaign expectations by one tick (the first hanging lands at tick 3). No tolerance changes;
+every check keeps its meaning.
+
 **Bill's working rule of 2026-12-02** (tw 553), which governs everything from the host proofs on: "Godot and any game
 are implementors of these engines, NOT the other way round. Keep the split clean." Applied: no engine, NEXUS, SCRIBE
 or link source names a host; a host fills a slot by implementing a NEXUS contract and the composition drives it like any
