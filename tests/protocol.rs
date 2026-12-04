@@ -296,9 +296,14 @@ fn an_intent_carries_the_revision_each_authority_is_expected_at() {
     assert_eq!(v.get("expected_revisions"), Some(&Value::map([("edict:w1", "r108".into())])));
     assert!(v.get("expected_revision").is_none(), "one name for the thing");
     assert_eq!(Intent::from_value(&v).unwrap(), i);
+    // The semantic payload is what the operation does: a retry with new expected revisions or a new tick is the
+    // same operation; different parameters are not (NEXUS 9).
     let h1 = i.payload_hash();
     i.expected_revisions.insert("edict:w1".into(), "r109".into());
-    assert_ne!(i.payload_hash(), h1, "the expected revisions are part of the semantic payload");
+    i.effective_tick = Some(26);
+    assert_eq!(i.payload_hash(), h1);
+    i.parameters = Value::map([("quantity", 6.into())]);
+    assert_ne!(i.payload_hash(), h1);
     i.expected_revisions.clear();
     let bare = i.to_value();
     assert!(bare.get("expected_revisions").is_none(), "none expected: nothing written, and nothing read");

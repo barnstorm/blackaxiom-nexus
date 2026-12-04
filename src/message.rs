@@ -207,11 +207,15 @@ impl Intent {
         })
     }
 
-    /// Canonical hash of the semantic payload (everything except the operation id).
+    /// Canonical hash of the semantic payload: what the operation does. The operation id, the tick it is
+    /// scheduled for and the revisions it expects are not part of it (NEXUS §9: a retry may carry a new tick or
+    /// new expected revisions and still be the same operation; a different payload under the same id is refused).
     pub fn payload_hash(&self) -> String {
         let mut v = self.to_value();
         if let Value::Map(m) = &mut v {
             m.remove("operation_id");
+            m.remove("effective_tick");
+            m.remove("expected_revisions");
         }
         json::hash(&v)
     }
