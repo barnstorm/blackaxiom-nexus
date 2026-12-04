@@ -83,6 +83,18 @@ impl Composition {
         self.ownership.register(family::DECISIONS, Authority::Decision, controller, Some(actor_id))
     }
 
+    /// Where the composition starts reading the world's journal at B4. A composition joining a running world resumes
+    /// after the world's frontier (NEXUS §6.3: the stream is resumed strictly after the snapshot's cursor), so its
+    /// first tick delivers what that tick commits and not the world's whole past; a host that wants the past perceived
+    /// (a fresh export's setup) sets 0 before the first tick. Refused once the composition has stepped.
+    pub fn set_world_cursor(&mut self, cursor: Cursor) -> Result<()> {
+        if self.tx_counter != 0 || self.coordinator.tick() != 0 {
+            return Err(NexusError::new(ErrorCode::InvalidTransition, "the world cursor is set before the first tick"));
+        }
+        self.world_cursor = cursor;
+        Ok(())
+    }
+
     /// Checks that `issuer` holds write authority over `state_family` (AUTH-001) before submitting an intent.
     pub fn submit_as<W: Provider + ?Sized>(&self, issuer: &str, state_family: &str, partition: Option<&str>, world: &mut W, intent: &Intent) -> Result<Receipt> {
         self.ownership.authorise(state_family, Authority::Write, issuer, partition)?;

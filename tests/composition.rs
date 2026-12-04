@@ -521,6 +521,44 @@ fn final_receipt_of_an_intent_the_world_queues_reaches_the_agency_at_the_next_b4
         ]
     );
 }
+/// A composition joining a running world reads its journal from the world's frontier (NEXUS §6.3): its first tick
+/// delivers what that tick commits, not the world's whole past. A host that wants the past perceived starts at 0.
+#[test]
+fn a_composition_joining_a_running_world_reads_its_journal_from_the_frontier() {
+    let obs = Observer::unrestricted("cursor");
+    let history = |n: u64| Event {
+        event_id: format!("ext:world:ev:{n}"),
+        source: "ext:world".into(),
+        sequence: n,
+        tick: 1,
+        event_type: "example:past".into(),
+        actor_id: None,
+        subject_ids: vec![format!("thing:{n}")],
+        payload: Value::map([("n", (n as i64).into())]),
+        cause_event_ids: vec![],
+        correlation_id: None,
+        visibility: nexus::provider::PUBLIC_POLICY.into(),
+        schema_version: 1,
+    };
+    fn slots() -> Slots {
+        Slots { clock: "host:clock".into(), world: Some("ext:world".into()), ..Slots::default() }
+    }
+    let mut world = ExternalWorld::new("ext:world");
+    world.events = vec![history(1), history(2), history(3)];
+    let head = Provider::get_frontier(&world, nexus::journal::WORLD).unwrap().cursor;
+    assert_eq!(head, 3, "the world's frontier is after its three events");
+
+    let mut joined = Composition::new("sess:join", &slots(), &[&world]).unwrap();
+    joined.set_world_cursor(head).unwrap();
+    let rep = joined.step_tick(&mut world, None, None, &obs, 2, 100).unwrap();
+    assert!(rep.world_events.is_empty(), "a composition joining a running world does not replay its past: {:?}", rep.world_events);
+    assert_eq!(joined.set_world_cursor(0).unwrap_err().code, ErrorCode::InvalidTransition, "set before the first tick only");
+
+    let mut fresh = Composition::new("sess:fresh", &slots(), &[&world]).unwrap();
+    let rep = fresh.step_tick(&mut world, None, None, &obs, 2, 100).unwrap();
+    assert_eq!(rep.world_events.len(), 3, "from the start, the past is delivered");
+}
+
 #[test]
 fn i17_i18_coordinator_checkpoint_restores_into_a_new_composition_and_the_next_tick_is_the_originals() {
     fn slots() -> Slots {
