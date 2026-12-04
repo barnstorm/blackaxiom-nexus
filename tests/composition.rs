@@ -148,12 +148,21 @@ impl Provider for ExternalWorld {
         Ok(ProjectionPage { frontier: self.frontier(), items })
     }
 
-    fn read_events(&self, after: Cursor, limit: usize, observer: &Observer) -> Result<nexus::provider::EventPage> {
+    fn read_events(&self, scope: &str, after: Cursor, through: Option<Cursor>, filter: &nexus::EventFilter, observer: &Observer, limit: usize) -> Result<nexus::provider::EventPage> {
+        if scope != nexus::journal::WORLD {
+            return Err(NexusError::new(ErrorCode::UnknownReference, format!("no journal {scope}")));
+        }
+        let head = self.events.len() as nexus::Cursor;
+        let through = through.unwrap_or(head);
+        if after > head || through > head {
+            return Err(NexusError::new(ErrorCode::StaleCursor, format!("cursor beyond the journal head {head}")));
+        }
         let mut events = Vec::new();
         let mut next = after;
-        for e in self.events.iter().filter(|e| e.sequence > after).take(limit) {
+        // The range examined is bounded by `through` and by `limit`; the cursor advances past what is not returned.
+        for e in self.events.iter().filter(|e| e.sequence > after && e.sequence <= through).take(limit) {
             next = e.sequence;
-            if observer.may_read(&e.visibility) {
+            if observer.may_read(&e.visibility) && filter.matches(e) {
                 events.push(e.clone());
             }
         }
@@ -233,7 +242,7 @@ impl DecisionCollector for MockAgency {
             action_type: "example:act".into(),
             schema_version: 1,
             effective_tick: Some(tick),
-            expected_revision: None,
+            expected_revisions: Default::default(),
             execution_epoch: None,
             parameters: Value::map([("facts_seen", (page.items.len() as i64).into())]),
         };
@@ -332,6 +341,11 @@ fn i01_i02_i07_i10_composition_runs_with_external_world_not_edict() {
     assert_eq!(rep.narrative_requests.len(), 1);
     // B6: the narrative's request went to the world through the contract, after the agency's intents (B3).
     assert_eq!(world.submitted, vec!["example:act".to_string(), "example:narrow".to_string()]);
+    // NEXUS 8: the world's journal is read by scope, through a cursor, with a filter (conformance kit).
+    nexus::conformance::check_scope_and_through(&world, nexus::journal::WORLD).unwrap();
+    let transfers = world.read_events(nexus::journal::WORLD, 0, None, &nexus::EventFilter::of_type("example:act"), &obs, 100).unwrap();
+    assert_eq!(transfers.events.iter().map(|e| e.event_type.as_str()).collect::<Vec<_>>(), vec!["example:act"]);
+    assert_eq!(transfers.next_cursor, world.events.len() as nexus::Cursor, "the cursor advances past what the filter left out");
     assert_eq!(rep.routed_requests.len(), 1, "{:?}", rep.routed_requests);
 
     // Next tick (B4): the world's receipt for that request goes back to the narrative as a task result.
@@ -376,7 +390,7 @@ fn i05_auth001_auth005_ownership_rejects_overlap_and_non_owner_writes() {
         action_type: "example:act".into(),
         schema_version: 1,
         effective_tick: Some(1),
-        expected_revision: None,
+        expected_revisions: Default::default(),
         execution_epoch: None,
         parameters: Value::Map(BTreeMap::new()),
     };

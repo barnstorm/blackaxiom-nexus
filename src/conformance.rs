@@ -2,7 +2,7 @@
 
 use crate::error::ErrorCode;
 use crate::message::{Intent, Status};
-use crate::provider::{Observer, Provider};
+use crate::provider::{journal, EventFilter, Observer, Provider};
 use crate::value::Value;
 
 /// Checks the submission contract: idempotent resubmission, payload-conflict rejection,
@@ -39,7 +39,7 @@ pub fn check_submission_contract(p: &mut dyn Provider, intent: &Intent) -> Resul
         Err(e) if e.code == crate::ErrorCode::InvalidSchema => {}
         Err(e) => return Err(format!("query: {e}")),
     }
-    p.read_events(0, 1000, &obs).map_err(|e| format!("read_events: {e}"))?;
+    p.read_events(journal::WORLD, 0, None, &EventFilter::any(), &obs, 1000).map_err(|e| format!("read_events: {e}"))?;
     let f2 = p.get_frontier("world").map_err(|e| e.to_string())?;
     if f1 != f2 {
         return Err("reads must not change the frontier".into());
@@ -54,7 +54,7 @@ pub fn check_submission_contract(p: &mut dyn Provider, intent: &Intent) -> Resul
 pub fn check_stale_cursor(p: &dyn Provider) -> Result<(), String> {
     let obs = Observer::unrestricted("conformance");
     let head = p.get_frontier("world").map_err(|e| e.to_string())?.cursor;
-    match p.read_events(head + 100, 10, &obs) {
+    match p.read_events(journal::WORLD, head + 100, None, &EventFilter::any(), &obs, 10) {
         Err(e) if e.code == ErrorCode::StaleCursor => Ok(()),
         other => Err(format!("expected STALE_CURSOR beyond head {head}, got {other:?}")),
     }
@@ -64,12 +64,32 @@ pub fn check_stale_cursor(p: &dyn Provider) -> Result<(), String> {
 pub fn check_filtered_cursor(p: &dyn Provider, restricted_policy: &str) -> Result<(), String> {
     let head = p.get_frontier("world").map_err(|e| e.to_string())?.cursor;
     let restricted = Observer::scoped("conformance:unauthorised", &[]);
-    let page = p.read_events(0, (head as usize).saturating_add(1), &restricted).map_err(|e| e.to_string())?;
+    let page = p.read_events(journal::WORLD, 0, None, &EventFilter::any(), &restricted, (head as usize).saturating_add(1)).map_err(|e| e.to_string())?;
     if page.next_cursor != head {
         return Err(format!("filtered cursor must advance to head {head}, got {}", page.next_cursor));
     }
     if page.events.iter().any(|e| e.visibility == restricted_policy) {
         return Err(format!("restricted event with policy {restricted_policy:?} leaked to unauthorised observer"));
+    }
+    Ok(())
+}
+
+/// Checks the `scope` and `through` of `read_events` (NEXUS §8): the journal the provider keeps is read, another is
+/// `UnknownReference`, and a `through` beyond the head is `StaleCursor` while one at the head bounds the page.
+pub fn check_scope_and_through(p: &dyn Provider, scope: &str) -> Result<(), String> {
+    let obs = Observer::unrestricted("conformance");
+    let head = p.get_frontier(scope).map_err(|e| e.to_string())?.cursor;
+    match p.read_events("no:such:journal", 0, None, &EventFilter::any(), &obs, 10) {
+        Err(e) if e.code == ErrorCode::UnknownReference => {}
+        other => return Err(format!("an unknown journal must be UNKNOWN_REFERENCE, got {other:?}")),
+    }
+    match p.read_events(scope, 0, Some(head + 1), &EventFilter::any(), &obs, 10) {
+        Err(e) if e.code == ErrorCode::StaleCursor => {}
+        other => return Err(format!("a through-cursor beyond the head must be STALE_CURSOR, got {other:?}")),
+    }
+    let page = p.read_events(scope, 0, Some(head), &EventFilter::any(), &obs, usize::MAX).map_err(|e| e.to_string())?;
+    if page.next_cursor != head {
+        return Err(format!("a page read through the head ends at the head {head}, got {}", page.next_cursor));
     }
     Ok(())
 }

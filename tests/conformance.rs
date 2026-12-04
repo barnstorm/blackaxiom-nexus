@@ -129,7 +129,7 @@ fn i05_i19_bus_profiles_and_capabilities() {
         action_type: "core:emit".into(),
         schema_version: 1,
         effective_tick: None,
-        expected_revision: None,
+        expected_revisions: Default::default(),
         execution_epoch: None,
         parameters: Value::map([]),
     };

@@ -11,9 +11,9 @@ use crate::id::{Cursor, Frontier, Revision, Tick};
 use crate::json;
 use crate::message::{req, req_int, req_str, str_list, Event, Intent, Receipt, Status};
 use crate::ownership::{family, Authority, OwnershipMap, Slots};
-use crate::provider::{Observer, Provider};
+use crate::provider::{journal, EventFilter, Observer, Provider};
 use crate::value::Value;
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 /// Result of one coordinated tick across whichever slots are present.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -290,7 +290,7 @@ impl Composition {
 
         // B4: read committed world events and deliver to agency
         self.coordinator.advance_barrier(Barrier::B4DeliverEvents)?;
-        let event_page = world.read_events(self.world_cursor, budget, observer)?;
+        let event_page = world.read_events(journal::WORLD, self.world_cursor, None, &EventFilter::any(), observer, budget)?;
         self.world_cursor = event_page.next_cursor;
         if let Some(ag) = agency.as_deref_mut() {
             if !event_page.events.is_empty() {
@@ -433,7 +433,7 @@ impl Composition {
                 action_type: r.get("action_type").and_then(Value::as_str).unwrap_or_default().to_string(),
                 schema_version: 1,
                 effective_tick: Some(target_tick + 1),
-                expected_revision: None,
+                expected_revisions: BTreeMap::new(),
                 execution_epoch: None,
                 parameters: r.get("parameters").cloned().unwrap_or_else(|| Value::Map(std::collections::BTreeMap::new())),
             };

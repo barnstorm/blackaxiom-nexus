@@ -2,7 +2,8 @@ use nexus::abi::*;
 use nexus::json;
 use nexus::message::{negotiate, ProtocolVersion};
 use nexus::*;
-use nexus::provider::{event_readable, Observer, PUBLIC_POLICY, WITNESSED};
+use nexus::provider::{event_readable, journal, Observer, PUBLIC_POLICY, WITNESSED};
+use std::collections::BTreeMap;
 
 #[test]
 fn canonical_encoding_sorts_keys_and_hashes_stably() {
@@ -86,7 +87,7 @@ fn intent_hash_ignores_operation_id_only() {
         action_type: "x:y".into(),
         schema_version: 1,
         effective_tick: Some(3),
-        expected_revision: None,
+        expected_revisions: Default::default(),
         execution_epoch: Some(4),
         parameters: Value::map([("q", 5.into())]),
     };
@@ -169,7 +170,7 @@ fn lease_fencing_and_profile_isolation() {
         action_type: "core:emit".into(),
         schema_version: 1,
         effective_tick: None,
-        expected_revision: None,
+        expected_revisions: Default::default(),
         execution_epoch: None,
         parameters: Value::map([]),
     };
@@ -275,6 +276,63 @@ fn session_c_abi_lifecycle_and_checkpoint() {
         sim_destroy(restored);
         sim_destroy(sess);
     }
+}
+
+#[test]
+fn an_intent_carries_the_revision_each_authority_is_expected_at() {
+    // NEXUS 9: expected_revisions is one revision per authority (by provider instance id), not one string.
+    let mut i = Intent {
+        operation_id: "operation:32".into(),
+        issuer_id: "alife:agent:17".into(),
+        actor_ref: Some("individual:17".into()),
+        action_type: "example:transfer_resource".into(),
+        schema_version: 1,
+        effective_tick: Some(25),
+        expected_revisions: BTreeMap::from([("edict:w1".to_string(), "r108".to_string())]),
+        execution_epoch: Some(4),
+        parameters: Value::map([("quantity", 5.into())]),
+    };
+    let v = i.to_value();
+    assert_eq!(v.get("expected_revisions"), Some(&Value::map([("edict:w1", "r108".into())])));
+    assert!(v.get("expected_revision").is_none(), "one name for the thing");
+    assert_eq!(Intent::from_value(&v).unwrap(), i);
+    let h1 = i.payload_hash();
+    i.expected_revisions.insert("edict:w1".into(), "r109".into());
+    assert_ne!(i.payload_hash(), h1, "the expected revisions are part of the semantic payload");
+    i.expected_revisions.clear();
+    let bare = i.to_value();
+    assert!(bare.get("expected_revisions").is_none(), "none expected: nothing written, and nothing read");
+    assert!(Intent::from_value(&bare).unwrap().expected_revisions.is_empty());
+}
+
+#[test]
+fn an_event_filter_matches_each_of_its_fields_and_the_journal_scope_is_checked() {
+    let ev = |tick: Tick, ty: &str, actor: Option<&str>, corr: Option<&str>| Event {
+        event_id: format!("w:ev:{ty}"),
+        source: "w".into(),
+        sequence: 1,
+        tick,
+        event_type: ty.into(),
+        actor_id: actor.map(str::to_string),
+        subject_ids: vec!["market:2".into()],
+        payload: Value::Null,
+        cause_event_ids: vec![],
+        correlation_id: corr.map(str::to_string),
+        visibility: PUBLIC_POLICY.into(),
+        schema_version: 1,
+    };
+    let transferred = ev(25, "resource.transferred", Some("individual:1"), Some("operation:32"));
+    assert!(EventFilter::any().matches(&transferred));
+    assert!(EventFilter::of_type("resource.transferred").matches(&transferred));
+    assert!(!EventFilter::of_type("fact.asserted").matches(&transferred));
+    assert!(EventFilter { entity_id: Some("individual:1".into()), ..EventFilter::any() }.matches(&transferred), "the actor");
+    assert!(EventFilter { entity_id: Some("market:2".into()), ..EventFilter::any() }.matches(&transferred), "a subject");
+    assert!(!EventFilter { entity_id: Some("market:9".into()), ..EventFilter::any() }.matches(&transferred));
+    assert!(EventFilter { correlation_id: Some("operation:32".into()), ..EventFilter::any() }.matches(&transferred));
+    assert!(!EventFilter { min_tick: Some(26), ..EventFilter::any() }.matches(&transferred));
+    assert!(!EventFilter { max_tick: Some(24), ..EventFilter::any() }.matches(&transferred));
+    assert!(EventFilter { min_tick: Some(25), max_tick: Some(25), ..EventFilter::any() }.matches(&transferred));
+    assert_eq!((journal::WORLD, journal::DECISION, journal::NARRATIVE, journal::PRESENTATION, journal::COORDINATOR), ("world", "decision", "narrative", "presentation", "coordinator"));
 }
 
 #[test]

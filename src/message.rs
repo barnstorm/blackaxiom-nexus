@@ -152,7 +152,10 @@ pub struct Intent {
     pub action_type: String,
     pub schema_version: u32,
     pub effective_tick: Option<Tick>,
-    pub expected_revision: Option<String>,
+    /// The revision each authority is expected to be at when this is committed, by provider instance id
+    /// (NEXUS §9 `expected_revisions: {world: r108}`): a provider whose current `Frontier.revision` differs
+    /// answers `RevisionConflict` and changes nothing.
+    pub expected_revisions: BTreeMap<String, String>,
     pub execution_epoch: Option<u64>,
     pub parameters: Value,
 }
@@ -171,8 +174,8 @@ impl Intent {
         if let Some(t) = self.effective_tick {
             m.insert("effective_tick".into(), t.into());
         }
-        if let Some(r) = &self.expected_revision {
-            m.insert("expected_revision".into(), r.as_str().into());
+        if !self.expected_revisions.is_empty() {
+            m.insert("expected_revisions".into(), Value::Map(self.expected_revisions.iter().map(|(k, v)| (k.clone(), v.as_str().into())).collect()));
         }
         if let Some(ep) = self.execution_epoch {
             m.insert("execution_epoch".into(), (ep as i64).into());
@@ -194,7 +197,11 @@ impl Intent {
             schema_version: u32::try_from(req_int(v, "schema_version")?)
                 .map_err(|_| NexusError::new(ErrorCode::InvalidSchema, "schema_version out of range"))?,
             effective_tick: v.get("effective_tick").and_then(Value::as_int),
-            expected_revision: opt_str(v, "expected_revision"),
+            expected_revisions: match v.get("expected_revisions") {
+                None | Some(Value::Null) => BTreeMap::new(),
+                Some(Value::Map(m)) => m.iter().filter_map(|(k, v)| v.as_str().map(|s| (k.clone(), s.to_string()))).collect(),
+                Some(_) => return Err(NexusError::new(ErrorCode::InvalidSchema, "expected_revisions must be an object of strings")),
+            },
             execution_epoch,
             parameters: v.get("parameters").cloned().unwrap_or(Value::Map(BTreeMap::new())),
         })

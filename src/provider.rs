@@ -1,7 +1,7 @@
 //! Provider contract, service descriptors, registry and in-process bus.
 
 use crate::error::{ErrorCode, NexusError, Result};
-use crate::id::{Cursor, Frontier};
+use crate::id::{Cursor, Frontier, Tick};
 use crate::message::{Event, Intent, ProtocolVersion, Receipt, PROTOCOL};
 use crate::value::Value;
 use std::collections::{BTreeMap, BTreeSet};
@@ -13,6 +13,21 @@ pub const PUBLIC_POLICY: &str = "public";
 /// `witnesses`, as the ids the observer token carries. The provider filters by [`event_readable`] before an
 /// event leaves it; a consumer holding several actors' scopes applies the same rule per actor (I-06).
 pub const WITNESSED: &str = "witnessed";
+
+/// The journals NEXUS §10 keeps apart: world, decision, narrative, presentation and coordinator. A provider keeps
+/// one or more and refuses another with `UnknownReference` (the `scope` of `read_events`).
+pub mod journal {
+    /// The world's committed events: the world slot's provider (EDICT, the game's own world, an external service).
+    pub const WORLD: &str = "world";
+    /// What an agency's actors chose and why: the agency's provider.
+    pub const DECISION: &str = "decision";
+    /// The narrative's own record: the narrative's provider.
+    pub const NARRATIVE: &str = "narrative";
+    /// What the audience was shown: the host's.
+    pub const PRESENTATION: &str = "presentation";
+    /// The coordinator's records.
+    pub const COORDINATOR: &str = "coordinator";
+}
 
 pub mod cap {
     pub const STATE_QUERY: &str = "state.query";
@@ -165,6 +180,54 @@ pub fn event_readable(event: &Event, observer: &Observer) -> bool {
         || (event.visibility == WITNESSED && event.witnesses().iter().any(|w| w == &observer.id))
 }
 
+/// Which events a read returns (NEXUS §8 `filter`): a tick range, one entity the event is about (its actor or
+/// one of its subjects), one event type, one correlation id. A field left out matches everything. One shape for
+/// every journal (EDICT's filtered journal query of spec 20 is this).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct EventFilter {
+    pub min_tick: Option<Tick>,
+    pub max_tick: Option<Tick>,
+    pub entity_id: Option<String>,
+    pub event_type: Option<String>,
+    pub correlation_id: Option<String>,
+}
+
+impl EventFilter {
+    /// Every event.
+    pub fn any() -> Self {
+        EventFilter::default()
+    }
+
+    /// One event type.
+    pub fn of_type(event_type: &str) -> Self {
+        EventFilter { event_type: Some(event_type.into()), ..EventFilter::default() }
+    }
+
+    /// Whether `event` passes the filter: each set field must match.
+    pub fn matches(&self, event: &Event) -> bool {
+        if self.min_tick.map_or(false, |t| event.tick < t) || self.max_tick.map_or(false, |t| event.tick > t) {
+            return false;
+        }
+        if let Some(et) = &self.event_type {
+            if &event.event_type != et {
+                return false;
+            }
+        }
+        if let Some(corr) = &self.correlation_id {
+            if event.correlation_id.as_deref() != Some(corr.as_str()) {
+                return false;
+            }
+        }
+        if let Some(ent) = &self.entity_id {
+            let about = event.actor_id.as_deref() == Some(ent.as_str()) || event.subject_ids.iter().any(|s| s == ent);
+            if !about {
+                return false;
+            }
+        }
+        true
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ProjectionPage {
     pub frontier: Frontier,
@@ -199,7 +262,13 @@ pub trait Provider {
     fn describe(&self) -> ServiceDescriptor;
     fn get_frontier(&self, scope: &str) -> Result<Frontier>;
     fn query_at(&self, frontier: Option<&Frontier>, query: &Value, observer: &Observer) -> Result<ProjectionPage>;
-    fn read_events(&self, after: Cursor, limit: usize, observer: &Observer) -> Result<EventPage>;
+    /// The events of the journal `scope` ([`journal`]) after `after` through `through` (none: through the current
+    /// frontier) that pass `filter` and that `observer` may read (NEXUS §8, §10). `limit` bounds the range of the
+    /// journal examined, so `next_cursor` is at most `after + limit`; the page may hold fewer events once
+    /// visibility and the filter apply, and `next_cursor` still advances past them (I-16). `StaleCursor` when
+    /// `after` or `through` is beyond the journal's head; `UnknownReference` for a journal the provider does not
+    /// keep. A read changes nothing.
+    fn read_events(&self, scope: &str, after: Cursor, through: Option<Cursor>, filter: &EventFilter, observer: &Observer, limit: usize) -> Result<EventPage>;
 
     fn validate(&self, _intent: &Intent) -> Result<ValidationResult> {
         Err(NexusError::new(ErrorCode::Unsupported, "validate"))
