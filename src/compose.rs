@@ -57,6 +57,9 @@ pub struct Composition {
     /// narrative's epoch reports a gap in the world's event stream (NEXUS §10, §20; I-15). Configuration, like the
     /// slots it comes from, not restored state: a checkpoint restores only into a composition configured the same way.
     narrative_scope: Option<String>,
+    /// The agency's scope, named by its instance id in the slots: while the host holds it suspended (NEXUS §20; I-23)
+    /// the agency is asked nothing and the events not yet shown to it wait.
+    agency_scope: Option<String>,
 }
 
 impl Composition {
@@ -86,7 +89,20 @@ impl Composition {
             outstanding_requests: Vec::new(),
             pending_outcomes: Vec::new(),
             narrative_scope: slots.narrative.clone(),
+            agency_scope: slots.agency.clone(),
         })
+    }
+
+    /// Whether the agency's scope is suspended (I-23): a host suspends it after the agency failed; until the host
+    /// resumes it, the agency takes no part in a tick.
+    fn agency_suspended(&self) -> bool {
+        self.agency_scope.as_deref().map_or(false, |s| self.coordinator.is_scope_suspended(s))
+    }
+
+    /// Whether the narrative's scope is suspended: by the composition when an epoch reports a gap (I-15), or by the
+    /// host after the narrative failed. An epoch without a gap resumes it.
+    fn narrative_suspended(&self) -> bool {
+        self.narrative_scope.as_deref().map_or(false, |s| self.coordinator.is_scope_suspended(s))
     }
 
     /// Registers who holds decision authority for one actor (AUTH-005). Refuses a second active controller.
@@ -272,9 +288,10 @@ impl Composition {
     }
 
     /// Ends the transaction `tx_id` as aborted: the record says so (NEXUS §18, I-08) and the agency is told to
-    /// discard that transaction's provisional state. For a tick that fails after B0 and before the world commits
-    /// (NEXUS §11: "Commit the associated A-Life decision state only when PWSE commits the tick; otherwise discard
-    /// or restore it"). The abort's own error is not raised over the tick's.
+    /// discard that transaction's provisional state (unless its scope is suspended: it is asked nothing, I-23). For a
+    /// tick that fails after B0 and before the world commits (NEXUS §11: "Commit the associated A-Life decision state
+    /// only when PWSE commits the tick; otherwise discard or restore it"). The abort's own error is not raised over
+    /// the tick's.
     fn abort_tx<'a, 'b: 'a>(&mut self, tx_id: &str, agency: Option<&'a mut (dyn DecisionCollector + 'b)>) {
         self.coordinator.record_tx_decision(tx_id, TxDecision::Aborted);
         if let Some(ag) = agency {
@@ -310,6 +327,18 @@ impl Composition {
         epoch.get("history_gap").and_then(Value::as_bool) == Some(true) || epoch.get("code").and_then(Value::as_str) == Some(ErrorCode::HistoryGap.as_str())
     }
 
+    /// Ends the in-flight tracking of the intents whose cancel made them terminal: the world cancelled them, or had
+    /// completed them already (the `cancelled` list of [`cancel_submitted`](Self::cancel_submitted)). One the world
+    /// keeps queued stays in flight until its final receipt is delivered.
+    fn close_in_flight(&mut self, cancelled: &[Value]) {
+        for c in cancelled {
+            let done = matches!(c.get("cancel").and_then(Value::as_str), Some("cancelled" | "final"));
+            if let (true, Some(op)) = (done, c.get("operation_id").and_then(Value::as_str)) {
+                self.coordinator.complete_in_flight(op);
+            }
+        }
+    }
+
     /// The error of a tick that did not commit, with what became of the intents submitted before the failure under
     /// `cancelled`, beside the provider's own details (NEXUS §20).
     fn tick_failed(e: NexusError, cancelled: Vec<Value>) -> NexusError {
@@ -323,6 +352,15 @@ impl Composition {
     }
 
     /// Drives one coordinated tick through barriers B0–B7 (NEXUS §11, I-07 to I-10).
+    ///
+    /// A scope the coordinator holds suspended (NEXUS §20; I-23) takes no part: the agency whose scope is suspended is
+    /// asked nothing at B2, B3 or B4 and the cursor waits for it; the narrative whose scope is suspended is told
+    /// nothing at B4 and routes nothing at B6, but its epoch is still asked at B5, and the first epoch without a gap
+    /// resumes it. A suspended narrative's failing epoch does not fail the step: the scope stays suspended and the
+    /// others complete their tick. Every submit is subject to the coordinator's in-flight limit (I-20): an agency's
+    /// intent beyond it is not sent, and its defined outcome is a receipt rejected with `WorkLimitReached`, given to
+    /// the agency with the tick's receipts; a narrative request beyond it is held over for the next permitted
+    /// boundary, as a deferred one is.
     ///
     /// - B0: authorize target tick and open a prepared transaction.
     /// - B1: world pre-decision boundary.
@@ -363,33 +401,45 @@ impl Composition {
         // B1
         self.coordinator.advance_barrier(Barrier::B1WorldPreDecision)?;
 
+        // A suspended scope takes no part in the tick (I-23): its calls are not made, and its inputs wait.
+        let agency_suspended = self.agency_suspended();
+
         // B2: collect decisions against immutable world view
         self.coordinator.advance_barrier(Barrier::B2DecisionCollect)?;
-        let collected = if let Some(ag) = agency.as_deref_mut() {
-            ag.collect_decisions(&tx_id, target_tick, world, observer, budget)
-        } else {
-            Ok(Vec::new())
+        let collected = match agency.as_deref_mut().filter(|_| !agency_suspended) {
+            Some(ag) => ag.collect_decisions(&tx_id, target_tick, world, observer, budget),
+            None => Ok(Vec::new()),
         };
         let collected = match collected {
             Ok(collected) => collected,
             Err(e) => {
-                self.abort_tx(&tx_id, agency.as_deref_mut());
+                self.abort_tx(&tx_id, agency.as_deref_mut().filter(|_| !agency_suspended));
                 return Err(e);
             }
         };
 
-        // B3: submit intents and advance world; abort agency provisional state on failure (I-08)
+        // B3: submit intents and advance world; abort agency provisional state on failure (I-08). Each submit is
+        // subject to the in-flight limit (I-20): an intent beyond it is not sent, and its receipt is the
+        // coordinator's refusal, which reaches the agency with the others' once the world commits.
         self.coordinator.advance_barrier(Barrier::B3WorldCommit)?;
         let mut submitted_receipts = Vec::with_capacity(collected.len());
         for intent in &collected {
-            match world.submit(intent) {
-                Ok(r) => submitted_receipts.push(r),
-                Err(e) => {
-                    let cancelled = Self::cancel_submitted(world, &submitted_receipts);
-                    self.abort_tx(&tx_id, agency.as_deref_mut());
-                    return Err(Self::tick_failed(e, cancelled));
-                }
+            let receipt = match self.coordinator.track_in_flight(&intent.operation_id) {
+                Ok(()) => match world.submit(intent) {
+                    Ok(r) => r,
+                    Err(e) => {
+                        let cancelled = Self::cancel_submitted(world, &submitted_receipts);
+                        self.close_in_flight(&cancelled);
+                        self.abort_tx(&tx_id, agency.as_deref_mut().filter(|_| !agency_suspended));
+                        return Err(Self::tick_failed(e, cancelled));
+                    }
+                },
+                Err(e) => Receipt::rejected(&intent.operation_id, &e),
+            };
+            if receipt.status.is_terminal() {
+                self.coordinator.complete_in_flight(&receipt.operation_id);
             }
+            submitted_receipts.push(receipt);
         }
         let world_frontier = match world.advance_to(target_tick, budget) {
             Ok(f) if f.tick < target_tick => {
@@ -411,7 +461,7 @@ impl Composition {
             }
             Ok(f) => {
                 self.coordinator.record_tx_decision(&tx_id, TxDecision::Committed);
-                if let Some(ag) = agency.as_deref_mut() {
+                if let Some(ag) = agency.as_deref_mut().filter(|_| !agency_suspended) {
                     ag.commit_decisions(&tx_id)?;
                     for r in &submitted_receipts {
                         ag.apply_outcome(r)?;
@@ -424,19 +474,24 @@ impl Composition {
             }
             Err(e) => {
                 let cancelled = Self::cancel_submitted(world, &submitted_receipts);
-                self.abort_tx(&tx_id, agency.as_deref_mut());
+                self.close_in_flight(&cancelled);
+                self.abort_tx(&tx_id, agency.as_deref_mut().filter(|_| !agency_suspended));
                 return Err(Self::tick_failed(e, cancelled));
             }
         };
 
-        // B4: read committed world events and deliver to agency
+        // B4: read committed world events and deliver to agency. The cursor is where the agency was shown up to: it
+        // moves once the page was delivered (a delivery that fails leaves the events to be read again), waits while
+        // the agency's scope is suspended, and moves on when there is no agency, as before.
         self.coordinator.advance_barrier(Barrier::B4DeliverEvents)?;
         let event_page = world.read_events(journal::WORLD, self.world_cursor, None, &EventFilter::any(), observer, budget)?;
-        self.world_cursor = event_page.next_cursor;
-        if let Some(ag) = agency.as_deref_mut() {
+        if let Some(ag) = agency.as_deref_mut().filter(|_| !agency_suspended) {
             if !event_page.events.is_empty() {
                 ag.observe_events(&event_page.events)?;
             }
+        }
+        if agency.is_none() || !agency_suspended {
+            self.world_cursor = event_page.next_cursor;
         }
 
         // B4 (continued): the final receipt of an intent the world queued at B3 (this tick's or an earlier one)
@@ -444,7 +499,7 @@ impl Composition {
         // say, stays owed (NEXUS §9: the operation is reconciled, never issued again). Only what the agency
         // accepted leaves the list.
         let mut final_receipts: Vec<Receipt> = Vec::new();
-        if let Some(ag) = agency.as_deref_mut() {
+        if let Some(ag) = agency.as_deref_mut().filter(|_| !agency_suspended) {
             let pending = std::mem::take(&mut self.pending_outcomes);
             let mut outcome: Result<()> = Ok(());
             for op in &pending {
@@ -453,7 +508,10 @@ impl Composition {
                     _ => continue,
                 };
                 match ag.apply_outcome(&r) {
-                    Ok(()) => final_receipts.push(r),
+                    Ok(()) => {
+                        self.coordinator.complete_in_flight(&r.operation_id);
+                        final_receipts.push(r);
+                    }
                     Err(e) => {
                         outcome = Err(e);
                         break;
@@ -466,9 +524,10 @@ impl Composition {
         }
 
         // B4 (continued): outcomes of narrative requests the world has finished go back to the narrative as task
-        // results (NEXUS §12.3: terminal outcomes only after the owner commits them).
+        // results (NEXUS §12.3: terminal outcomes only after the owner commits them). A suspended narrative is told
+        // nothing: what it is owed waits for it (I-23).
         let mut delivered: Vec<Value> = Vec::new();
-        if narrative.is_some() {
+        if let Some(nar) = narrative.as_deref_mut().filter(|_| !self.narrative_suspended()) {
             let mut still_open = Vec::new();
             let outstanding = std::mem::take(&mut self.outstanding_requests);
             for (request_id, operation_id, _tick) in outstanding {
@@ -480,9 +539,8 @@ impl Composition {
                             ("status", status.into()),
                             ("result", Value::map([("code", r.code.map(|c| c.as_str().into()).unwrap_or(Value::Null)), ("message", r.message.as_str().into())])),
                         ]);
-                        if let Some(nar) = narrative.as_deref_mut() {
-                            nar.submit_narrative_input(&format!("{operation_id}:result"), INPUT_RECORD_TASK_RESULT, payload)?;
-                        }
+                        nar.submit_narrative_input(&format!("{operation_id}:result"), INPUT_RECORD_TASK_RESULT, payload)?;
+                        self.coordinator.complete_in_flight(&operation_id);
                         delivered.push(Value::map([("request_id", request_id.as_str().into()), ("operation_id", operation_id.as_str().into()), ("status", r.status.as_str().into())]));
                     }
                     _ => still_open.push((request_id, operation_id, _tick)),
@@ -494,10 +552,16 @@ impl Composition {
         // B5: narrative epoch at committed frontier (never advances world time, I-10)
         self.coordinator.advance_barrier(Barrier::B5NarrativeEpoch)?;
         let tick_before_narrative = world.get_frontier("world")?.tick;
-        let narrative_epoch = if let Some(nar) = narrative.as_deref_mut() {
-            Some(nar.run_epoch(world, observer, budget)?)
-        } else {
-            None
+        let suspended_before_epoch = self.narrative_suspended();
+        let narrative_epoch = match narrative.as_deref_mut() {
+            Some(nar) => match nar.run_epoch(world, observer, budget) {
+                Ok(epoch) => Some(epoch),
+                // A suspended narrative's failing epoch is contained (I-23): the scope stays suspended, B6 is
+                // skipped for it, and the others complete their tick.
+                Err(_) if suspended_before_epoch => None,
+                Err(e) => return Err(e),
+            },
+            None => None,
         };
         let tick_after_narrative = world.get_frontier("world")?.tick;
         if tick_after_narrative != tick_before_narrative {
@@ -518,6 +582,8 @@ impl Composition {
         // B6: collect outgoing narrative requests. A suspended narrative takes no part in the routing.
         self.coordinator.advance_barrier(Barrier::B6RouteNarrative)?;
         let narrative_requests = if narrative_suspended { Vec::new() } else { narrative.as_deref().map(|n| n.pending_requests()).unwrap_or_default() };
+        // A request that names an actor is put to the agency (NEXUS §14); an agency whose scope is suspended is
+        // not asked, and the request waits for its next run as one the actor deferred does (I-23).
         // Requests for the world go to the world through the contract, as intents under the registered action
         // schema (NEXUS §12.3, §14): the narrative never changes world state itself.
         let mut routed: Vec<Value> = Vec::new();
@@ -553,8 +619,10 @@ impl Composition {
                     expiry_tick: r.get("deadline_tick").and_then(Value::as_int),
                     correlation_id: text("correlation_id").unwrap_or_default(),
                 };
-                let decision = match agency.as_deref_mut() {
+                let agency_present = agency.is_some();
+                let decision = match agency.as_deref_mut().filter(|_| !agency_suspended) {
                     Some(ag) => ag.narrative_request(&req)?,
+                    None if agency_present => InterventionDecision::Defer,
                     None => InterventionDecision::Refuse { reason: "NO_DECISION_HANDLER".into() },
                 };
                 let outcome = match decision {
@@ -596,12 +664,32 @@ impl Composition {
                     ("outcome", outcome.into()),
                 ])
             };
-            match world.submit(&intent) {
-                Ok(rec) => {
+            let submitted = match self.coordinator.track_in_flight(&operation_id) {
+                // The in-flight limit (I-20): the request is held over, not failed. The narrative keeps it and it is
+                // routed at the next permitted boundary (NEXUS §11).
+                Err(e) => {
+                    routed.push(Value::map([
+                        ("request_id", request_id.as_str().into()),
+                        ("operation_id", operation_id.as_str().into()),
+                        ("outcome", "deferred".into()),
+                        ("reason", e.code.as_str().into()),
+                    ]));
+                    Ok(None)
+                }
+                Ok(()) => world.submit(&intent).map(Some),
+            };
+            match submitted {
+                // Held over: its entry is already in the report.
+                Ok(None) => {}
+                Ok(Some(rec)) => {
+                    if rec.status.is_terminal() {
+                        self.coordinator.complete_in_flight(&operation_id);
+                    }
                     self.outstanding_requests.push((request_id.clone(), operation_id.clone(), target_tick));
                     routed.push(routed_entry(rec.status.as_str()));
                 }
                 Err(e) => {
+                    self.coordinator.complete_in_flight(&operation_id);
                     // The world did not take the request (one that refuses it answers `Rejected`, whose result returns at a
                     // B4). The request is over: the narrative is told now, as it is told a refusal (NEXUS §12.3), and
                     // nothing is left outstanding for a status the world will never have.

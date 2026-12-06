@@ -1014,11 +1014,13 @@ enum FailAt {
 struct FailingAgency {
     fail: Option<FailAt>,
     calls: Vec<(String, String)>,
+    /// Every receipt applied as an outcome, in order: (operation id, status).
+    outcomes: Vec<(String, Status)>,
 }
 
 impl FailingAgency {
     fn new(fail: Option<FailAt>) -> Self {
-        FailingAgency { fail, calls: Vec::new() }
+        FailingAgency { fail, calls: Vec::new(), outcomes: Vec::new() }
     }
 
     fn called(&self, call: &str, tx_id: &str) -> bool {
@@ -1070,7 +1072,8 @@ impl DecisionCollector for FailingAgency {
         Ok(())
     }
 
-    fn apply_outcome(&mut self, _receipt: &Receipt) -> Result<()> {
+    fn apply_outcome(&mut self, receipt: &Receipt) -> Result<()> {
+        self.outcomes.push((receipt.operation_id.clone(), receipt.status));
         Ok(())
     }
 
@@ -1476,5 +1479,185 @@ fn a_history_gap_suspends_the_narrative_scope_and_the_next_epoch_without_a_gap_r
     assert!(!suspended(&comp), "the next epoch without a gap resumes it");
     assert_eq!(routed(&rep), vec!["req:1".to_string(), "req:4".to_string()], "B6 runs again: the standing request and the new one");
     assert_eq!(narrative.ran_at, vec![1, 2, 3, 4], "the epoch is asked at every tick, suspended or not");
+}
+
+// ---------------------------------------------------------------------------------------- NEXUS 20: suspended scopes (I-23)
+
+fn full_slots() -> Slots {
+    Slots { clock: "host:clock".into(), world: Some("ext:world".into()), agency: Some("agency:1".into()), narrative: Some("narrative:1".into()), ..Slots::default() }
+}
+
+fn world_cursor(comp: &Composition) -> Cursor {
+    comp.checkpoint().get("payload").and_then(|p| p.get("world_cursor")).and_then(Value::as_int).unwrap_or(0) as Cursor
+}
+
+fn outstanding(comp: &Composition) -> Vec<String> {
+    comp.checkpoint().get("payload").and_then(|p| p.get("outstanding_requests")).and_then(Value::as_list).map(|l| l.iter().filter_map(|o| o.get("request_id").and_then(Value::as_str).map(str::to_string)).collect()).unwrap_or_default()
+}
+
+#[test]
+fn a_suspended_scope_takes_no_part_in_a_tick_and_the_others_complete_it() {
+    // NX-01.T3, I-23; NEXUS 20: "Suspend dependent scopes when providers fail. Continue independent scopes." A scope the
+    // host suspends (a component that failed) is consulted at every barrier: the agency is asked nothing at B2, B3 or
+    // B4, and the composition's cursor waits, so at its next run it is shown everything it missed, in order; the
+    // narrative is told nothing at B4 and routes nothing at B6. The other parts complete their ticks: the world's tick
+    // commits, the record says so, and the barrier reaches B7.
+    let obs = Observer::unrestricted("coord");
+    let slots = full_slots();
+
+    // The agency's scope.
+    let mut world = ExternalWorld::new("ext:world");
+    let mut comp = Composition::new("sess:s", &slots, &[&world]).unwrap();
+    let mut agency = MockAgency::new();
+    let mut narrative = MockNarrative { epochs: 0, seen_open: false, requests: Vec::new(), inputs: Vec::new() };
+    comp.coordinator.suspend_scope("agency:1");
+    let mut last: Option<TickReport> = None;
+    for tick in 1..=2 {
+        let rep = comp.step_tick(&mut world, Some(&mut agency), Some(&mut narrative), &obs, tick, 100).unwrap();
+        assert_eq!(rep.tick, tick);
+        assert_eq!(rep.world_frontier.as_ref().map(|f| f.tick), Some(tick), "tick {tick}: the world's tick commits without the agency");
+        assert!(agency.provisional.is_empty() && agency.committed.is_empty() && agency.aborted.is_empty(), "tick {tick}: a suspended agency is asked nothing");
+        assert!(agency.observed_events.is_empty() && agency.outcomes.is_empty(), "tick {tick}: and shown nothing");
+        assert!(!world.submitted.iter().any(|a| a == "example:act"), "tick {tick}: none of its intents reaches the world");
+        assert_eq!(narrative.epochs, tick as usize, "tick {tick}: the narrative's epoch runs");
+        assert_eq!(recorded_decision(&comp, &format!("sess:s:tx:{tick}")).as_deref(), Some("committed"), "tick {tick}: the record says committed");
+        last = Some(rep);
+    }
+    assert_eq!(world_cursor(&comp), 0, "the cursor waits: nothing was delivered to the agency");
+    let page = last.unwrap().world_events;
+    assert_eq!(page.iter().map(|e| e.event_type.as_str()).collect::<Vec<_>>(), vec!["example:narrow"], "tick 2's page is what the agency has not been shown so far (tick 1's request, committed at B6 after its B4), and the cursor still waits");
+    assert_eq!(comp.coordinator.barrier(), Barrier::B7PublishHost, "the ticks completed for the other parts");
+
+    // The agency resumes: its first run shows it all three events in order and its decisions commit again.
+    comp.coordinator.resume_scope("agency:1");
+    let rep = comp.step_tick(&mut world, Some(&mut agency), Some(&mut narrative), &obs, 3, 100).unwrap();
+    assert_eq!(agency.observed_events, vec!["example:narrow", "example:narrow", "example:narrow", "example:act"], "everything it missed, in journal order, and this tick's own act");
+    assert_eq!(agency.committed, vec!["seen_0_at_3".to_string()]);
+    assert_eq!(world_cursor(&comp), rep.world_events.len() as Cursor, "and the cursor is where it was shown up to");
+
+    // The narrative's scope, suspended by the host after tick 3 while its next epoch still reports a gap: at B4 the
+    // results its routed requests are owed are held, not given; its epoch is still asked at B5 (how it resynchronizes);
+    // while the gap stands B6 is skipped for it. The agency's tick is complete. When an epoch answers without a gap
+    // the narrative is resumed, B6 routes for it again, and the held results reach it at the next B4.
+    let mut narrative = GapNarrative { flagged: BTreeSet::from([4]), coded: BTreeSet::new(), epochs: 3, ran_at: Vec::new(), requests: narrative.requests, inputs: Vec::new() };
+    comp.coordinator.suspend_scope("narrative:1");
+    let before = narrative.inputs.len();
+    let rep = comp.step_tick(&mut world, Some(&mut agency), Some(&mut narrative), &obs, 4, 100).unwrap();
+    assert_eq!(narrative.inputs.len(), before, "a suspended narrative is told nothing at B4");
+    assert_eq!(outstanding(&comp), vec!["req:1", "req:2", "req:3"], "their results are held, not lost");
+    assert_eq!(narrative.ran_at, vec![4], "its epoch is still asked");
+    assert!(comp.coordinator.is_scope_suspended("narrative:1"), "the gap stands: still suspended");
+    assert!(rep.routed_requests.iter().all(|r| r.get("outcome").is_none()), "B6 is skipped: {:?}", rep.routed_requests);
+    assert_eq!(rep.tick, 4);
+    assert_eq!(agency.observed_events, world.events.iter().map(|e| e.event_type.clone()).collect::<Vec<_>>(), "the agency's tick is complete: it has been shown the whole journal in order, its own act of this tick included");
+    let rep = comp.step_tick(&mut world, Some(&mut agency), Some(&mut narrative), &obs, 5, 100).unwrap();
+    assert!(!comp.coordinator.is_scope_suspended("narrative:1"), "an epoch without a gap resumes it");
+    assert!(rep.routed_requests.iter().any(|r| r.get("request_id").and_then(Value::as_str) == Some("req:5") && r.get("outcome").is_some()), "and B6 routes for it again");
+    comp.step_tick(&mut world, Some(&mut agency), Some(&mut narrative), &obs, 6, 100).unwrap();
+    let told: Vec<String> = narrative.inputs.iter().filter(|(op, _)| op.ends_with(":result")).map(|(op, _)| op.split(":request:").nth(1).unwrap().trim_end_matches(":result").to_string()).collect();
+    assert!(told.contains(&"req:1".to_string()) && told.contains(&"req:2".to_string()) && told.contains(&"req:3".to_string()), "the held results reach it at the next B4: {told:?}");
+}
+
+#[test]
+fn a_suspended_narrative_whose_epoch_still_fails_does_not_fail_the_tick() {
+    // I-23: the failure of a suspended scope is contained. An epoch of a narrative that is not suspended fails the
+    // step, as before (the world's tick stands and the record says so); once the host has suspended the scope, the
+    // epoch is still asked at each B5 and its failure changes nothing: the scope stays suspended, B6 is skipped, and the
+    // agency and the world complete their tick. When the epoch answers again, the narrative is resumed.
+    let obs = Observer::unrestricted("coord");
+    let mut world = ExternalWorld::new("ext:world");
+    let mut comp = Composition::new("sess:cf", &full_slots(), &[&world]).unwrap();
+    let mut agency = FailingAgency::new(None);
+    let mut narrative = FailingNarrative { fail: Some(FailAt::Epoch), epochs: 0 };
+    let err = comp.step_tick(&mut world, Some(&mut agency), Some(&mut narrative), &obs, 1, 100).unwrap_err();
+    assert_eq!(err.code, ErrorCode::ProviderUnavailable, "not suspended: the failure is the step's");
+    assert_eq!(recorded_decision(&comp, "sess:cf:tx:1").as_deref(), Some("committed"));
+    comp.coordinator.suspend_scope("narrative:1");
+
+    let rep = comp.step_tick(&mut world, Some(&mut agency), Some(&mut narrative), &obs, 2, 100).unwrap();
+    assert_eq!(rep.narrative_epoch, None, "the suspended narrative's failing epoch is contained");
+    assert!(comp.coordinator.is_scope_suspended("narrative:1"));
+    assert!(rep.routed_requests.is_empty(), "B6 is skipped");
+    assert_eq!(rep.tick, 2);
+    assert_eq!(rep.world_frontier.map(|f| f.tick), Some(2), "the world's tick commits");
+    assert!(agency.called("commit", "sess:cf:tx:2"), "and the agency's decisions with it");
+    assert_eq!(recorded_decision(&comp, "sess:cf:tx:2").as_deref(), Some("committed"));
+    assert_eq!(comp.coordinator.barrier(), Barrier::B7PublishHost, "the tick completed for the other parts");
+
+    // Repaired: the next epoch answers, the narrative is resumed and B6 routes its request.
+    narrative.fail = None;
+    let rep = comp.step_tick(&mut world, Some(&mut agency), Some(&mut narrative), &obs, 3, 100).unwrap();
+    assert_eq!(narrative.epochs, 1);
+    assert!(!comp.coordinator.is_scope_suspended("narrative:1"));
+    assert_eq!(routing(&rep, "req:1"), "completed".into(), "{:?}", rep.routed_requests);
+}
+
+// --------------------------------------------------------------------------------------------- NEXUS 20: the in-flight limit (I-20)
+
+#[test]
+fn the_in_flight_limit_refuses_a_submit_beyond_it_with_a_defined_outcome_and_nothing_is_lost() {
+    // I-20; NEXUS 20: "Configure maximum ... in-flight operations ... Apply backpressure before hard limits. Preserve
+    // mandatory receipts and committed outcomes." The coordinator's in-flight limit is applied to every submit. An
+    // agency's intent beyond it is not sent to the world, and the agency is given its defined outcome at B3 as a world's
+    // refusal is given: a receipt rejected with WORK_LIMIT_REACHED. The tick goes on, so the advance and the B4 that
+    // follows free the operations that completed: the limit bounds, it never deadlocks. A narrative request beyond it is
+    // held, not failed: the narrative keeps it and it is routed at the next permitted boundary (NEXUS 11).
+    let obs = Observer::unrestricted("coord");
+    let slots = Slots { clock: "host:clock".into(), world: Some("ext:world".into()), agency: Some("agency:1".into()), ..Slots::default() };
+
+    // The agency's intents: two a tick, a world that resolves a queued intent at the second advance after it was
+    // queued, a limit of two.
+    let mut world = ExternalWorld::new("ext:world");
+    world.queue_then_complete = true;
+    world.completes_after = 2;
+    let mut comp = Composition::new("sess:bp", &slots, &[&world]).unwrap();
+    comp.coordinator.limits.max_in_flight = 2;
+    let mut agency = FailingAgency::new(None);
+    let rep = comp.step_tick(&mut world, Some(&mut agency), None, &obs, 1, 100).unwrap();
+    assert_eq!(rep.submitted_receipts.iter().map(|r| r.status).collect::<Vec<_>>(), vec![Status::Queued, Status::Queued]);
+
+    // Tick 2: tick 1's two intents are still in flight, so both of this tick's are refused before the world is asked.
+    let rep = comp.step_tick(&mut world, Some(&mut agency), None, &obs, 2, 100).unwrap();
+    assert_eq!(world.submitted, vec!["example:act0".to_string(), "example:act1".to_string()], "nothing beyond the limit reaches the world");
+    let refused: Vec<&Receipt> = rep.submitted_receipts.iter().filter(|r| r.status == Status::Rejected).collect();
+    assert_eq!(refused.iter().map(|r| r.operation_id.as_str()).collect::<Vec<_>>(), vec!["op:2:0", "op:2:1"], "{:?}", rep.submitted_receipts);
+    assert!(refused.iter().all(|r| r.code == Some(ErrorCode::WorkLimitReached)), "the defined outcome names the limit");
+    assert_eq!(recorded_decision(&comp, "sess:bp:tx:2").as_deref(), Some("committed"), "the tick goes on: the world's advance resolves tick 1's intents");
+    assert!(!agency.called("abort", "sess:bp:tx:2"), "and the agency is not aborted");
+    assert_eq!(
+        agency.outcomes,
+        vec![("op:1:0".into(), Status::Queued), ("op:1:1".into(), Status::Queued), ("op:2:0".into(), Status::Rejected), ("op:2:1".into(), Status::Rejected), ("op:1:0".into(), Status::Completed), ("op:1:1".into(), Status::Completed)],
+        "each refused intent's outcome reaches the agency once, as the world's receipts do"
+    );
+    // Tick 3: tick 1's intents were delivered at B4 and left the in-flight set; this tick's fit again.
+    let rep = comp.step_tick(&mut world, Some(&mut agency), None, &obs, 3, 100).unwrap();
+    assert_eq!(rep.submitted_receipts.iter().map(|r| r.status).collect::<Vec<_>>(), vec![Status::Queued, Status::Queued], "the limit bounds, it does not deadlock");
+    assert_eq!(world.submitted.len(), 4);
+
+    // A narrative request beyond the limit is held, not failed.
+    let slots = Slots { clock: "host:clock".into(), world: Some("ext:world".into()), narrative: Some("narrative:1".into()), ..Slots::default() };
+    let mut world = ExternalWorld::new("ext:world");
+    world.queue_then_complete = true;
+    world.completes_after = 2;
+    let mut comp = Composition::new("sess:bpn", &slots, &[&world]).unwrap();
+    comp.coordinator.limits.max_in_flight = 1;
+    let request = |id: &str| Value::map([("request_id", id.into()), ("target_adapter", "world".into()), ("action_type", "example:narrow".into()), ("parameters", Value::Map(BTreeMap::new()))]);
+    let mut narrative = AskingNarrative { requests: vec![request("req:a"), request("req:b")], inputs: Vec::new() };
+    let rep = comp.step_tick(&mut world, None, Some(&mut narrative), &obs, 1, 100).unwrap();
+    assert_eq!(routing(&rep, "req:a"), "queued".into());
+    assert_eq!(routing(&rep, "req:b"), "deferred".into(), "{:?}", rep.routed_requests);
+    let held = rep.routed_requests.iter().find(|r| r.get("request_id").and_then(Value::as_str) == Some("req:b")).unwrap();
+    assert_eq!(held.get("reason").and_then(Value::as_str), Some("WORK_LIMIT_REACHED"));
+    assert_eq!(world.submitted, vec!["example:narrow".to_string()], "the request beyond the limit is not sent");
+    assert!(narrative.inputs.is_empty(), "and the narrative is not told it failed: the request stays with it");
+    // Still in flight at tick 2: held again; delivered at tick 3's B4 (two advances later), and then routed.
+    narrative.requests = vec![request("req:b")];
+    let rep = comp.step_tick(&mut world, None, Some(&mut narrative), &obs, 2, 100).unwrap();
+    assert_eq!(routing(&rep, "req:b"), "deferred".into());
+    assert_eq!(world.submitted.len(), 1);
+    let rep = comp.step_tick(&mut world, None, Some(&mut narrative), &obs, 3, 100).unwrap();
+    assert_eq!(routing(&rep, "req:b"), "queued".into(), "routed at the next permitted boundary: {:?}", rep.routed_requests);
+    assert_eq!(world.submitted.len(), 2);
+    assert_eq!(narrative.inputs.len(), 1, "told tick 1's request's result");
 }
 
