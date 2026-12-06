@@ -1706,3 +1706,70 @@ fn the_in_flight_limit_refuses_a_submit_beyond_it_with_a_defined_outcome_and_not
     assert_eq!(narrative.inputs.len(), 1, "told tick 1's request's result");
 }
 
+#[test]
+fn b4_a_failing_submit_narrative_input_keeps_outstanding_requests_and_a_failing_observe_keeps_the_cursor() {
+    // NEXUS 10, 12.3, 20: at B4 the world cursor advances only after the agency receives the event page, and a
+    // failing `submit_narrative_input` puts the undelivered and still-open narrative requests back so none is lost.
+    let obs = Observer::unrestricted("coord");
+
+    // 1. Failing observe_events does not advance the world cursor; on retry the events are delivered.
+    let slots_ag = Slots { clock: "host:clock".into(), world: Some("ext:world".into()), agency: Some("agency:1".into()), ..Slots::default() };
+    let mut world = ExternalWorld::new("ext:world");
+    let mut comp = Composition::new("sess:b4c", &slots_ag, &[&world]).unwrap();
+    let mut agency = FailingAgency::new(Some(FailAt::Observe));
+    let err = comp.step_tick(&mut world, Some(&mut agency), None, &obs, 1, 100).unwrap_err();
+    assert_eq!(err.code, ErrorCode::ProviderUnavailable);
+    let cursor = comp.checkpoint().get("payload").and_then(|p| p.get("world_cursor")).and_then(Value::as_int);
+    assert_eq!(cursor, Some(0), "world_cursor must not advance when observe_events fails");
+    agency.fail = None;
+    let rep = comp.step_tick(&mut world, Some(&mut agency), None, &obs, 2, 100).unwrap();
+    assert_eq!(rep.world_events.len(), 4, "both tick 1 and tick 2 events are delivered once observe_events succeeds");
+    let cursor = comp.checkpoint().get("payload").and_then(|p| p.get("world_cursor")).and_then(Value::as_int);
+    assert_eq!(cursor, Some(4), "world_cursor advances after delivery");
+
+    // 2. Failing submit_narrative_input puts the failed and remaining outstanding requests back.
+    struct FlakyNarrative {
+        requests: Vec<Value>,
+        inputs: Vec<(String, String)>,
+        fail_input_on: Option<usize>,
+        input_calls: usize,
+    }
+    impl NarrativeRunner for FlakyNarrative {
+        fn run_epoch(&mut self, _world: &dyn Provider, _observer: &Observer, _budget: usize) -> Result<Value> {
+            Ok(Value::map([("ok", true.into())]))
+        }
+        fn pending_requests(&self) -> Vec<Value> {
+            self.requests.clone()
+        }
+        fn submit_narrative_input(&mut self, op_id: &str, input_type: &str, _payload: Value) -> Result<Receipt> {
+            self.input_calls += 1;
+            if self.fail_input_on == Some(self.input_calls) {
+                return Err(NexusError::new(ErrorCode::ProviderUnavailable, "simulated narrative input failure"));
+            }
+            self.inputs.push((op_id.into(), input_type.into()));
+            Ok(Receipt::new(op_id, Status::Completed))
+        }
+    }
+    let slots_nar = Slots { clock: "host:clock".into(), world: Some("ext:world".into()), narrative: Some("narrative:1".into()), ..Slots::default() };
+    let mut world = ExternalWorld::new("ext:world");
+    let mut comp = Composition::new("sess:b4n", &slots_nar, &[&world]).unwrap();
+    let req_val = |id: &str| Value::map([("request_id", id.into()), ("target_adapter", "world".into()), ("action_type", "example:narrow".into()), ("parameters", Value::Map(BTreeMap::new()))]);
+    let mut narrative = FlakyNarrative { requests: vec![req_val("req:1"), req_val("req:2")], inputs: Vec::new(), fail_input_on: None, input_calls: 0 };
+    comp.step_tick(&mut world, None, Some(&mut narrative), &obs, 1, 100).unwrap();
+    narrative.requests.clear();
+    // Fail on the 2nd input at tick 2 B4: req:1 is delivered, req:2 fails and must stay outstanding.
+    narrative.fail_input_on = Some(2);
+    let err = comp.step_tick(&mut world, None, Some(&mut narrative), &obs, 2, 100).unwrap_err();
+    assert_eq!(err.code, ErrorCode::ProviderUnavailable);
+    assert_eq!(narrative.inputs.len(), 1, "req:1 was delivered before req:2 failed");
+    let outstanding = comp.checkpoint().get("payload").and_then(|p| p.get("outstanding_requests")).and_then(Value::as_list).map(|l| l.len()).unwrap_or(0);
+    assert_eq!(outstanding, 1, "req:2 must be put back into outstanding_requests when submit_narrative_input fails");
+    // Tick 3: req:2 is delivered now.
+    narrative.fail_input_on = None;
+    comp.step_tick(&mut world, None, Some(&mut narrative), &obs, 3, 100).unwrap();
+    assert_eq!(narrative.inputs.len(), 2, "req:2 is delivered at the next B4");
+    assert_eq!(narrative.inputs[1].0, "sess:b4n:request:req:2:result");
+    let outstanding = comp.checkpoint().get("payload").and_then(|p| p.get("outstanding_requests")).and_then(Value::as_list).map(|l| l.len()).unwrap_or(0);
+    assert_eq!(outstanding, 0);
+}
+

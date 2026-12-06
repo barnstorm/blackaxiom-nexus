@@ -533,8 +533,9 @@ impl Composition {
         let mut delivered: Vec<Value> = Vec::new();
         if let Some(nar) = narrative.as_deref_mut().filter(|_| !self.narrative_suspended()) {
             let mut still_open = Vec::new();
-            let outstanding = std::mem::take(&mut self.outstanding_requests);
-            for (request_id, operation_id, _tick) in outstanding {
+            let mut outstanding = std::mem::take(&mut self.outstanding_requests).into_iter();
+            let mut outcome: Result<()> = Ok(());
+            while let Some((request_id, operation_id, tick)) = outstanding.next() {
                 match world.status(&operation_id) {
                     Ok(r) if r.status.is_terminal() => {
                         let status = if r.status == Status::Completed { "completed" } else { "failed" };
@@ -543,14 +544,24 @@ impl Composition {
                             ("status", status.into()),
                             ("result", Value::map([("code", r.code.map(|c| c.as_str().into()).unwrap_or(Value::Null)), ("message", r.message.as_str().into())])),
                         ]);
-                        nar.submit_narrative_input(&format!("{operation_id}:result"), INPUT_RECORD_TASK_RESULT, payload)?;
-                        self.coordinator.complete_in_flight(&operation_id);
-                        delivered.push(Value::map([("request_id", request_id.as_str().into()), ("operation_id", operation_id.as_str().into()), ("status", r.status.as_str().into())]));
+                        match nar.submit_narrative_input(&format!("{operation_id}:result"), INPUT_RECORD_TASK_RESULT, payload) {
+                            Ok(_) => {
+                                self.coordinator.complete_in_flight(&operation_id);
+                                delivered.push(Value::map([("request_id", request_id.as_str().into()), ("operation_id", operation_id.as_str().into()), ("status", r.status.as_str().into())]));
+                            }
+                            Err(e) => {
+                                still_open.push((request_id, operation_id, tick));
+                                still_open.extend(outstanding);
+                                outcome = Err(e);
+                                break;
+                            }
+                        }
                     }
-                    _ => still_open.push((request_id, operation_id, _tick)),
+                    _ => still_open.push((request_id, operation_id, tick)),
                 }
             }
             self.outstanding_requests = still_open;
+            outcome?;
         }
 
         // B5: narrative epoch at committed frontier (never advances world time, I-10)
