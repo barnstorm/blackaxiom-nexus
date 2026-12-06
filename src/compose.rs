@@ -315,9 +315,11 @@ impl Composition {
     /// - B1: world pre-decision boundary.
     /// - B2: collect decisions from `agency` (if present) against an immutable read-only world view. A failure
     ///   here, like one at B3 before the world commits, records the transaction aborted and aborts the agency.
-    /// - B3: submit collected intents and advance the world; if a submit or the advance fails, the world is asked
-    ///   to cancel the intents it accepted, provisional agency decisions are aborted (I-08) and the error is
-    ///   returned with what the cancels came to; otherwise record the transaction committed, commit them
+    /// - B3: submit collected intents and advance the world; if a submit or the advance fails, or the advance
+    ///   stops short of the target (a world under its budget answers the frontier it reached: `WorkLimitReached`,
+    ///   with the target and the frontier's tick in the details), the world is asked to cancel the intents it
+    ///   accepted, provisional agency decisions are aborted (I-08) and the error is returned with what the cancels
+    ///   came to; otherwise record the transaction committed, commit them
     ///   (I-07) and apply the receipts; an intent the world only queued is owed its final receipt. An error from
     ///   then on (the commit, B4, B5, B6) returns with the record committed and the agency not aborted: the
     ///   world's tick stands.
@@ -375,6 +377,23 @@ impl Composition {
             }
         }
         let world_frontier = match world.advance_to(target_tick, budget) {
+            Ok(f) if f.tick < target_tick => {
+                // The world stopped short of the authorized tick (its budget): the tick did not happen, and the frontier it
+                // reached is not this tick's (NEXUS §11: no partially committed tick is a public frontier).
+                let cancelled = Self::cancel_submitted(world, &submitted_receipts);
+                self.abort_tx(&tx_id, agency.as_deref_mut());
+                let e = NexusError::new(
+                    ErrorCode::WorkLimitReached,
+                    format!("the world stopped at tick {} short of the target {target_tick}: the tick did not commit", f.tick),
+                )
+                .with_details(Value::map([
+                    ("target_tick", target_tick.into()),
+                    ("frontier_tick", f.tick.into()),
+                    ("revision", f.revision.0.as_str().into()),
+                    ("cursor", (f.cursor as i64).into()),
+                ]));
+                return Err(Self::tick_failed(e, cancelled));
+            }
             Ok(f) => {
                 self.coordinator.record_tx_decision(&tx_id, TxDecision::Committed);
                 if let Some(ag) = agency.as_deref_mut() {

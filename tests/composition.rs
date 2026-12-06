@@ -45,6 +45,9 @@ struct ExternalWorld {
     cancelled: Vec<(String, String)>,
     /// Whether the world cancels (`action.cancel`). One that does not answers `Unsupported` and keeps the intent.
     supports_cancel: bool,
+    /// The most ticks one `advance_to` steps, as a work budget allows: a target further away is not reached, and
+    /// the frontier is where the world stopped (EDICT under its work limit).
+    max_ticks_per_advance: Option<Tick>,
 }
 
 impl ExternalWorld {
@@ -70,6 +73,7 @@ impl ExternalWorld {
             fail_submit_at: None,
             cancelled: Vec::new(),
             supports_cancel: true,
+            max_ticks_per_advance: None,
             scopes: vec![family::ENTITIES.into(), family::FACTS.into(), family::HISTORY.into()],
         }
     }
@@ -244,13 +248,18 @@ impl Advance for ExternalWorld {
         if self.fail_on_tick == Some(target) {
             return Err(NexusError::new(ErrorCode::PreconditionFailed, "simulated world failure"));
         }
-        self.tick = target;
+        let reach = self.max_ticks_per_advance.map_or(target, |most| self.tick.saturating_add(most).min(target));
+        let complete = reach == target;
+        self.tick = reach;
         self.rev += 1;
-        for (intent, remaining) in std::mem::take(&mut self.queued) {
-            if remaining > 1 {
-                self.queued.push((intent, remaining - 1));
-            } else {
-                self.commit(&intent);
+        // What was queued is resolved only when the target is reached: a tick that did not happen resolves nothing.
+        if complete {
+            for (intent, remaining) in std::mem::take(&mut self.queued) {
+                if remaining > 1 {
+                    self.queued.push((intent, remaining - 1));
+                } else {
+                    self.commit(&intent);
+                }
             }
         }
         Ok(self.frontier())
@@ -1023,9 +1032,11 @@ impl DecisionCollector for FailingAgency {
         if self.fail == Some(FailAt::Collect) {
             return Err(NexusError::new(ErrorCode::ProviderUnavailable, "simulated failure at B2"));
         }
+        // Operation ids name the transaction, so that two attempts at one tick never share an id (NEXUS §9).
+        let tx = tx_id.rsplit(':').next().unwrap_or(tx_id);
         Ok((0..2)
             .map(|n| Intent {
-                operation_id: format!("op:{tick}:{n}"),
+                operation_id: format!("op:{tx}:{n}"),
                 issuer_id: "agency:1".into(),
                 actor_ref: None,
                 action_type: format!("example:act{n}"),
@@ -1263,5 +1274,55 @@ fn intents_submitted_before_a_failing_submit_are_cancelled() {
     assert_eq!(cancelled(&err), vec![("op:1:0".into(), "queued".into(), "cancelled".into()), ("op:1:1".into(), "queued".into(), "cancelled".into())]);
     assert!(world.queued.is_empty());
     assert!(agency.called("abort", "sess:c:tx:1"));
+}
+
+#[test]
+fn an_advance_stopped_by_the_budget_is_not_committed_as_the_target_tick() {
+    // NEXUS 11: the clock owner authorizes the target tick, and no partially committed tick is a public frontier.
+    // A world whose budget stops it short of the target answers with the frontier it reached (EDICT does, under its
+    // work limit); the tick did not happen. The composition does not commit the agency's decisions as if it had:
+    // the transaction is aborted, the intents the world queued are cancelled, and the error names the frontier's
+    // tick. The next step to the target, with the budget to reach it, commits.
+    fn slots() -> Slots {
+        Slots { clock: "host:clock".into(), world: Some("ext:world".into()), agency: Some("agency:1".into()), ..Slots::default() }
+    }
+    let obs = Observer::unrestricted("coord");
+    let mut world = ExternalWorld::new("ext:world");
+    world.queue_then_complete = true;
+    world.max_ticks_per_advance = Some(1);
+    let mut comp = Composition::new("sess:s", &slots(), &[&world]).unwrap();
+    let mut agency = FailingAgency::new(None);
+
+    // Tick 1 is one tick away: reached, and committed.
+    let rep = comp.step_tick(&mut world, Some(&mut agency), None, &obs, 1, 100).unwrap();
+    assert_eq!(rep.tick, 1);
+    assert_eq!(recorded_decision(&comp, "sess:s:tx:1").as_deref(), Some("committed"));
+
+    // Tick 3 is two ticks away: the world reaches 2 and stops. The tick did not commit.
+    let err = comp.step_tick(&mut world, Some(&mut agency), None, &obs, 3, 100).unwrap_err();
+    assert_eq!(err.code, ErrorCode::WorkLimitReached);
+    assert_eq!(world.tick, 2, "the world is where its budget stopped it");
+    let said = |key: &str| err.details.get(key).and_then(Value::as_int);
+    assert_eq!((said("target_tick"), said("frontier_tick")), (Some(3), Some(2)), "{err}");
+    // The intents the world queued for the tick that did not happen are cancelled, and the agency aborted.
+    assert_eq!(
+        world.cancelled,
+        vec![("op:2:0".to_string(), "tick aborted".to_string()), ("op:2:1".to_string(), "tick aborted".to_string())]
+    );
+    assert!(world.queued.is_empty(), "nothing of the tick is left with the world");
+    assert!(agency.called("abort", "sess:s:tx:2"), "the agency is aborted");
+    assert!(!agency.called("commit", "sess:s:tx:2"), "and not committed");
+    assert_eq!(recorded_decision(&comp, "sess:s:tx:2").as_deref(), Some("aborted"));
+    assert!(!world.events.iter().any(|e| e.correlation_id.as_deref().is_some_and(|c| c.starts_with("op:2:"))));
+
+    // The next step reaches the target, with the budget for it: committed, under its own transaction.
+    world.max_ticks_per_advance = Some(5);
+    let rep = comp.step_tick(&mut world, Some(&mut agency), None, &obs, 3, 100).unwrap();
+    assert_eq!(rep.tick, 3);
+    assert_eq!(rep.world_frontier.map(|f| f.tick), Some(3));
+    assert_eq!(recorded_decision(&comp, "sess:s:tx:3").as_deref(), Some("committed"));
+    assert!(agency.called("commit", "sess:s:tx:3"));
+    assert_eq!(world.events.iter().filter(|e| e.correlation_id.as_deref().is_some_and(|c| c.starts_with("op:3:"))).count(), 2, "the retry's intents are resolved");
+    assert!(!world.events.iter().any(|e| e.correlation_id.as_deref().is_some_and(|c| c.starts_with("op:2:"))), "the aborted attempt's never are");
 }
 
