@@ -53,6 +53,10 @@ pub struct Composition {
     /// The authority map as `new` built it from the slots and the declared scopes. The content hash of the
     /// coordinator's checkpoint (I-22): a checkpoint restores only into a composition configured the same way.
     content_hash: String,
+    /// The narrative's scope, named by its instance id in the slots: what the coordinator suspends when the
+    /// narrative's epoch reports a gap in the world's event stream (NEXUS §10, §20; I-15). Configuration, like the
+    /// slots it comes from, not restored state: a checkpoint restores only into a composition configured the same way.
+    narrative_scope: Option<String>,
 }
 
 impl Composition {
@@ -81,6 +85,7 @@ impl Composition {
             tx_counter: 0,
             outstanding_requests: Vec::new(),
             pending_outcomes: Vec::new(),
+            narrative_scope: slots.narrative.clone(),
         })
     }
 
@@ -299,6 +304,12 @@ impl Composition {
             .collect()
     }
 
+    /// Whether a narrative epoch's result reports a gap in the world's event stream: its `history_gap` flag, or
+    /// `code` `HISTORY_GAP` (OMEN 22.2 names it either way).
+    fn history_gap(epoch: &Value) -> bool {
+        epoch.get("history_gap").and_then(Value::as_bool) == Some(true) || epoch.get("code").and_then(Value::as_str) == Some(ErrorCode::HistoryGap.as_str())
+    }
+
     /// The error of a tick that did not commit, with what became of the intents submitted before the failure under
     /// `cancelled`, beside the provider's own details (NEXUS §20).
     fn tick_failed(e: NexusError, cancelled: Vec<Value>) -> NexusError {
@@ -328,7 +339,9 @@ impl Composition {
     /// - B4: read committed world events since the last cursor and deliver them to `agency`; deliver the final
     ///   receipt of each intent the world has finished since; return the outcomes of finished narrative requests.
     /// - B5: run `narrative` epoch (if present) against the committed world frontier (I-10: does not advance world time).
-    /// - B6: collect outgoing narrative requests.
+    ///   An epoch that reports a gap in the world's event stream suspends the narrative's scope (I-15); the narrative is
+    ///   still asked at each B5, and the first epoch without a gap resumes it (NEXUS §10: recover and resynchronize).
+    /// - B6: collect outgoing narrative requests. Skipped while the narrative's scope is suspended.
     /// - B7: publish tick report.
     pub fn step_tick<W>(
         &mut self,
@@ -490,10 +503,21 @@ impl Composition {
         if tick_after_narrative != tick_before_narrative {
             return Err(NexusError::new(ErrorCode::InvalidTransition, "narrative epoch must not advance world time (I-10)"));
         }
+        // A gap in the world's event stream suspends the narrative (NEXUS §10, §20: "Suspend dependent scopes when
+        // providers fail. Continue independent scopes"; I-15). The narrative keeps being asked at B5, since its next
+        // epoch is how it resynchronizes when the world supplies the missing event; an epoch without a gap resumes it.
+        if let (Some(scope), Some(epoch)) = (self.narrative_scope.as_deref(), narrative_epoch.as_ref()) {
+            if Self::history_gap(epoch) {
+                self.coordinator.suspend_scope(scope);
+            } else if self.coordinator.is_scope_suspended(scope) {
+                self.coordinator.resume_scope(scope);
+            }
+        }
+        let narrative_suspended = self.narrative_scope.as_deref().map_or(false, |s| self.coordinator.is_scope_suspended(s));
 
-        // B6: collect outgoing narrative requests
+        // B6: collect outgoing narrative requests. A suspended narrative takes no part in the routing.
         self.coordinator.advance_barrier(Barrier::B6RouteNarrative)?;
-        let narrative_requests = narrative.as_deref().map(|n| n.pending_requests()).unwrap_or_default();
+        let narrative_requests = if narrative_suspended { Vec::new() } else { narrative.as_deref().map(|n| n.pending_requests()).unwrap_or_default() };
         // Requests for the world go to the world through the contract, as intents under the registered action
         // schema (NEXUS §12.3, §14): the narrative never changes world state itself.
         let mut routed: Vec<Value> = Vec::new();

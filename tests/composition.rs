@@ -1373,3 +1373,108 @@ fn a_request_whose_submit_fails_is_not_left_outstanding_for_ever() {
     assert_eq!(outstanding(&comp), 1, "and tick 3's own ask is what is outstanding now");
 }
 
+// ------------------------------------------------------------------------------------------- NEXUS 10, 20: a gap at B5
+
+/// A narrative whose epoch reports a gap in the world's event stream on the epochs named: by the `history_gap`
+/// flag on some and by `code: HISTORY_GAP` only on others (OMEN 22.2). An epoch without a gap asks the world for
+/// one action, and every request ever made stays pending, as `MockNarrative`'s do.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct GapNarrative {
+    flagged: BTreeSet<usize>,
+    coded: BTreeSet<usize>,
+    epochs: usize,
+    /// The tick each epoch ran at.
+    ran_at: Vec<Tick>,
+    requests: Vec<Value>,
+    inputs: Vec<(String, String)>,
+}
+
+impl NarrativeRunner for GapNarrative {
+    fn run_epoch(&mut self, world: &dyn Provider, _observer: &Observer, _budget: usize) -> Result<Value> {
+        self.epochs += 1;
+        self.ran_at.push(world.get_frontier(nexus::journal::WORLD)?.tick);
+        let gap = self.flagged.contains(&self.epochs) || self.coded.contains(&self.epochs);
+        if !gap {
+            self.requests.push(Value::map([
+                ("request_id", format!("req:{}", self.epochs).into()),
+                ("target_adapter", "world".into()),
+                ("action_type", "example:narrow".into()),
+                ("parameters", Value::Map(BTreeMap::new())),
+            ]));
+        }
+        Ok(Value::map([
+            ("epoch", (self.epochs as i64).into()),
+            ("history_gap", gap.into()),
+            ("code", if self.coded.contains(&self.epochs) { ErrorCode::HistoryGap.as_str().into() } else { Value::Null }),
+        ]))
+    }
+
+    fn pending_requests(&self) -> Vec<Value> {
+        self.requests.clone()
+    }
+
+    fn submit_narrative_input(&mut self, operation_id: &str, input_type: &str, _payload: Value) -> Result<Receipt> {
+        self.inputs.push((operation_id.into(), input_type.into()));
+        Ok(Receipt::new(operation_id, Status::Completed))
+    }
+}
+
+#[test]
+fn a_history_gap_suspends_the_narrative_scope_and_the_next_epoch_without_a_gap_resumes_it() {
+    // OM-03.T2 (the composition half), I-15; NEXUS 10: "Suspend dependent processing on an unresolved gap. Recover by
+    // replay or compatible snapshot and cursor." NEXUS 20: "Suspend dependent scopes when providers fail. Continue
+    // independent scopes." A narrative epoch that reports a gap in the world's event stream suspends the narrative's
+    // scope and nothing is routed for it at B6; the agency and the world complete their tick. The narrative is asked
+    // again at each B5 (how it resynchronizes: its cursor stays where the gap is until the world supplies the missing
+    // event), and the first epoch without a gap resumes it.
+    let slots = Slots { clock: "host:clock".into(), world: Some("ext:world".into()), agency: Some("agency:1".into()), narrative: Some("narrative:1".into()), ..Slots::default() };
+    let obs = Observer::unrestricted("coord");
+    let mut world = ExternalWorld::new("ext:world");
+    let mut comp = Composition::new("sess:g", &slots, &[&world]).unwrap();
+    let mut agency = MockAgency::new();
+    let mut narrative = GapNarrative { flagged: BTreeSet::from([2]), coded: BTreeSet::from([3]), epochs: 0, ran_at: Vec::new(), requests: Vec::new(), inputs: Vec::new() };
+    let suspended = |comp: &Composition| comp.coordinator.is_scope_suspended("narrative:1");
+    // The requests B6 sent or answered for (entries with an outcome), not the results B4 delivered back.
+    let routed = |rep: &TickReport| rep.routed_requests.iter().filter(|r| r.get("outcome").is_some()).filter_map(|r| r.get("request_id").and_then(Value::as_str).map(str::to_string)).collect::<Vec<_>>();
+    let gap_of = |rep: &TickReport| rep.narrative_epoch.as_ref().and_then(|e| e.get("history_gap")).and_then(Value::as_bool);
+
+    // Tick 1: no gap. The epoch's request goes to the world at B6, and the narrative is not suspended.
+    let rep = comp.step_tick(&mut world, Some(&mut agency), Some(&mut narrative), &obs, 1, 100).unwrap();
+    assert_eq!(gap_of(&rep), Some(false));
+    assert!(!suspended(&comp));
+    assert_eq!(routed(&rep), vec!["req:1"]);
+
+    // Tick 2: the epoch reports the gap by its flag. The narrative's scope is suspended, nothing is routed for it at
+    // B6, and the other parts complete the tick: the world's tick commits, the agency's decisions commit with it,
+    // and the barrier reaches B7.
+    let rep = comp.step_tick(&mut world, Some(&mut agency), Some(&mut narrative), &obs, 2, 100).unwrap();
+    assert_eq!(gap_of(&rep), Some(true), "the report carries the epoch's gap");
+    assert!(suspended(&comp), "a gap suspends the narrative's scope (I-15)");
+    assert!(routed(&rep).is_empty(), "B6 is skipped for a suspended narrative: {:?}", rep.routed_requests);
+    assert_eq!(rep.tick, 2);
+    assert_eq!(rep.world_frontier.map(|f| f.tick), Some(2), "the world's tick stands");
+    assert_eq!(agency.committed, vec!["seen_0_at_1".to_string(), "seen_0_at_2".to_string()], "the agency's decisions commit with the world's tick");
+    assert_eq!(agency.aborted, Vec::<String>::new());
+    assert_eq!(recorded_decision(&comp, "sess:g:tx:2").as_deref(), Some("committed"));
+    assert_eq!(comp.coordinator.barrier(), Barrier::B7PublishHost, "the tick completed for the other parts");
+
+    // Tick 3: the epoch names the gap only by its code. Still suspended, B6 skipped again; the epoch is still asked.
+    let rep = comp.step_tick(&mut world, Some(&mut agency), Some(&mut narrative), &obs, 3, 100).unwrap();
+    assert_eq!(rep.narrative_epoch.as_ref().and_then(|e| e.get("code")).and_then(Value::as_str), Some("HISTORY_GAP"));
+    assert!(suspended(&comp), "code HISTORY_GAP suspends as the flag does");
+    assert!(routed(&rep).is_empty(), "{:?}", rep.routed_requests);
+
+    // The suspension is the coordinator's own record and comes back with a restore (NEXUS 18).
+    let saved = comp.checkpoint();
+    let mut restored = Composition::new("sess:g", &slots, &[&ExternalWorld::new("ext:world")]).unwrap();
+    restored.restore(&saved).unwrap();
+    assert!(restored.coordinator.is_scope_suspended("narrative:1"), "a restored composition resumes the narrative suspended");
+
+    // Tick 4: an epoch without a gap resumes the narrative, and B6 routes its requests again.
+    let rep = comp.step_tick(&mut world, Some(&mut agency), Some(&mut narrative), &obs, 4, 100).unwrap();
+    assert_eq!(gap_of(&rep), Some(false));
+    assert!(!suspended(&comp), "the next epoch without a gap resumes it");
+    assert_eq!(routed(&rep), vec!["req:1".to_string(), "req:4".to_string()], "B6 runs again: the standing request and the new one");
+    assert_eq!(narrative.ran_at, vec![1, 2, 3, 4], "the epoch is asked at every tick, suspended or not");
+}
+
