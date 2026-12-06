@@ -7,7 +7,7 @@ use crate::message::{req_str};
 use crate::value::Value;
 use std::collections::{BTreeMap, BTreeSet};
 
-/// Metadata and capability requirements for a shared content package.
+/// Metadata, definition hashes, engine sections, and capability requirements for a shared content package (NEXUS §15).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ContentManifest {
     pub pack_id: String,
@@ -18,6 +18,10 @@ pub struct ContentManifest {
     pub content_hash: String,
     pub required_capabilities: BTreeSet<String>,
     pub extensions: Vec<String>,
+    /// Definition paths mapped to their canonical content hashes (NEXUS §15).
+    pub definitions: BTreeMap<String, String>,
+    /// Per-engine sections declared by this package (NEXUS §15).
+    pub engine_sections: BTreeMap<String, Value>,
 }
 
 impl ContentManifest {
@@ -34,7 +38,19 @@ impl ContentManifest {
             content_hash: content_hash.into(),
             required_capabilities: BTreeSet::new(),
             extensions: Vec::new(),
+            definitions: BTreeMap::new(),
+            engine_sections: BTreeMap::new(),
         })
+    }
+
+    /// Registers a definition path and its canonical hash in this manifest (NEXUS §15).
+    pub fn add_definition(&mut self, path: impl Into<String>, value: &Value) {
+        self.definitions.insert(path.into(), json::hash(value));
+    }
+
+    /// Registers an engine section in this manifest (NEXUS §15).
+    pub fn add_engine_section(&mut self, section: impl Into<String>, data: Value) {
+        self.engine_sections.insert(section.into(), data);
     }
 
     pub fn to_value(&self) -> Value {
@@ -46,6 +62,8 @@ impl ContentManifest {
             ("content_hash", self.content_hash.as_str().into()),
             ("required_capabilities", Value::List(self.required_capabilities.iter().map(|s| s.as_str().into()).collect())),
             ("extensions", Value::List(self.extensions.iter().map(|s| s.as_str().into()).collect())),
+            ("definitions", Value::Map(self.definitions.iter().map(|(k, v)| (k.clone(), v.as_str().into())).collect())),
+            ("engine_sections", Value::Map(self.engine_sections.clone())),
         ])
     }
 
@@ -73,6 +91,25 @@ impl ContentManifest {
             for e in exts {
                 let s = e.as_str().ok_or_else(|| NexusError::new(ErrorCode::InvalidSchema, "extension must be string"))?;
                 m.extensions.push(s.to_string());
+            }
+        }
+        if let Some(defs) = v.get("definitions") {
+            let map = defs.as_map().ok_or_else(|| NexusError::new(ErrorCode::InvalidSchema, "definitions must be a map"))?;
+            for (path, hash) in map {
+                let h = hash.as_str().ok_or_else(|| NexusError::new(ErrorCode::InvalidSchema, "definition hash must be string"))?;
+                if path.is_empty() || h.is_empty() {
+                    return Err(NexusError::new(ErrorCode::InvalidSchema, "definition path and hash must not be empty"));
+                }
+                m.definitions.insert(path.clone(), h.to_string());
+            }
+        }
+        if let Some(sections) = v.get("engine_sections") {
+            let map = sections.as_map().ok_or_else(|| NexusError::new(ErrorCode::InvalidSchema, "engine_sections must be a map"))?;
+            for (k, val) in map {
+                if k.is_empty() {
+                    return Err(NexusError::new(ErrorCode::InvalidSchema, "engine section key must not be empty"));
+                }
+                m.engine_sections.insert(k.clone(), val.clone());
             }
         }
         Ok(m)
@@ -139,6 +176,32 @@ impl ContentRegistry {
             order.push(next);
         }
         Ok(order)
+    }
+
+    /// Validates that every definition path declared in `pack_id`'s manifest is present in `definitions` and
+    /// matches its pinned canonical hash (NEXUS §15). Refuses missing definitions with [`ErrorCode::UnknownReference`]
+    /// and hash mismatches with [`ErrorCode::InvalidSchema`].
+    pub fn validate_definitions(&self, pack_id: &str, definitions: &BTreeMap<String, Value>) -> Result<()> {
+        let manifest = self
+            .packs
+            .get(pack_id)
+            .ok_or_else(|| NexusError::new(ErrorCode::UnknownReference, format!("unknown content pack {pack_id}")))?;
+        for (path, expected_hash) in &manifest.definitions {
+            let def = definitions.get(path).ok_or_else(|| {
+                NexusError::new(
+                    ErrorCode::UnknownReference,
+                    format!("pack {pack_id} requires definition {path}, which was not provided"),
+                )
+            })?;
+            let actual_hash = json::hash(def);
+            if &actual_hash != expected_hash {
+                return Err(NexusError::new(
+                    ErrorCode::InvalidSchema,
+                    format!("definition hash mismatch for {pack_id} ({path}): expected {expected_hash}, got {actual_hash}"),
+                ));
+            }
+        }
+        Ok(())
     }
 
     /// Canonical lockfile hash over all resolved packages.
