@@ -985,6 +985,51 @@ fn a_hand_over_happens_at_a_barrier_fences_the_old_epoch_and_moves_the_execution
     assert_eq!(agency.leases.current("actor:1").unwrap().holder, "host:view");
 }
 
+/// NEXUS 13, 18: a hand-over happens between ticks. A tick that fails leaves no tick in progress (its transaction is
+/// recorded aborted or committed, NEXUS 18), so the barrier it failed at is not held against `hand_off`: a host that
+/// claims or releases an actor after a failed step is answered as it is after a completed one, and the next tick runs.
+#[test]
+fn after_a_failed_tick_the_barrier_is_not_held_against_a_hand_over() {
+    let obs = Observer::unrestricted("coord");
+    let handoff_agency = || {
+        let mut a = HandoffAgency { leases: LeaseManager::new(), checkpoints: Vec::new(), supports: 1 };
+        a.leases.grant("actor:1", "executor:default").unwrap();
+        a
+    };
+    let slots = full_slots();
+
+    // A failure before the world commits (B3): the record says aborted, and a hand-over is answered.
+    let mut world = ExternalWorld::new("ext:world");
+    world.fail_on_tick = Some(1);
+    let mut comp = Composition::new("sess:hf", &slots, &[&world]).unwrap();
+    let mut agency = handoff_agency();
+    let err = comp.step_tick(&mut world, None, None, &obs, 1, 100).unwrap_err();
+    assert_eq!(err.code, ErrorCode::PreconditionFailed);
+    assert_eq!(recorded_decision(&comp, "sess:hf:tx:1").as_deref(), Some("aborted"));
+    assert_eq!(comp.coordinator.barrier(), Barrier::B3WorldCommit, "the record keeps the barrier it failed at");
+    assert!(!comp.coordinator.tick_in_progress(), "no tick is in progress");
+    let r = comp.hand_off(&mut agency, handoff("host:claim:1", "executor:default", "host:view", 1, 2, 1)).unwrap();
+    assert_eq!((r.status.clone(), r.authority_revision.as_deref()), (Status::Completed, Some("epoch:2")), "a hand-over is possible after a failed tick");
+    assert_eq!(comp.ownership.owner(family::DECISIONS, Authority::Execution, Some("actor:1")), Some("host:view"));
+    // The next tick runs.
+    world.fail_on_tick = None;
+    let rep = comp.step_tick(&mut world, None, None, &obs, 2, 100).unwrap();
+    assert_eq!(rep.tick, 2);
+    assert_eq!(recorded_decision(&comp, "sess:hf:tx:2").as_deref(), Some("committed"));
+
+    // A failure after the world committed (B5): the record says committed, and a hand-over is answered.
+    let mut world = ExternalWorld::new("ext:world");
+    let mut comp = Composition::new("sess:hg", &slots, &[&world]).unwrap();
+    let mut agency = handoff_agency();
+    let mut narrative = FailingNarrative { fail: Some(FailAt::Epoch), epochs: 0 };
+    let err = comp.step_tick(&mut world, None, Some(&mut narrative), &obs, 1, 100).unwrap_err();
+    assert_eq!(err.code, ErrorCode::ProviderUnavailable);
+    assert_eq!(recorded_decision(&comp, "sess:hg:tx:1").as_deref(), Some("committed"));
+    assert!(!comp.coordinator.tick_in_progress());
+    let r = comp.hand_off(&mut agency, handoff("host:claim:1", "executor:default", "host:view", 1, 2, 1)).unwrap();
+    assert_eq!(r.authority_revision.as_deref(), Some("epoch:2"));
+}
+
 // --------------------------------------------------------------------------------------------- NEXUS 11, 18: a failure at a barrier
 
 /// Where a mock fails, by the barrier and the call that fails there.

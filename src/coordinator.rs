@@ -107,6 +107,13 @@ impl Coordinator {
         self.barrier
     }
 
+    /// Whether a tick is in progress: the barrier is between B1 and B6, and its transaction is still prepared. A tick
+    /// that failed is not in progress: its transaction is recorded aborted or committed (NEXUS §18) and nothing
+    /// continues from the barrier it failed at, so the next tick begins at B0 and authority changes hands between them.
+    pub fn tick_in_progress(&self) -> bool {
+        self.barrier >= Barrier::B1WorldPreDecision && self.barrier <= Barrier::B6RouteNarrative && self.tx_decisions.values().any(|d| *d == TxDecision::Prepared)
+    }
+
     /// Starts a new coordinated tick at B0 and records a Prepared transaction decision.
     pub fn begin_tick(&mut self, target_tick: Tick, tx_id: &str) -> Result<()> {
         if target_tick < self.tick {

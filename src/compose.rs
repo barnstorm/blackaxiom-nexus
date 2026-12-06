@@ -128,13 +128,17 @@ impl Composition {
         world.submit(intent)
     }
 
-    /// Hands an actor's activity between executors at a barrier (NEXUS §13, AUTH-006): the composition is at one
-    /// (B7 after a tick, B0 before the next), the granted epoch is higher than the revoked, the agency revokes
-    /// the old lease and grants the new one (`ActivityHandoff::hand_off`), and the execution authority over the
-    /// actor moves in the ownership map with it. Any refusal leaves the map, and the agency, as they were.
+    /// Hands an actor's activity between executors at a barrier (NEXUS §13, AUTH-006): between ticks (B7 after a
+    /// completed one, B0 before the next, or after a failed one, which leaves no tick in progress), the granted
+    /// epoch is higher than the revoked, the agency revokes the old lease and grants the new one
+    /// (`ActivityHandoff::hand_off`), and the execution authority over the actor moves in the ownership map with
+    /// it. Any refusal leaves the map, and the agency, as they were.
     pub fn hand_off(&mut self, agency: &mut dyn ActivityHandoff, req: HandoffRequest) -> Result<Receipt> {
-        if !matches!(self.coordinator.barrier(), Barrier::B0FreezeInputs | Barrier::B7PublishHost) {
-            return Err(NexusError::new(ErrorCode::InvalidTransition, format!("an activity changes hands at a barrier, not at {:?}", self.coordinator.barrier())));
+        if self.coordinator.tick_in_progress() {
+            return Err(NexusError::new(
+                ErrorCode::InvalidTransition,
+                format!("an activity changes hands between ticks, not at {:?} with a tick in progress", self.coordinator.barrier()),
+            ));
         }
         if req.granted_epoch <= req.revoked_epoch {
             return Err(NexusError::new(ErrorCode::PreconditionFailed, format!("the granted epoch {} must be higher than the revoked {}", req.granted_epoch, req.revoked_epoch)));
