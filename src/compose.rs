@@ -647,9 +647,9 @@ impl Composition {
                     None if agency_present => InterventionDecision::Defer,
                     None => InterventionDecision::Refuse { reason: "NO_DECISION_HANDLER".into() },
                 };
-                let outcome = match decision {
-                    InterventionDecision::Accept => None,
-                    InterventionDecision::Defer => Some("deferred".to_string()),
+                let (outcome, status) = match decision {
+                    InterventionDecision::Accept => (None, None),
+                    InterventionDecision::Defer => (Some("deferred".to_string()), None),
                     InterventionDecision::Refuse { reason } => {
                         // The narrative is told its request failed, and why, as a task result (NEXUS §12.3).
                         let payload = Value::map([
@@ -660,11 +660,15 @@ impl Composition {
                         if let Some(nar) = narrative.as_deref_mut() {
                             nar.submit_narrative_input(&format!("{operation_id}:result"), INPUT_RECORD_TASK_RESULT, payload)?;
                         }
-                        Some(format!("refused:{reason}"))
+                        (Some(format!("refused:{reason}")), Some("failed"))
                     }
                 };
                 if let Some(outcome) = outcome {
-                    routed.push(Value::map([("request_id", request_id.as_str().into()), ("operation_id", operation_id.as_str().into()), ("outcome", outcome.into())]));
+                    let mut entry = Value::map([("request_id", request_id.as_str().into()), ("operation_id", operation_id.as_str().into()), ("outcome", outcome.into())]);
+                    if let (Some(st), Value::Map(m)) = (status, &mut entry) {
+                        m.insert("status".into(), st.into());
+                    }
+                    routed.push(entry);
                     continue;
                 }
             }

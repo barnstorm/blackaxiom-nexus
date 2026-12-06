@@ -1814,3 +1814,26 @@ fn cancelled_receipts_from_an_aborted_tick_reach_the_agency_at_the_next_b4() {
     assert!(agency.outcomes.contains(&("op:1:1".into(), Status::Cancelled)));
 }
 
+#[test]
+fn a_refused_narrative_request_routed_entry_carries_its_status() {
+    // NEXUS 12.3, 14: a narrative request refused by the actor's decision authority (or because no decision handler is
+    // present) is over; its routed entry carries `status: "failed"` alongside its `outcome`, just as a failed submit does.
+    let obs = Observer::unrestricted("coord");
+    let slots = Slots { clock: "host:clock".into(), world: Some("ext:world".into()), narrative: Some("narrative:1".into()), ..Slots::default() };
+    let mut world = ExternalWorld::new("ext:world");
+    let mut comp = Composition::new("sess:ref", &slots, &[&world]).unwrap();
+    let request = Value::map([
+        ("request_id", "req:refused".into()),
+        ("target_adapter", "world".into()),
+        ("graph_id", "graph:story".into()),
+        ("actor_id", "actor:1".into()),
+        ("action_type", "example:attend".into()),
+        ("parameters", Value::Map(BTreeMap::new())),
+    ]);
+    let mut narrative = AskingNarrative { requests: vec![request], inputs: Vec::new() };
+    let rep = comp.step_tick(&mut world, None, Some(&mut narrative), &obs, 1, 100).unwrap();
+    let entry = rep.routed_requests.iter().find(|r| r.get("request_id").and_then(Value::as_str) == Some("req:refused")).expect("routed entry present");
+    assert_eq!(entry.get("outcome").and_then(Value::as_str), Some("refused:NO_DECISION_HANDLER"));
+    assert_eq!(entry.get("status").and_then(Value::as_str), Some("failed"), "a refused narrative request's routed entry must carry status: failed; got {entry:?}");
+}
+
