@@ -1773,3 +1773,44 @@ fn b4_a_failing_submit_narrative_input_keeps_outstanding_requests_and_a_failing_
     assert_eq!(outstanding, 0);
 }
 
+#[test]
+fn cancelled_receipts_from_an_aborted_tick_reach_the_agency_at_the_next_b4() {
+    // NEXUS 9, 11, 12.2, I-08: when a tick aborts at B3 and the world cancels intents it had queued, those
+    // `Cancelled` receipts reach the agency at the next B4 (and appear in `final_receipts`).
+    let slots = Slots { clock: "host:clock".into(), world: Some("ext:world".into()), agency: Some("agency:1".into()), ..Slots::default() };
+    let obs = Observer::unrestricted("coord");
+
+    // Case 1: submit fails on 2nd intent; 1st intent was queued and cancelled.
+    let mut world = ExternalWorld::new("ext:world");
+    world.queue_then_complete = true;
+    world.fail_submit_at = Some(2);
+    let mut comp = Composition::new("sess:cr1", &slots, &[&world]).unwrap();
+    let mut agency = FailingAgency::new(None);
+    comp.step_tick(&mut world, Some(&mut agency), None, &obs, 1, 100).unwrap_err();
+    let rep = comp.step_tick(&mut world, Some(&mut agency), None, &obs, 2, 100).unwrap();
+    assert!(
+        rep.final_receipts.iter().any(|r| r.operation_id == "op:1:0" && r.status == Status::Cancelled),
+        "expected Cancelled receipt for op:1:0 in final_receipts, got {:?}",
+        rep.final_receipts
+    );
+    assert!(
+        agency.outcomes.contains(&("op:1:0".into(), Status::Cancelled)),
+        "expected agency to receive Cancelled outcome for op:1:0, got {:?}",
+        agency.outcomes
+    );
+
+    // Case 2: advance fails after two intents were queued and cancelled.
+    let mut world = ExternalWorld::new("ext:world");
+    world.queue_then_complete = true;
+    world.fail_on_tick = Some(1);
+    let mut comp = Composition::new("sess:cr2", &slots, &[&world]).unwrap();
+    let mut agency = FailingAgency::new(None);
+    comp.step_tick(&mut world, Some(&mut agency), None, &obs, 1, 100).unwrap_err();
+    world.fail_on_tick = None;
+    let rep = comp.step_tick(&mut world, Some(&mut agency), None, &obs, 2, 100).unwrap();
+    let cancelled_ops: Vec<&str> = rep.final_receipts.iter().filter(|r| r.status == Status::Cancelled).map(|r| r.operation_id.as_str()).collect();
+    assert_eq!(cancelled_ops, vec!["op:1:0", "op:1:1"]);
+    assert!(agency.outcomes.contains(&("op:1:0".into(), Status::Cancelled)));
+    assert!(agency.outcomes.contains(&("op:1:1".into(), Status::Cancelled)));
+}
+

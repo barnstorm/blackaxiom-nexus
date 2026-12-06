@@ -332,13 +332,19 @@ impl Composition {
     }
 
     /// Ends the in-flight tracking of the intents whose cancel made them terminal: the world cancelled them, or had
-    /// completed them already (the `cancelled` list of [`cancel_submitted`](Self::cancel_submitted)). One the world
-    /// keeps queued stays in flight until its final receipt is delivered.
+    /// completed them already (the `cancelled` list of [`cancel_submitted`](Self::cancel_submitted)). Intents the world
+    /// cancelled are added to `pending_outcomes` so their `Cancelled` receipts reach the agency at the next B4
+    /// (NEXUS §9, §12.2). One the world keeps queued stays in flight until its final receipt is delivered.
     fn close_in_flight(&mut self, cancelled: &[Value]) {
         for c in cancelled {
-            let done = matches!(c.get("cancel").and_then(Value::as_str), Some("cancelled" | "final"));
-            if let (true, Some(op)) = (done, c.get("operation_id").and_then(Value::as_str)) {
-                self.coordinator.complete_in_flight(op);
+            let cancel = c.get("cancel").and_then(Value::as_str);
+            if let Some(op) = c.get("operation_id").and_then(Value::as_str) {
+                if matches!(cancel, Some("cancelled" | "final")) {
+                    self.coordinator.complete_in_flight(op);
+                }
+                if cancel == Some("cancelled") && !self.pending_outcomes.iter().any(|p| p == op) {
+                    self.pending_outcomes.push(op.to_string());
+                }
             }
         }
     }
@@ -450,7 +456,8 @@ impl Composition {
                 // The world stopped short of the authorized tick (its budget): the tick did not happen, and the frontier it
                 // reached is not this tick's (NEXUS §11: no partially committed tick is a public frontier).
                 let cancelled = Self::cancel_submitted(world, &submitted_receipts);
-                self.abort_tx(&tx_id, agency.as_deref_mut());
+                self.close_in_flight(&cancelled);
+                self.abort_tx(&tx_id, agency.as_deref_mut().filter(|_| !agency_suspended));
                 let e = NexusError::new(
                     ErrorCode::WorkLimitReached,
                     format!("the world stopped at tick {} short of the target {target_tick}: the tick did not commit", f.tick),
