@@ -40,6 +40,88 @@ pub struct TickReport {
     pub routed_requests: Vec<Value>,
 }
 
+/// Which optional part of a composition a [`PartSchedule`] or host wake targets (NX-02, NEXUS §11).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum ScheduledPart {
+    Agency,
+    Narrative,
+}
+
+impl ScheduledPart {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            ScheduledPart::Agency => "agency",
+            ScheduledPart::Narrative => "narrative",
+        }
+    }
+
+    pub fn parse(s: &str) -> Option<Self> {
+        match s {
+            "agency" => Some(ScheduledPart::Agency),
+            "narrative" => Some(ScheduledPart::Narrative),
+            _ => None,
+        }
+    }
+}
+
+/// Evaluation interval for an optional part of a composition (NX-02, NEXUS §11).
+///
+/// The part runs at logical tick `t` when `t >= offset && (t - offset) % (every_n_ticks * tick_unit) == 0`,
+/// or whenever a host wake is pending via [`Composition::wake`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PartSchedule {
+    pub every_n_ticks: u64,
+    pub offset: Tick,
+}
+
+impl PartSchedule {
+    /// Creates a schedule that runs every `n` ticks (with offset 0). Rejects `n == 0`.
+    pub fn every(n: u64) -> Result<Self> {
+        Self::with_offset(n, 0)
+    }
+
+    /// Creates a schedule that runs every `n` ticks starting from `offset`. Rejects `n == 0`.
+    pub fn with_offset(n: u64, offset: Tick) -> Result<Self> {
+        if n == 0 {
+            return Err(NexusError::new(ErrorCode::InvalidSchema, "every_n_ticks must be positive"));
+        }
+        Ok(PartSchedule { every_n_ticks: n, offset })
+    }
+
+    /// Whether `tick` hits this schedule under `tick_unit`.
+    pub fn is_due(&self, tick: Tick, tick_unit: u64) -> bool {
+        let step = (self.every_n_ticks.saturating_mul(tick_unit.max(1))) as i64;
+        tick >= self.offset && (tick - self.offset) % step == 0
+    }
+
+    /// Whether any tick in `(prev_tick, target_tick]` (or `target_tick` itself if `prev_tick == target_tick`) hits
+    /// this schedule under `tick_unit`.
+    pub fn is_due_in_range(&self, prev_tick: Tick, target_tick: Tick, tick_unit: u64) -> bool {
+        if target_tick <= prev_tick {
+            return self.is_due(target_tick, tick_unit);
+        }
+        let step = (self.every_n_ticks.saturating_mul(tick_unit.max(1))) as i64;
+        if target_tick < self.offset {
+            return false;
+        }
+        let start = (prev_tick + 1).max(self.offset);
+        let rem = (start - self.offset) % step;
+        let first_due = if rem == 0 { start } else { start + (step - rem) };
+        first_due <= target_tick
+    }
+
+    pub fn to_value(&self) -> Value {
+        Value::map([("every_n_ticks", (self.every_n_ticks as i64).into()), ("offset", self.offset.into())])
+    }
+
+    pub fn from_value(v: &Value) -> Result<Self> {
+        let n = u64::try_from(req_int(v, "every_n_ticks")?)
+            .map_err(|_| NexusError::new(ErrorCode::InvalidSchema, "every_n_ticks must be positive"))?;
+        let offset = v.get("offset").and_then(Value::as_int).unwrap_or(0);
+        Self::with_offset(n, offset)
+    }
+}
+
 /// Drives barriers B0–B7 and enforces state ownership across contract-only providers.
 pub struct Composition {
     pub coordinator: Coordinator,
@@ -61,6 +143,12 @@ pub struct Composition {
     /// The agency's scope, named by its instance id in the slots: while the host holds it suspended (NEXUS §20; I-23)
     /// the agency is asked nothing and the events not yet shown to it wait.
     agency_scope: Option<String>,
+    agency_schedule: Option<PartSchedule>,
+    narrative_schedule: Option<PartSchedule>,
+    world_tick_unit: u64,
+    agency_tick_unit: u64,
+    narrative_tick_unit: u64,
+    pending_wakes: BTreeMap<ScheduledPart, Vec<String>>,
 }
 
 impl Composition {
@@ -69,8 +157,25 @@ impl Composition {
     /// reference profile; overlapping writers without disjoint partitions are refused (I-05).
     pub fn new(session_id: &str, slots: &Slots, providers: &[&dyn Provider]) -> Result<Self> {
         let mut ownership = OwnershipMap::reference(slots)?;
+        let mut world_tick_unit = 1_u64;
+        let mut agency_tick_unit = 1_u64;
+        let mut narrative_tick_unit = 1_u64;
         for p in providers {
             let desc = p.describe();
+            if let Some(u) = desc.tick_unit {
+                if u == 0 {
+                    return Err(NexusError::new(ErrorCode::InvalidSchema, "tick_unit must be positive"));
+                }
+                if slots.world.as_deref() == Some(desc.instance_id.as_str()) {
+                    world_tick_unit = u;
+                }
+                if slots.agency.as_deref() == Some(desc.instance_id.as_str()) {
+                    agency_tick_unit = u;
+                }
+                if slots.narrative.as_deref() == Some(desc.instance_id.as_str()) {
+                    narrative_tick_unit = u;
+                }
+            }
             for scope in &desc.authority_scopes {
                 // If already owned by the same provider (from the reference profile), idempotent.
                 if ownership.owner(scope, Authority::Write, None) == Some(desc.instance_id.as_str()) {
@@ -91,7 +196,43 @@ impl Composition {
             pending_outcomes: Vec::new(),
             narrative_scope: slots.narrative.clone(),
             agency_scope: slots.agency.clone(),
+            agency_schedule: None,
+            narrative_schedule: None,
+            world_tick_unit,
+            agency_tick_unit,
+            narrative_tick_unit,
+            pending_wakes: BTreeMap::new(),
         })
+    }
+
+    /// Configures a [`PartSchedule`] for the agency or narrative (NX-02, NEXUS §11).
+    /// When not due on a tick, that part skips its barriers and its inputs wait until its next run.
+    pub fn set_schedule(&mut self, part: ScheduledPart, schedule: PartSchedule) {
+        match part {
+            ScheduledPart::Agency => self.agency_schedule = Some(schedule),
+            ScheduledPart::Narrative => self.narrative_schedule = Some(schedule),
+        }
+    }
+
+    /// Requests an early evaluation of `part` on the next tick regardless of its [`PartSchedule`] (NX-02.T2).
+    pub fn wake(&mut self, part: ScheduledPart, reason: impl Into<String>) {
+        self.pending_wakes.entry(part).or_default().push(reason.into());
+    }
+
+    /// Maps an exact logical-tick `deadline` into a provider's `tick_unit` (NEXUS §11).
+    /// Rejects lossy mappings (where `deadline` is not an exact multiple of `tick_unit`) with [`ErrorCode::InvalidSchema`].
+    pub fn map_deadline(deadline: Tick, tick_unit: u64) -> Result<Tick> {
+        if tick_unit == 0 {
+            return Err(NexusError::new(ErrorCode::InvalidSchema, "tick_unit must be positive"));
+        }
+        let u = tick_unit as i64;
+        if deadline % u != 0 {
+            return Err(NexusError::new(
+                ErrorCode::InvalidSchema,
+                format!("lossy tick_unit mapping: deadline {deadline} is not divisible by tick_unit {tick_unit}"),
+            ));
+        }
+        Ok(deadline / u)
     }
 
     /// Whether the agency's scope is suspended (I-23): a host suspends it after the agency failed; until the host
@@ -404,7 +545,26 @@ impl Composition {
     where
         W: Provider + Advance,
     {
-        self.step_tick_inner(world, agency, narrative, observer, target_tick, budget).map(|(rep, _, _)| rep)
+        self.step_tick_inner(None, world, agency, narrative, observer, target_tick, budget).map(|(rep, _, _)| rep)
+    }
+
+    /// Drives one coordinated tick on behalf of `caller` (NEXUS §11).
+    /// When a clock owner is registered on [`Coordinator::register_clock`], only that owner is accepted; any other
+    /// caller is refused with [`ErrorCode::NotAuthorised`].
+    pub fn step_tick_as<W>(
+        &mut self,
+        caller: &str,
+        world: &mut W,
+        agency: Option<&mut dyn DecisionCollector>,
+        narrative: Option<&mut dyn NarrativeRunner>,
+        observer: &Observer,
+        target_tick: Tick,
+        budget: usize,
+    ) -> Result<TickReport>
+    where
+        W: Provider + Advance,
+    {
+        self.step_tick_inner(Some(caller), world, agency, narrative, observer, target_tick, budget).map(|(rep, _, _)| rep)
     }
 
     /// Drives one coordinated tick like [`step_tick`](Self::step_tick) and appends a [`TickRecord`] (with component
@@ -423,7 +583,7 @@ impl Composition {
         W: Provider + Advance + Checkpoint,
     {
         let (report, submitted_intents, narrative_inputs) =
-            self.step_tick_inner(world, agency, narrative, observer, target_tick, budget)?;
+            self.step_tick_inner(None, world, agency, narrative, observer, target_tick, budget)?;
         let mut component_hashes = BTreeMap::new();
         component_hashes.insert("world".into(), world.state_hash());
         if let Some(ch) = self.checkpoint().get("state_hash").and_then(Value::as_str) {
@@ -469,7 +629,7 @@ impl Composition {
                     Some(n) => Some(&mut **n),
                     None => None,
                 };
-                comp.step_tick_inner(world, ag, nar, &tick_rec.observer, tick_rec.target_tick, tick_rec.budget)
+                comp.step_tick_inner(None, world, ag, nar, &tick_rec.observer, tick_rec.target_tick, tick_rec.budget)
             };
             let (report, _, _) = match step_res {
                 Ok(v) => v,
@@ -546,6 +706,7 @@ impl Composition {
 
     fn step_tick_inner<W>(
         &mut self,
+        clock_caller: Option<&str>,
         world: &mut W,
         mut agency: Option<&mut dyn DecisionCollector>,
         mut narrative: Option<&mut dyn NarrativeRunner>,
@@ -557,28 +718,40 @@ impl Composition {
         W: Provider + Advance,
     {
         let mut narrative_inputs: Vec<RecordedNarrativeInput> = Vec::new();
+        let prev_tick = self.coordinator.tick();
         let next_tx = self.tx_counter + 1;
         let tx_id = format!("{}:tx:{next_tx}", self.coordinator.session_id);
 
         // B0: advance tx_counter only after the target tick is authorized so a refused target leaves no gap.
-        self.coordinator.begin_tick(target_tick, &tx_id)?;
+        match clock_caller {
+            Some(caller) => self.coordinator.begin_tick_as(caller, target_tick, &tx_id)?,
+            None => self.coordinator.begin_tick(target_tick, &tx_id)?,
+        }
         self.tx_counter = next_tx;
         // B1
         self.coordinator.advance_barrier(Barrier::B1WorldPreDecision)?;
 
-        // A suspended scope takes no part in the tick (I-23): its calls are not made, and its inputs wait.
+        // Determine whether each optional part is active this tick (suspension, PartSchedule, and host wakes).
         let agency_suspended = self.agency_suspended();
+        let agency_woken = self.pending_wakes.remove(&ScheduledPart::Agency).is_some();
+        let agency_due = agency_woken
+            || self.agency_schedule.as_ref().map_or(true, |s| s.is_due_in_range(prev_tick, target_tick, self.agency_tick_unit));
+        let agency_active = !agency_suspended && agency_due;
+
+        let narrative_woken = self.pending_wakes.remove(&ScheduledPart::Narrative).is_some();
+        let narrative_due = narrative_woken
+            || self.narrative_schedule.as_ref().map_or(true, |s| s.is_due_in_range(prev_tick, target_tick, self.narrative_tick_unit));
 
         // B2: collect decisions against immutable world view
         self.coordinator.advance_barrier(Barrier::B2DecisionCollect)?;
-        let collected = match agency.as_deref_mut().filter(|_| !agency_suspended) {
+        let collected = match agency.as_deref_mut().filter(|_| agency_active) {
             Some(ag) => ag.collect_decisions(&tx_id, target_tick, world, observer, budget),
             None => Ok(Vec::new()),
         };
         let collected = match collected {
             Ok(collected) => collected,
             Err(e) => {
-                self.abort_tx(&tx_id, agency.as_deref_mut().filter(|_| !agency_suspended));
+                self.abort_tx(&tx_id, agency.as_deref_mut().filter(|_| agency_active));
                 return Err(e);
             }
         };
@@ -595,7 +768,7 @@ impl Composition {
                     Err(e) => {
                         let cancelled = Self::cancel_submitted(world, &submitted_receipts);
                         self.close_in_flight(&cancelled);
-                        self.abort_tx(&tx_id, agency.as_deref_mut().filter(|_| !agency_suspended));
+                        self.abort_tx(&tx_id, agency.as_deref_mut().filter(|_| agency_active));
                         return Err(Self::tick_failed(e, cancelled));
                     }
                 },
@@ -612,7 +785,7 @@ impl Composition {
                 // reached is not this tick's (NEXUS §11: no partially committed tick is a public frontier).
                 let cancelled = Self::cancel_submitted(world, &submitted_receipts);
                 self.close_in_flight(&cancelled);
-                self.abort_tx(&tx_id, agency.as_deref_mut().filter(|_| !agency_suspended));
+                self.abort_tx(&tx_id, agency.as_deref_mut().filter(|_| agency_active));
                 let e = NexusError::new(
                     ErrorCode::WorkLimitReached,
                     format!("the world stopped at tick {} short of the target {target_tick}: the tick did not commit", f.tick),
@@ -630,7 +803,7 @@ impl Composition {
                 // it independently. A world that overshoots the target is rejected with a defined error.
                 let cancelled = Self::cancel_submitted(world, &submitted_receipts);
                 self.close_in_flight(&cancelled);
-                self.abort_tx(&tx_id, agency.as_deref_mut().filter(|_| !agency_suspended));
+                self.abort_tx(&tx_id, agency.as_deref_mut().filter(|_| agency_active));
                 let e = NexusError::new(
                     ErrorCode::InvalidTransition,
                     format!("the world overshot target tick {target_tick} to tick {}", f.tick),
@@ -645,7 +818,7 @@ impl Composition {
             }
             Ok(f) => {
                 self.coordinator.record_tx_decision(&tx_id, TxDecision::Committed);
-                if let Some(ag) = agency.as_deref_mut().filter(|_| !agency_suspended) {
+                if let Some(ag) = agency.as_deref_mut().filter(|_| agency_active) {
                     ag.commit_decisions(&tx_id)?;
                     for r in &submitted_receipts {
                         ag.apply_outcome(r)?;
@@ -659,22 +832,22 @@ impl Composition {
             Err(e) => {
                 let cancelled = Self::cancel_submitted(world, &submitted_receipts);
                 self.close_in_flight(&cancelled);
-                self.abort_tx(&tx_id, agency.as_deref_mut().filter(|_| !agency_suspended));
+                self.abort_tx(&tx_id, agency.as_deref_mut().filter(|_| agency_active));
                 return Err(Self::tick_failed(e, cancelled));
             }
         };
 
         // B4: read committed world events and deliver to agency. The cursor is where the agency was shown up to: it
         // moves once the page was delivered (a delivery that fails leaves the events to be read again), waits while
-        // the agency's scope is suspended, and moves on when there is no agency, as before.
+        // the agency's scope is suspended or not due on its schedule, and moves on when there is no agency, as before.
         self.coordinator.advance_barrier(Barrier::B4DeliverEvents)?;
         let event_page = world.read_events(journal::WORLD, self.world_cursor, None, &EventFilter::any(), observer, budget)?;
-        if let Some(ag) = agency.as_deref_mut().filter(|_| !agency_suspended) {
+        if let Some(ag) = agency.as_deref_mut().filter(|_| agency_active) {
             if !event_page.events.is_empty() {
                 ag.observe_events(&event_page.events)?;
             }
         }
-        if agency.is_none() || !agency_suspended {
+        if agency.is_none() || agency_active {
             self.world_cursor = event_page.next_cursor;
         }
 
@@ -683,7 +856,7 @@ impl Composition {
         // say, stays owed (NEXUS §9: the operation is reconciled, never issued again). Only what the agency
         // accepted leaves the list.
         let mut final_receipts: Vec<Receipt> = Vec::new();
-        if let Some(ag) = agency.as_deref_mut().filter(|_| !agency_suspended) {
+        if let Some(ag) = agency.as_deref_mut().filter(|_| agency_active) {
             let pending = std::mem::take(&mut self.pending_outcomes);
             let mut outcome: Result<()> = Ok(());
             for op in &pending {
@@ -708,10 +881,10 @@ impl Composition {
         }
 
         // B4 (continued): outcomes of narrative requests the world has finished go back to the narrative as task
-        // results (NEXUS §12.3: terminal outcomes only after the owner commits them). A suspended narrative is told
-        // nothing: what it is owed waits for it (I-23).
+        // results (NEXUS §12.3: terminal outcomes only after the owner commits them). A suspended or non-due narrative
+        // is told nothing: what it is owed waits for its next run (I-23, NX-02).
         let mut delivered: Vec<Value> = Vec::new();
-        if let Some(nar) = narrative.as_deref_mut().filter(|_| !self.narrative_suspended()) {
+        if let Some(nar) = narrative.as_deref_mut().filter(|_| narrative_due && !self.narrative_suspended()) {
             let mut still_open = Vec::new();
             let mut outstanding = std::mem::take(&mut self.outstanding_requests).into_iter();
             let mut outcome: Result<()> = Ok(());
@@ -750,7 +923,7 @@ impl Composition {
         self.coordinator.advance_barrier(Barrier::B5NarrativeEpoch)?;
         let tick_before_narrative = world.get_frontier("world")?.tick;
         let suspended_before_epoch = self.narrative_suspended();
-        let narrative_epoch = match narrative.as_deref_mut() {
+        let narrative_epoch = match narrative.as_deref_mut().filter(|_| narrative_due) {
             Some(nar) => match nar.run_epoch(world, observer, budget) {
                 Ok(epoch) => Some(epoch),
                 // A suspended narrative's failing epoch is contained (I-23): the scope stays suspended, B6 is
@@ -776,9 +949,13 @@ impl Composition {
         }
         let narrative_suspended = self.narrative_scope.as_deref().map_or(false, |s| self.coordinator.is_scope_suspended(s));
 
-        // B6: collect outgoing narrative requests. A suspended narrative takes no part in the routing.
+        // B6: collect outgoing narrative requests. A suspended or non-due narrative takes no part in the routing.
         self.coordinator.advance_barrier(Barrier::B6RouteNarrative)?;
-        let narrative_requests = if narrative_suspended { Vec::new() } else { narrative.as_deref().map(|n| n.pending_requests()).unwrap_or_default() };
+        let narrative_requests = if !narrative_due || narrative_suspended {
+            Vec::new()
+        } else {
+            narrative.as_deref().map(|n| n.pending_requests()).unwrap_or_default()
+        };
         // A request that names an actor is put to the agency (NEXUS §14); an agency whose scope is suspended is
         // not asked, and the request waits for its next run as one the actor deferred does (I-23).
         // Requests for the world go to the world through the contract, as intents under the registered action
@@ -791,6 +968,10 @@ impl Composition {
             let request_id = r.get("request_id").and_then(Value::as_str).unwrap_or_default().to_string();
             let operation_id = format!("{}:request:{}", self.coordinator.session_id, request_id);
             let actor = r.get("actor_id").and_then(Value::as_str).map(str::to_string);
+            // NEXUS §11: reject lossy tick_unit mappings for deadlines that require exact time.
+            if let Some(deadline) = r.get("deadline_tick").and_then(Value::as_int) {
+                Self::map_deadline(deadline, self.world_tick_unit)?;
+            }
             let graph_id = r.get("graph_id").and_then(Value::as_str).unwrap_or_default().to_string();
             // NEXUS §14 (AUTH-003, AUTH-004): a request that names an actor is the narrative asking, not deciding.
             // It is a motivation request put to the actor's decision authority, which accepts, refuses or defers
@@ -817,7 +998,7 @@ impl Composition {
                     correlation_id: text("correlation_id").unwrap_or_default(),
                 };
                 let agency_present = agency.is_some();
-                let decision = match agency.as_deref_mut().filter(|_| !agency_suspended) {
+                let decision = match agency.as_deref_mut().filter(|_| agency_active) {
                     Some(ag) => ag.narrative_request(&req)?,
                     None if agency_present => InterventionDecision::Defer,
                     None => InterventionDecision::Refuse { reason: "NO_DECISION_HANDLER".into() },

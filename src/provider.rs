@@ -64,6 +64,9 @@ pub struct ServiceDescriptor {
     /// Mutable field families / operation types this service may commit.
     pub authority_scopes: Vec<String>,
     pub clock_mode: ClockMode,
+    /// Optional logical ticks per single tick unit of this provider (NEXUS §11).
+    /// When `None`, the provider uses 1 logical tick per unit.
+    pub tick_unit: Option<u64>,
     pub capabilities: BTreeSet<String>,
     pub required_capabilities: BTreeSet<String>,
 }
@@ -79,6 +82,7 @@ impl ServiceDescriptor {
             schemas: Vec::new(),
             authority_scopes: Vec::new(),
             clock_mode: ClockMode::HostDriven,
+            tick_unit: None,
             capabilities: BTreeSet::new(),
             required_capabilities: BTreeSet::new(),
         }
@@ -94,18 +98,22 @@ impl ServiceDescriptor {
             ClockMode::OwnClock => "own_clock",
             ClockMode::Observed => "observed",
         };
-        Value::map([
-            ("instance_id", self.instance_id.as_str().into()),
-            ("engine_type", self.engine_type.as_str().into()),
-            ("engine_version", self.engine_version.as_str().into()),
-            ("protocol_min", Value::map([("major", (self.protocol_min.major as i64).into()), ("minor", (self.protocol_min.minor as i64).into())])),
-            ("protocol_max", Value::map([("major", (self.protocol_max.major as i64).into()), ("minor", (self.protocol_max.minor as i64).into())])),
-            ("schemas", Value::List(self.schemas.iter().map(|s| s.as_str().into()).collect())),
-            ("authority_scopes", Value::List(self.authority_scopes.iter().map(|s| s.as_str().into()).collect())),
-            ("clock_mode", clock.into()),
-            ("capabilities", Value::List(self.capabilities.iter().map(|s| s.as_str().into()).collect())),
-            ("required_capabilities", Value::List(self.required_capabilities.iter().map(|s| s.as_str().into()).collect())),
-        ])
+        let mut m = BTreeMap::from([
+            ("instance_id".into(), self.instance_id.as_str().into()),
+            ("engine_type".into(), self.engine_type.as_str().into()),
+            ("engine_version".into(), self.engine_version.as_str().into()),
+            ("protocol_min".into(), Value::map([("major", (self.protocol_min.major as i64).into()), ("minor", (self.protocol_min.minor as i64).into())])),
+            ("protocol_max".into(), Value::map([("major", (self.protocol_max.major as i64).into()), ("minor", (self.protocol_max.minor as i64).into())])),
+            ("schemas".into(), Value::List(self.schemas.iter().map(|s| s.as_str().into()).collect())),
+            ("authority_scopes".into(), Value::List(self.authority_scopes.iter().map(|s| s.as_str().into()).collect())),
+            ("clock_mode".into(), clock.into()),
+            ("capabilities".into(), Value::List(self.capabilities.iter().map(|s| s.as_str().into()).collect())),
+            ("required_capabilities".into(), Value::List(self.required_capabilities.iter().map(|s| s.as_str().into()).collect())),
+        ]);
+        if let Some(u) = self.tick_unit {
+            m.insert("tick_unit".into(), (u as i64).into());
+        }
+        Value::Map(m)
     }
 
     pub fn from_value(v: &Value) -> Result<Self> {
@@ -134,6 +142,11 @@ impl ServiceDescriptor {
             "observed" => ClockMode::Observed,
             other => return Err(NexusError::new(ErrorCode::InvalidSchema, format!("unknown clock_mode {other:?}"))),
         };
+        let tick_unit = match v.get("tick_unit") {
+            None | Some(Value::Null) => None,
+            Some(Value::Int(i)) if *i > 0 => Some(*i as u64),
+            Some(_) => return Err(NexusError::new(ErrorCode::InvalidSchema, "tick_unit must be a positive integer")),
+        };
         Ok(ServiceDescriptor {
             instance_id: crate::message::req_str(v, "instance_id")?,
             engine_type: crate::message::req_str(v, "engine_type")?,
@@ -143,6 +156,7 @@ impl ServiceDescriptor {
             schemas: list("schemas")?,
             authority_scopes: list("authority_scopes")?,
             clock_mode,
+            tick_unit,
             capabilities: list("capabilities")?.into_iter().collect(),
             required_capabilities: list("required_capabilities")?.into_iter().collect(),
         })

@@ -84,6 +84,7 @@ pub struct Coordinator {
     tx_decisions: BTreeMap<String, TxDecision>,
     in_flight: BTreeSet<String>,
     suspended_scopes: BTreeSet<String>,
+    clock_owner: Option<String>,
 }
 
 impl Coordinator {
@@ -96,7 +97,20 @@ impl Coordinator {
             tx_decisions: BTreeMap::new(),
             in_flight: BTreeSet::new(),
             suspended_scopes: BTreeSet::new(),
+            clock_owner: None,
         }
+    }
+
+    /// Registers the designated clock owner (NEXUS §11). Once registered, only this owner may authorize
+    /// target logical ticks via [`begin_tick_as`](Self::begin_tick_as); any other caller is refused with
+    /// [`ErrorCode::NotAuthorised`]. With no owner registered, any caller is accepted (rule 1).
+    pub fn register_clock(&mut self, owner: impl Into<String>) {
+        self.clock_owner = Some(owner.into());
+    }
+
+    /// Returns the registered clock owner, if any.
+    pub fn clock_owner(&self) -> Option<&str> {
+        self.clock_owner.as_deref()
     }
 
     pub fn tick(&self) -> Tick {
@@ -115,7 +129,32 @@ impl Coordinator {
     }
 
     /// Starts a new coordinated tick at B0 and records a Prepared transaction decision.
+    /// Refused with [`ErrorCode::NotAuthorised`] if a clock owner has been registered (use [`begin_tick_as`](Self::begin_tick_as)).
     pub fn begin_tick(&mut self, target_tick: Tick, tx_id: &str) -> Result<()> {
+        if let Some(owner) = &self.clock_owner {
+            return Err(NexusError::new(
+                ErrorCode::NotAuthorised,
+                format!("clock owner {owner} is registered; only the clock owner may authorize ticks"),
+            ));
+        }
+        self.begin_tick_unchecked(target_tick, tx_id)
+    }
+
+    /// Starts a new coordinated tick at B0 on behalf of `caller` (NEXUS §11).
+    /// When a clock owner is registered, refuses any caller other than that owner with [`ErrorCode::NotAuthorised`].
+    pub fn begin_tick_as(&mut self, caller: &str, target_tick: Tick, tx_id: &str) -> Result<()> {
+        if let Some(owner) = &self.clock_owner {
+            if owner != caller {
+                return Err(NexusError::new(
+                    ErrorCode::NotAuthorised,
+                    format!("only clock owner {owner} may authorize ticks, not {caller}"),
+                ));
+            }
+        }
+        self.begin_tick_unchecked(target_tick, tx_id)
+    }
+
+    fn begin_tick_unchecked(&mut self, target_tick: Tick, tx_id: &str) -> Result<()> {
         if target_tick < self.tick {
             return Err(NexusError::new(ErrorCode::PreconditionFailed, "target tick is in the past"));
         }
@@ -175,13 +214,17 @@ impl Coordinator {
     /// transaction decisions, the in-flight operations and the suspended scopes. Its session id and its limits
     /// are its configuration, not its state, and are not in it.
     pub fn to_value(&self) -> Value {
-        Value::map([
-            ("tick", self.tick.into()),
-            ("barrier", (self.barrier as u8 as i64).into()),
-            ("tx_decisions", Value::Map(self.tx_decisions.iter().map(|(tx, d)| (tx.clone(), d.as_str().into())).collect())),
-            ("in_flight", Value::List(self.in_flight.iter().map(|op| op.as_str().into()).collect())),
-            ("suspended_scopes", Value::List(self.suspended_scopes.iter().map(|s| s.as_str().into()).collect())),
-        ])
+        let mut m = BTreeMap::from([
+            ("tick".into(), self.tick.into()),
+            ("barrier".into(), (self.barrier as u8 as i64).into()),
+            ("tx_decisions".into(), Value::Map(self.tx_decisions.iter().map(|(tx, d)| (tx.clone(), d.as_str().into())).collect())),
+            ("in_flight".into(), Value::List(self.in_flight.iter().map(|op| op.as_str().into()).collect())),
+            ("suspended_scopes".into(), Value::List(self.suspended_scopes.iter().map(|s| s.as_str().into()).collect())),
+        ]);
+        if let Some(owner) = &self.clock_owner {
+            m.insert("clock_owner".into(), owner.as_str().into());
+        }
+        Value::Map(m)
     }
 
     /// Restores what [`to_value`](Self::to_value) wrote into this coordinator, whose session id and limits stay.
@@ -199,11 +242,17 @@ impl Coordinator {
         }
         let in_flight: BTreeSet<String> = str_list(state, "in_flight")?.into_iter().collect();
         let suspended_scopes: BTreeSet<String> = str_list(state, "suspended_scopes")?.into_iter().collect();
+        let clock_owner = match state.get("clock_owner") {
+            None | Some(Value::Null) => None,
+            Some(Value::Str(s)) => Some(s.clone()),
+            Some(_) => return Err(invalid("clock_owner must be a string")),
+        };
         self.tick = tick;
         self.barrier = barrier;
         self.tx_decisions = tx_decisions;
         self.in_flight = in_flight;
         self.suspended_scopes = suspended_scopes;
+        self.clock_owner = clock_owner;
         Ok(())
     }
 }
