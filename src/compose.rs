@@ -15,6 +15,10 @@ use crate::provider::{journal, EventFilter, Observer, Provider};
 use crate::value::Value;
 use std::collections::{BTreeMap, BTreeSet};
 
+/// The reason the composition gives when it asks the world to cancel an intent it submitted this tick: the tick
+/// did not commit (NEXUS §8 `action.cancel`).
+const TICK_ABORTED: &str = "tick aborted";
+
 /// Result of one coordinated tick across whichever slots are present.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct TickReport {
@@ -263,14 +267,49 @@ impl Composition {
         }
     }
 
+    /// Asks the world to cancel the intents it accepted at B3 before the tick failed (NEXUS §8 `action.cancel`),
+    /// so that a world which queued them does not resolve them at its next advance as if the tick had stood
+    /// (I-08). What came of each is returned for the error's details: the receipt the world gave (`cancelled`), or
+    /// the code it answered, `UNSUPPORTED` where it does not cancel and the intent stays for its next advance; one
+    /// the world had already completed is not asked and is `final`.
+    fn cancel_submitted<W: Provider + ?Sized>(world: &mut W, receipts: &[Receipt]) -> Vec<Value> {
+        receipts
+            .iter()
+            .map(|r| {
+                let cancel = if r.status.is_terminal() {
+                    "final".into()
+                } else {
+                    match world.cancel(&r.operation_id, TICK_ABORTED) {
+                        Ok(c) => c.status.as_str().into(),
+                        Err(e) => e.code.as_str().into(),
+                    }
+                };
+                Value::map([("operation_id", r.operation_id.as_str().into()), ("status", r.status.as_str().into()), ("cancel", cancel)])
+            })
+            .collect()
+    }
+
+    /// The error of a tick that did not commit, with what became of the intents submitted before the failure under
+    /// `cancelled`, beside the provider's own details (NEXUS §20).
+    fn tick_failed(e: NexusError, cancelled: Vec<Value>) -> NexusError {
+        let mut details = match e.details {
+            Value::Map(m) => m,
+            Value::Null => BTreeMap::new(),
+            native => BTreeMap::from([("native".to_string(), native)]),
+        };
+        details.insert("cancelled".into(), Value::List(cancelled));
+        NexusError { details: Value::Map(details), ..e }
+    }
+
     /// Drives one coordinated tick through barriers B0–B7 (NEXUS §11, I-07 to I-10).
     ///
     /// - B0: authorize target tick and open a prepared transaction.
     /// - B1: world pre-decision boundary.
     /// - B2: collect decisions from `agency` (if present) against an immutable read-only world view. A failure
     ///   here, like one at B3 before the world commits, records the transaction aborted and aborts the agency.
-    /// - B3: submit collected intents and advance the world; if a submit or the advance fails, abort provisional
-    ///   agency decisions (I-08) and return the error; otherwise record the transaction committed, commit them
+    /// - B3: submit collected intents and advance the world; if a submit or the advance fails, the world is asked
+    ///   to cancel the intents it accepted, provisional agency decisions are aborted (I-08) and the error is
+    ///   returned with what the cancels came to; otherwise record the transaction committed, commit them
     ///   (I-07) and apply the receipts; an intent the world only queued is owed its final receipt. An error from
     ///   then on (the commit, B4, B5, B6) returns with the record committed and the agency not aborted: the
     ///   world's tick stands.
@@ -321,8 +360,9 @@ impl Composition {
             match world.submit(intent) {
                 Ok(r) => submitted_receipts.push(r),
                 Err(e) => {
+                    let cancelled = Self::cancel_submitted(world, &submitted_receipts);
                     self.abort_tx(&tx_id, agency.as_deref_mut());
-                    return Err(e);
+                    return Err(Self::tick_failed(e, cancelled));
                 }
             }
         }
@@ -341,8 +381,9 @@ impl Composition {
                 f
             }
             Err(e) => {
+                let cancelled = Self::cancel_submitted(world, &submitted_receipts);
                 self.abort_tx(&tx_id, agency.as_deref_mut());
-                return Err(e);
+                return Err(Self::tick_failed(e, cancelled));
             }
         };
 

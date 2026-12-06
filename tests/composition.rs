@@ -41,6 +41,10 @@ struct ExternalWorld {
     /// The submit, counted from 1 over every submit the world is asked, that fails once; none after it is
     /// asked in that tick.
     fail_submit_at: Option<usize>,
+    /// Every `cancel` the world was asked, as (operation id, reason).
+    cancelled: Vec<(String, String)>,
+    /// Whether the world cancels (`action.cancel`). One that does not answers `Unsupported` and keeps the intent.
+    supports_cancel: bool,
 }
 
 impl ExternalWorld {
@@ -64,6 +68,8 @@ impl ExternalWorld {
             queued: Vec::new(),
             intents: Vec::new(),
             fail_submit_at: None,
+            cancelled: Vec::new(),
+            supports_cancel: true,
             scopes: vec![family::ENTITIES.into(), family::FACTS.into(), family::HISTORY.into()],
         }
     }
@@ -107,6 +113,9 @@ impl Provider for ExternalWorld {
         let mut d = ServiceDescriptor::new(&self.id, "external_world", "0.1.0");
         d.authority_scopes = self.scopes.clone();
         d.capabilities = BTreeSet::from([cap::STATE_QUERY.into(), cap::HISTORY_READ.into(), cap::ACTION_SUBMIT.into(), cap::ACTION_STATUS.into()]);
+        if self.supports_cancel {
+            d.capabilities.insert(cap::ACTION_CANCEL.into());
+        }
         d
     }
 
@@ -206,6 +215,27 @@ impl Provider for ExternalWorld {
 
     fn status(&self, operation_id: &str) -> Result<Receipt> {
         self.receipts.get(operation_id).cloned().ok_or_else(|| NexusError::new(ErrorCode::UnknownReference, "unknown op"))
+    }
+
+    /// As EDICT's `cancel_command`: an intent still queued is cancelled and leaves the queue; one already
+    /// resolved is not (`InvalidTransition`).
+    fn cancel(&mut self, operation_id: &str, reason: &str) -> Result<Receipt> {
+        self.cancelled.push((operation_id.into(), reason.into()));
+        if !self.supports_cancel {
+            return Err(NexusError::new(ErrorCode::Unsupported, "cancel"));
+        }
+        match self.queued.iter().position(|(intent, _)| intent.operation_id == operation_id) {
+            Some(i) => {
+                self.queued.remove(i);
+                let r = Receipt::new(operation_id, Status::Cancelled);
+                self.receipts.insert(operation_id.into(), r.clone());
+                Ok(r)
+            }
+            None => {
+                let r = self.status(operation_id)?;
+                Err(NexusError::new(ErrorCode::InvalidTransition, format!("{operation_id} is {}", r.status.as_str())))
+            }
+        }
     }
 }
 
@@ -1121,5 +1151,93 @@ fn a_failure_at_b2_b4_b5_or_b6_records_the_transaction_and_aborts_the_agency_bef
         assert_eq!(rep.world_frontier.map(|f| f.tick), Some(next));
         assert_eq!(recorded_decision(&comp, &format!("sess:f:tx:{next}")).as_deref(), Some("committed"), "{fail_at:?}: the next tick commits");
     }
+}
+
+#[test]
+fn intents_submitted_before_a_failing_submit_are_cancelled() {
+    // NEXUS 11 (I-08): a tick that fails before the world commits is aborted. An intent the world accepted at B3
+    // before the failing submit would otherwise stay with the world, which resolves it at its next advance as if
+    // the tick had stood. Before the abort the composition asks the world to cancel each (NEXUS 8 `action.cancel`),
+    // and what came of each is in the error's details: `cancelled`; the code the world answered, where it does not
+    // cancel and the intent stays for its next advance; or `final` for one the world had already completed. The
+    // same before the abort at an advance that fails.
+    fn slots() -> Slots {
+        Slots { clock: "host:clock".into(), world: Some("ext:world".into()), agency: Some("agency:1".into()), ..Slots::default() }
+    }
+    let obs = Observer::unrestricted("coord");
+    // (operation id, its B3 receipt's status, what the cancel came to) for each intent submitted before the failure.
+    let cancelled = |err: &NexusError| -> Vec<(String, String, String)> {
+        err.details
+            .get("cancelled")
+            .and_then(Value::as_list)
+            .expect("the error says what became of the intents submitted before the failure")
+            .iter()
+            .map(|c| {
+                (
+                    c.get("operation_id").and_then(Value::as_str).unwrap().to_string(),
+                    c.get("status").and_then(Value::as_str).unwrap().to_string(),
+                    c.get("cancel").and_then(Value::as_str).unwrap().to_string(),
+                )
+            })
+            .collect()
+    };
+
+    // A world that queues what it accepts: the first intent is cancelled before the abort, the second submit
+    // fails, and the world does not resolve the first at its next advance.
+    let mut world = ExternalWorld::new("ext:world");
+    world.queue_then_complete = true;
+    world.fail_submit_at = Some(2);
+    let mut comp = Composition::new("sess:c", &slots(), &[&world]).unwrap();
+    let mut agency = FailingAgency::new(None);
+    let err = comp.step_tick(&mut world, Some(&mut agency), None, &obs, 1, 100).unwrap_err();
+    assert_eq!(err.code, ErrorCode::ProviderUnavailable);
+    assert_eq!(world.submitted, vec!["example:act0".to_string()], "the second submit failed and nothing after it was asked");
+    assert_eq!(world.cancelled, vec![("op:1:0".to_string(), "tick aborted".to_string())]);
+    assert_eq!(world.status("op:1:0").unwrap().status, Status::Cancelled);
+    assert!(world.queued.is_empty(), "nothing of the tick is left with the world");
+    assert_eq!(cancelled(&err), vec![("op:1:0".into(), "queued".into(), "cancelled".into())]);
+    assert!(agency.called("abort", "sess:c:tx:1"), "the agency is aborted");
+    assert_eq!(recorded_decision(&comp, "sess:c:tx:1").as_deref(), Some("aborted"));
+    // The next tick runs, and the cancelled intent never happens.
+    let rep = comp.step_tick(&mut world, Some(&mut agency), None, &obs, 2, 100).unwrap();
+    assert_eq!(rep.tick, 2);
+    assert!(!world.events.iter().any(|e| e.correlation_id.as_deref() == Some("op:1:0")), "the cancelled intent is never resolved");
+    assert_eq!(world.events.iter().filter(|e| e.correlation_id.as_deref() == Some("op:2:0")).count(), 1, "the next tick's intent is");
+
+    // A world that does not cancel answers `Unsupported`: the intent stays queued, the error says so, and the
+    // world resolves it at its next advance.
+    let mut world = ExternalWorld::new("ext:world");
+    world.queue_then_complete = true;
+    world.supports_cancel = false;
+    world.fail_submit_at = Some(2);
+    let mut comp = Composition::new("sess:c", &slots(), &[&world]).unwrap();
+    let mut agency = FailingAgency::new(None);
+    let err = comp.step_tick(&mut world, Some(&mut agency), None, &obs, 1, 100).unwrap_err();
+    assert_eq!(cancelled(&err), vec![("op:1:0".into(), "queued".into(), "UNSUPPORTED".into())]);
+    assert_eq!(world.status("op:1:0").unwrap().status, Status::Queued, "the world keeps it");
+    assert!(agency.called("abort", "sess:c:tx:1"));
+    comp.step_tick(&mut world, Some(&mut agency), None, &obs, 2, 100).unwrap();
+    assert!(world.events.iter().any(|e| e.correlation_id.as_deref() == Some("op:1:0")), "a world that does not cancel resolves it at its next advance");
+
+    // A world that completes an intent at submit: there is nothing to undo, and the error says `final`.
+    let mut world = ExternalWorld::new("ext:world");
+    world.fail_submit_at = Some(2);
+    let mut comp = Composition::new("sess:c", &slots(), &[&world]).unwrap();
+    let mut agency = FailingAgency::new(None);
+    let err = comp.step_tick(&mut world, Some(&mut agency), None, &obs, 1, 100).unwrap_err();
+    assert!(world.cancelled.is_empty(), "a completed intent is not asked to be cancelled");
+    assert_eq!(cancelled(&err), vec![("op:1:0".into(), "completed".into(), "final".into())]);
+
+    // The same before the abort at an advance that fails: both intents were accepted and both are cancelled.
+    let mut world = ExternalWorld::new("ext:world");
+    world.queue_then_complete = true;
+    world.fail_on_tick = Some(1);
+    let mut comp = Composition::new("sess:c", &slots(), &[&world]).unwrap();
+    let mut agency = FailingAgency::new(None);
+    let err = comp.step_tick(&mut world, Some(&mut agency), None, &obs, 1, 100).unwrap_err();
+    assert_eq!(err.code, ErrorCode::PreconditionFailed);
+    assert_eq!(cancelled(&err), vec![("op:1:0".into(), "queued".into(), "cancelled".into()), ("op:1:1".into(), "queued".into(), "cancelled".into())]);
+    assert!(world.queued.is_empty());
+    assert!(agency.called("abort", "sess:c:tx:1"));
 }
 
