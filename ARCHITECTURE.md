@@ -297,8 +297,7 @@ validates a whole save before it restores any of it, refuses a component of anot
 reference session through its public surface (host `a4242e8` to `18cfbb5`). OMEN reads a filtered stream without false gaps, names
 `HISTORY_GAP`, and puts `actor_id` and `graph_id` at the top level of a pending request, so the composition asks the actor's decision
 authority (omen `29a610d` to `abc2678`); settlement holds the cross-engine tests of both (settlement `accc347` to `8bf24d0`). SCRIBE
-refuses an action name used by two action sections instead of dropping one (scribe `91b8b66`). Reproduced and left to the owner
-under D4 (a): the reference planner's heuristic is not minimum-cost (ORACLE `f430909`, ANIMUS `6327e44`, each an ignored test).
+refuses an action name used by two action sections instead of dropping one (scribe `91b8b66`). The reference planner's heuristic was not minimum-cost: ANIMUS's copy now uses the zero heuristic its specification names (ANIMUS 10.2, V-006; animus `b8b5f74`, no expectation moved) and ORACLE's copy is left to the owner under D4 (a) (ORACLE `f430909`, an ignored test). Also on 2026-12-06: the cohort expansion conserves a signed total (animus `b051378`); a threshold as derived facts, a relation by the CSP and an expired proposal by the arbiter are demonstrated with the ORACLE library as it stands (oracle `ccecf79`); a failed expectation of a living run names its evidence (scribe `0075398`).
 
 **Specified and not built.**
 
