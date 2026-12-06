@@ -252,14 +252,28 @@ impl Composition {
         Ok(())
     }
 
+    /// Ends the transaction `tx_id` as aborted: the record says so (NEXUS §18, I-08) and the agency is told to
+    /// discard that transaction's provisional state. For a tick that fails after B0 and before the world commits
+    /// (NEXUS §11: "Commit the associated A-Life decision state only when PWSE commits the tick; otherwise discard
+    /// or restore it"). The abort's own error is not raised over the tick's.
+    fn abort_tx<'a, 'b: 'a>(&mut self, tx_id: &str, agency: Option<&'a mut (dyn DecisionCollector + 'b)>) {
+        self.coordinator.record_tx_decision(tx_id, TxDecision::Aborted);
+        if let Some(ag) = agency {
+            let _ = ag.abort_decisions(tx_id);
+        }
+    }
+
     /// Drives one coordinated tick through barriers B0–B7 (NEXUS §11, I-07 to I-10).
     ///
     /// - B0: authorize target tick and open a prepared transaction.
     /// - B1: world pre-decision boundary.
-    /// - B2: collect decisions from `agency` (if present) against an immutable read-only world view.
-    /// - B3: submit collected intents and advance the world; if advancing fails, abort provisional
-    ///   agency decisions (I-08) and return the error; otherwise commit them (I-07) and apply the receipts;
-    ///   an intent the world only queued is owed its final receipt.
+    /// - B2: collect decisions from `agency` (if present) against an immutable read-only world view. A failure
+    ///   here, like one at B3 before the world commits, records the transaction aborted and aborts the agency.
+    /// - B3: submit collected intents and advance the world; if a submit or the advance fails, abort provisional
+    ///   agency decisions (I-08) and return the error; otherwise record the transaction committed, commit them
+    ///   (I-07) and apply the receipts; an intent the world only queued is owed its final receipt. An error from
+    ///   then on (the commit, B4, B5, B6) returns with the record committed and the agency not aborted: the
+    ///   world's tick stands.
     /// - B4: read committed world events since the last cursor and deliver them to `agency`; deliver the final
     ///   receipt of each intent the world has finished since; return the outcomes of finished narrative requests.
     /// - B5: run `narrative` epoch (if present) against the committed world frontier (I-10: does not advance world time).
@@ -288,9 +302,16 @@ impl Composition {
         // B2: collect decisions against immutable world view
         self.coordinator.advance_barrier(Barrier::B2DecisionCollect)?;
         let collected = if let Some(ag) = agency.as_deref_mut() {
-            ag.collect_decisions(&tx_id, target_tick, world, observer, budget)?
+            ag.collect_decisions(&tx_id, target_tick, world, observer, budget)
         } else {
-            Vec::new()
+            Ok(Vec::new())
+        };
+        let collected = match collected {
+            Ok(collected) => collected,
+            Err(e) => {
+                self.abort_tx(&tx_id, agency.as_deref_mut());
+                return Err(e);
+            }
         };
 
         // B3: submit intents and advance world; abort agency provisional state on failure (I-08)
@@ -300,10 +321,7 @@ impl Composition {
             match world.submit(intent) {
                 Ok(r) => submitted_receipts.push(r),
                 Err(e) => {
-                    self.coordinator.record_tx_decision(&tx_id, TxDecision::Aborted);
-                    if let Some(ag) = agency.as_deref_mut() {
-                        let _ = ag.abort_decisions(&tx_id);
-                    }
+                    self.abort_tx(&tx_id, agency.as_deref_mut());
                     return Err(e);
                 }
             }
@@ -323,10 +341,7 @@ impl Composition {
                 f
             }
             Err(e) => {
-                self.coordinator.record_tx_decision(&tx_id, TxDecision::Aborted);
-                if let Some(ag) = agency.as_deref_mut() {
-                    let _ = ag.abort_decisions(&tx_id);
-                }
+                self.abort_tx(&tx_id, agency.as_deref_mut());
                 return Err(e);
             }
         };

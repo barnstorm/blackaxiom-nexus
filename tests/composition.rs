@@ -8,7 +8,7 @@ use nexus::provider::ProjectionPage;
 use nexus::{
     Barrier, cap, ActivityHandoff, Advance, Authority, Composition, ComponentCheckpoint, CoordinatedCheckpoint, Cursor, DecisionCollector, ErrorCode, Event, Fact, Frontier, HandoffRequest, Intent,
     InterventionClass, InterventionDecision, NarrativeRequest, NarrativeRunner, NexusError, Observer, Provider, Receipt, Result, Revision, ServiceDescriptor, SharedQuery, Slots,
-    LeaseManager, Status, Tick, TickReport, Value,
+    LeaseManager, Status, Tick, TickReport, TxDecision, Value,
 };
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -38,6 +38,9 @@ struct ExternalWorld {
     submitted: Vec<String>,
     /// Every intent submitted, as it came.
     intents: Vec<Intent>,
+    /// The submit, counted from 1 over every submit the world is asked, that fails once; none after it is
+    /// asked in that tick.
+    fail_submit_at: Option<usize>,
 }
 
 impl ExternalWorld {
@@ -60,6 +63,7 @@ impl ExternalWorld {
             completes_after: 1,
             queued: Vec::new(),
             intents: Vec::new(),
+            fail_submit_at: None,
             scopes: vec![family::ENTITIES.into(), family::FACTS.into(), family::HISTORY.into()],
         }
     }
@@ -185,6 +189,10 @@ impl Provider for ExternalWorld {
     }
 
     fn submit(&mut self, intent: &Intent) -> Result<Receipt> {
+        if self.fail_submit_at == Some(self.submitted.len() + 1) {
+            self.fail_submit_at = None;
+            return Err(NexusError::new(ErrorCode::ProviderUnavailable, "simulated failure at submit"));
+        }
         self.submitted.push(intent.action_type.clone());
         self.intents.push(intent.clone());
         if self.queue_then_complete {
@@ -912,5 +920,206 @@ fn a_hand_over_happens_at_a_barrier_fences_the_old_epoch_and_moves_the_execution
     comp.coordinator.advance_barrier(Barrier::B3WorldCommit).unwrap();
     assert_eq!(comp.hand_off(&mut agency, handoff("host:claim:5", "host:view", "host:other", 2, 3, 1)).unwrap_err().code, ErrorCode::InvalidTransition);
     assert_eq!(agency.leases.current("actor:1").unwrap().holder, "host:view");
+}
+
+// --------------------------------------------------------------------------------------------- NEXUS 11, 18: a failure at a barrier
+
+/// Where a mock fails, by the barrier and the call that fails there.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum FailAt {
+    /// B2: the agency's `collect_decisions`.
+    Collect,
+    /// B3: the world's second `submit`.
+    Submit,
+    /// B3: the world's `advance_to`.
+    Advance,
+    /// B3: the agency's `commit_decisions`, after the world committed.
+    Commit,
+    /// B4: the agency's `observe_events`.
+    Observe,
+    /// B4: the narrative's `submit_narrative_input` (the result of a request the world finished).
+    Input,
+    /// B5: the narrative's `run_epoch`.
+    Epoch,
+    /// B6: the agency's `narrative_request`.
+    NarrativeRequest,
+}
+
+/// An agency that returns two intents a tick and fails where told. Every transaction call is recorded as
+/// (call, transaction).
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct FailingAgency {
+    fail: Option<FailAt>,
+    calls: Vec<(String, String)>,
+}
+
+impl FailingAgency {
+    fn new(fail: Option<FailAt>) -> Self {
+        FailingAgency { fail, calls: Vec::new() }
+    }
+
+    fn called(&self, call: &str, tx_id: &str) -> bool {
+        self.calls.iter().any(|(c, tx)| c == call && tx == tx_id)
+    }
+}
+
+impl DecisionCollector for FailingAgency {
+    fn collect_decisions(&mut self, tx_id: &str, tick: Tick, _world: &dyn Provider, _observer: &Observer, _budget: usize) -> Result<Vec<Intent>> {
+        self.calls.push(("collect".into(), tx_id.into()));
+        if self.fail == Some(FailAt::Collect) {
+            return Err(NexusError::new(ErrorCode::ProviderUnavailable, "simulated failure at B2"));
+        }
+        Ok((0..2)
+            .map(|n| Intent {
+                operation_id: format!("op:{tick}:{n}"),
+                issuer_id: "agency:1".into(),
+                actor_ref: None,
+                action_type: format!("example:act{n}"),
+                schema_version: 1,
+                effective_tick: Some(tick),
+                expected_revisions: Default::default(),
+                execution_epoch: None,
+                parameters: Value::map([]),
+            })
+            .collect())
+    }
+
+    fn commit_decisions(&mut self, tx_id: &str) -> Result<()> {
+        self.calls.push(("commit".into(), tx_id.into()));
+        if self.fail == Some(FailAt::Commit) {
+            return Err(NexusError::new(ErrorCode::ProviderUnavailable, "simulated failure at commit"));
+        }
+        Ok(())
+    }
+
+    fn abort_decisions(&mut self, tx_id: &str) -> Result<()> {
+        self.calls.push(("abort".into(), tx_id.into()));
+        Ok(())
+    }
+
+    fn observe_events(&mut self, _events: &[Event]) -> Result<()> {
+        self.calls.push(("observe".into(), String::new()));
+        if self.fail == Some(FailAt::Observe) {
+            return Err(NexusError::new(ErrorCode::ProviderUnavailable, "simulated failure at B4"));
+        }
+        Ok(())
+    }
+
+    fn apply_outcome(&mut self, _receipt: &Receipt) -> Result<()> {
+        Ok(())
+    }
+
+    fn narrative_request(&mut self, _req: &NarrativeRequest) -> Result<InterventionDecision> {
+        self.calls.push(("narrative_request".into(), String::new()));
+        if self.fail == Some(FailAt::NarrativeRequest) {
+            return Err(NexusError::new(ErrorCode::ProviderUnavailable, "simulated failure at B6"));
+        }
+        Ok(InterventionDecision::Accept)
+    }
+}
+
+/// A narrative that fails where told. Each epoch asks the world for one action naming an actor, which the
+/// composition puts to the agency at B6 (NEXUS 14) and, on its acceptance, sends to the world.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct FailingNarrative {
+    fail: Option<FailAt>,
+    epochs: usize,
+}
+
+impl NarrativeRunner for FailingNarrative {
+    fn run_epoch(&mut self, _world: &dyn Provider, _observer: &Observer, _budget: usize) -> Result<Value> {
+        if self.fail == Some(FailAt::Epoch) {
+            return Err(NexusError::new(ErrorCode::ProviderUnavailable, "simulated failure at B5"));
+        }
+        self.epochs += 1;
+        Ok(Value::Null)
+    }
+
+    fn pending_requests(&self) -> Vec<Value> {
+        if self.epochs == 0 {
+            return Vec::new();
+        }
+        vec![Value::map([
+            ("request_id", format!("req:{}", self.epochs).into()),
+            ("target_adapter", "world".into()),
+            ("action_type", "example:narrow".into()),
+            ("actor_id", "actor:1".into()),
+            ("parameters", Value::Map(BTreeMap::new())),
+        ])]
+    }
+
+    fn submit_narrative_input(&mut self, operation_id: &str, _input_type: &str, _payload: Value) -> Result<Receipt> {
+        if self.fail == Some(FailAt::Input) {
+            return Err(NexusError::new(ErrorCode::ProviderUnavailable, "simulated failure at the narrative's input"));
+        }
+        Ok(Receipt::new(operation_id, Status::Completed))
+    }
+}
+
+/// The transaction decision the composition's checkpoint records for `tx` (NEXUS 18: the durable record).
+fn recorded_decision(comp: &Composition, tx: &str) -> Option<String> {
+    comp.checkpoint()
+        .get("payload")
+        .and_then(|p| p.get("coordinator"))
+        .and_then(|c| c.get("tx_decisions"))
+        .and_then(Value::as_map)
+        .and_then(|d| d.get(tx))
+        .and_then(Value::as_str)
+        .map(str::to_string)
+}
+
+#[test]
+fn a_failure_at_b2_b4_b5_or_b6_records_the_transaction_and_aborts_the_agency_before_the_world_commits() {
+    // NEXUS 11: "Commit the associated A-Life decision state only when PWSE commits the tick; otherwise discard or
+    // restore it." NEXUS 18: the transaction decision is part of what a checkpoint records. An error after B0, at
+    // B2, at B3 (a submit, the advance, or the commit), at B4, at B5 or at B6 never leaves the transaction prepared
+    // with nothing recorded. Before the world commits, the record says aborted and the agency's provisional state
+    // is aborted (I-08); after the world has committed, the record says committed and the agency is not aborted.
+    // The next tick runs in both cases.
+    fn slots() -> Slots {
+        Slots { clock: "host:clock".into(), world: Some("ext:world".into()), agency: Some("agency:1".into()), narrative: Some("narrative:1".into()), ..Slots::default() }
+    }
+    let obs = Observer::unrestricted("coord");
+    // (where it fails, how the world is made to fail, the code the failing call answers with, what the record
+    // says, whether the agency is aborted)
+    let cases: [(FailAt, fn(&mut ExternalWorld), ErrorCode, TxDecision, bool); 8] = [
+        (FailAt::Collect, |_| {}, ErrorCode::ProviderUnavailable, TxDecision::Aborted, true),
+        (FailAt::Submit, |w| w.fail_submit_at = Some(2), ErrorCode::ProviderUnavailable, TxDecision::Aborted, true),
+        (FailAt::Advance, |w| w.fail_on_tick = Some(1), ErrorCode::PreconditionFailed, TxDecision::Aborted, true),
+        (FailAt::Commit, |_| {}, ErrorCode::ProviderUnavailable, TxDecision::Committed, false),
+        (FailAt::Observe, |_| {}, ErrorCode::ProviderUnavailable, TxDecision::Committed, false),
+        (FailAt::Input, |_| {}, ErrorCode::ProviderUnavailable, TxDecision::Committed, false),
+        (FailAt::Epoch, |_| {}, ErrorCode::ProviderUnavailable, TxDecision::Committed, false),
+        (FailAt::NarrativeRequest, |_| {}, ErrorCode::ProviderUnavailable, TxDecision::Committed, false),
+    ];
+    for (fail_at, arm_world, code, decision, aborted) in cases {
+        let mut world = ExternalWorld::new("ext:world");
+        arm_world(&mut world);
+        let mut comp = Composition::new("sess:f", &slots(), &[&world]).unwrap();
+        let mut agency = FailingAgency::new(None);
+        let mut narrative = FailingNarrative { fail: None, epochs: 0 };
+        // The ticks before the failing one. A request's result is delivered at B4 only after a tick routed one to
+        // the world, so the failure at the narrative's input needs a tick before it.
+        let warm_up = if fail_at == FailAt::Input { 1 } else { 0 };
+        for t in 1..=warm_up {
+            comp.step_tick(&mut world, Some(&mut agency), Some(&mut narrative), &obs, t, 100).unwrap();
+        }
+        let failing = warm_up + 1;
+        let tx = format!("sess:f:tx:{failing}");
+        agency.fail = Some(fail_at);
+        narrative.fail = Some(fail_at);
+        let err = comp.step_tick(&mut world, Some(&mut agency), Some(&mut narrative), &obs, failing, 100).unwrap_err();
+        assert_eq!(err.code, code, "{fail_at:?}: the error of the call that failed");
+        assert_eq!(recorded_decision(&comp, &tx).as_deref(), Some(decision.as_str()), "{fail_at:?}: the transaction is recorded in the checkpoint, not left prepared");
+        assert_eq!(agency.called("abort", &tx), aborted, "{fail_at:?}: the agency is told to abort before the world commits and not after it");
+        // The next tick runs, and is recorded committed.
+        agency.fail = None;
+        narrative.fail = None;
+        let next = failing + 1;
+        let rep = comp.step_tick(&mut world, Some(&mut agency), Some(&mut narrative), &obs, next, 100).unwrap();
+        assert_eq!(rep.tick, next, "{fail_at:?}: the next tick runs");
+        assert_eq!(rep.world_frontier.map(|f| f.tick), Some(next));
+        assert_eq!(recorded_decision(&comp, &format!("sess:f:tx:{next}")).as_deref(), Some("committed"), "{fail_at:?}: the next tick commits");
+    }
 }
 
