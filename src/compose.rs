@@ -169,7 +169,8 @@ impl Composition {
     /// The payload is the composition's coordination state: the world cursor (the events delivered at B4 so far),
     /// the narrative requests outstanding at the world with their operation ids, the final receipts owed to the
     /// agency, the transaction counter with the coordinator's record (tick, barrier, transaction decisions), and
-    /// the authority map as registered (decision controllers included, AUTH-005). A host adds it to its
+    /// the authority map as registered (decision controllers included, AUTH-005). Its engine version is this
+    /// crate's. A host adds it to its
     /// [`CoordinatedCheckpoint`](crate::CoordinatedCheckpoint) beside the engines' components.
     pub fn checkpoint(&self) -> Value {
         let payload = Value::map([
@@ -209,13 +210,20 @@ impl Composition {
 
     /// Restores what [`checkpoint`](Self::checkpoint) wrote into this composition, which must be new: a component
     /// is never restored into a live composite session (NEXUS §18). Refused, with nothing changed: a component of
-    /// another engine type or another session, one whose payload does not match its state hash (`InvalidSchema`),
-    /// a composition whose authority map `new` built is not the saved one's (I-22, `IncompatibleVersion`), and
+    /// another engine type, another engine version (I-22, `IncompatibleVersion`: the record's shape is that
+    /// version's) or another session, one whose payload does not match its state hash (`InvalidSchema`), a
+    /// composition whose authority map `new` built is not the saved one's (I-22, `IncompatibleVersion`), and
     /// one that has already stepped (`InvalidTransition`).
     pub fn restore(&mut self, checkpoint: &Value) -> Result<()> {
         let c = ComponentCheckpoint::from_value(checkpoint)?;
         if c.engine_type != ENGINE_TYPE {
             return Err(NexusError::new(ErrorCode::IncompatibleVersion, format!("not a coordinator checkpoint: engine type is {}", c.engine_type)));
+        }
+        if c.engine_version != env!("CARGO_PKG_VERSION") {
+            return Err(NexusError::new(
+                ErrorCode::IncompatibleVersion,
+                format!("the coordinator checkpoint is of version {}; this composition is {}", c.engine_version, env!("CARGO_PKG_VERSION")),
+            ));
         }
         if c.instance_id != self.coordinator.session_id {
             return Err(NexusError::new(

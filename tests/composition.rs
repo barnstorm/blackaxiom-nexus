@@ -704,6 +704,30 @@ fn i17_i18_coordinator_checkpoint_restores_into_a_new_composition_and_the_next_t
     assert_eq!(restored.restore(&saved).unwrap_err().code, ErrorCode::InvalidTransition);
 }
 
+/// I-22, NEXUS 18: a coordinator checkpoint records the version of the coordinator that wrote it. One written by
+/// another version does not restore (the record's shape is that version's), and the refusal changes nothing.
+#[test]
+fn i22_a_coordinator_checkpoint_of_another_engine_version_is_refused_with_nothing_changed() {
+    let slots = Slots { clock: "host:clock".into(), world: Some("ext:world".into()), agency: Some("agency:1".into()), ..Slots::default() };
+    let mut world = ExternalWorld::new("ext:world");
+    let mut stepped = Composition::new("sess:v", &slots, &[&world]).unwrap();
+    stepped.step_tick(&mut world, None, None, &Observer::unrestricted("coord"), 1, 100).unwrap();
+    let saved = stepped.checkpoint();
+    assert_eq!(ComponentCheckpoint::from_value(&saved).unwrap().engine_version, env!("CARGO_PKG_VERSION"), "the checkpoint says which version wrote it");
+
+    let mut other_version = ComponentCheckpoint::from_value(&saved).unwrap();
+    other_version.engine_version = "0.0.0-other".into();
+    let mut fresh = Composition::new("sess:v", &slots, &[&ExternalWorld::new("ext:world")]).unwrap();
+    let before = fresh.checkpoint();
+    let err = fresh.restore(&other_version.to_value()).unwrap_err();
+    assert_eq!(err.code, ErrorCode::IncompatibleVersion);
+    assert!(err.message.contains("0.0.0-other"), "{err}");
+    assert_eq!(fresh.checkpoint(), before, "a refused restore changes nothing");
+    // The same version still restores: the refusal left the composition as it was.
+    fresh.restore(&saved).unwrap();
+    assert_eq!(fresh.checkpoint(), saved);
+}
+
 #[test]
 fn i17_a_receipt_owed_to_the_agency_survives_the_coordinator_checkpoint() {
     let slots = Slots { clock: "host:clock".into(), world: Some("ext:world".into()), agency: Some("agency:1".into()), ..Slots::default() };
