@@ -285,6 +285,21 @@ SCRIBE 226f206, link 56de48c, godot 96da692, game 638be85, settlement df91bed an
   live Corvasse game runs on `BlackAxiomSession` (branch `blackaxiom-session`, commits `71f7edc`, `50f5e93`,
   `ef6a83b` — the seven tests, save and load, parity session vs living 45 = 45 over 20 seeds).
 
+Corrected on 2026-12-06 from BA-CAR-001, the gap-correction document (its records are in `audit/ba-car-001/` of the vision working
+area; every change is test-first, on `vision`, not pushed). ANIMUS resynchronizes on a detected event gap and on a `HISTORY_GAP`
+from the world, carries a refused observation instead of dropping it, follows a page's own cursor, keeps the decision journal's
+cursor monotone, and saves every persistent field in a schema-2 snapshot with an all-or-nothing restore (animus `a165ead` to
+`6327e44`); a grounding cut, an exhausted planning budget and a refusal at admission are recorded events, and an abort restores
+the whole decision cycle. NEXUS records an aborted transaction and aborts the agency on a failure before the world commits, asks
+the world to cancel the intents it accepted, refuses an advance stopped short of the target and a coordinator checkpoint of another
+engine version, and tells the narrative at once when its request's submit fails (nexus `b045a94` to `b8a0258`). The host session
+validates a whole save before it restores any of it, refuses a component of another engine version, and proves save and load and the
+reference session through its public surface (host `a4242e8` to `18cfbb5`). OMEN reads a filtered stream without false gaps, names
+`HISTORY_GAP`, and puts `actor_id` and `graph_id` at the top level of a pending request, so the composition asks the actor's decision
+authority (omen `29a610d` to `abc2678`); settlement holds the cross-engine tests of both (settlement `accc347` to `8bf24d0`). SCRIBE
+refuses an action name used by two action sections instead of dropping one (scribe `91b8b66`). Reproduced and left to the owner
+under D4 (a): the reference planner's heuristic is not minimum-cost (ORACLE `f430909`, ANIMUS `6327e44`, each an ignored test).
+
 **Specified and not built.**
 
 | Capability | Specified in | What the run-time does |
