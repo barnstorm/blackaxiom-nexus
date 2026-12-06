@@ -65,6 +65,26 @@ fn i07_i08_i20_i23_coordinator_barriers_tx_backpressure_and_isolation() {
     assert!(!coord.is_scope_suspended("edict:world"));
 }
 
+/// NEXUS 11, I-08: a target tick is not refused for having been begun already. A failed tick is stepped again
+/// under a new transaction (a host retries the same target after a failed step), each attempt keeps its own record,
+/// and a target in the past is still refused.
+#[test]
+fn a_failed_tick_is_stepped_again_under_a_new_transaction_and_the_past_is_still_refused() {
+    let mut coord = Coordinator::new("session:1", CoordinatorLimits::default());
+    coord.begin_tick(7, "tx:1").unwrap();
+    coord.advance_barrier(Barrier::B3WorldCommit).unwrap();
+    coord.record_tx_decision("tx:1", TxDecision::Aborted);
+    // The same tick again: accepted, at B0, under its own transaction; the first attempt's record stands.
+    coord.begin_tick(7, "tx:2").unwrap();
+    assert_eq!(coord.barrier(), Barrier::B0FreezeInputs);
+    assert_eq!(coord.tx_decision("tx:2"), Some(TxDecision::Prepared));
+    assert_eq!(coord.tx_decision("tx:1"), Some(TxDecision::Aborted));
+    coord.record_tx_decision("tx:2", TxDecision::Committed);
+    // The past is refused.
+    assert_eq!(coord.begin_tick(6, "tx:3").unwrap_err().code, ErrorCode::PreconditionFailed);
+    assert_eq!(coord.tick(), 7);
+}
+
 /// I-17, I-22: Coordinated persistence manifest verifies component checksums, unread suffixes,
 /// and rejects content-hash mismatch on restore.
 #[test]
