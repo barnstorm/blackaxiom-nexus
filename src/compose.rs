@@ -33,7 +33,9 @@ pub struct TickReport {
     pub narrative_epoch: Option<Value>,
     pub narrative_requests: Vec<Value>,
     /// Narrative requests routed to the world this tick (`request_id`, `operation_id`, outcome), and the outcomes
-    /// of earlier requests delivered back to the narrative this tick.
+    /// of earlier requests delivered back to the narrative this tick. A request the world did not take (its submit
+    /// failed) is over: its entry says `status: failed` with the code as the outcome, and the narrative was told at
+    /// once, as it is told a refusal.
     pub routed_requests: Vec<Value>,
 }
 
@@ -563,13 +565,38 @@ impl Composition {
                 execution_epoch: None,
                 parameters: r.get("parameters").cloned().unwrap_or_else(|| Value::Map(std::collections::BTreeMap::new())),
             };
-            let outcome = world.submit(&intent);
-            self.outstanding_requests.push((request_id.clone(), operation_id.clone(), target_tick));
-            routed.push(Value::map([
-                ("request_id", request_id.as_str().into()),
-                ("operation_id", operation_id.as_str().into()),
-                ("outcome", match &outcome { Ok(rec) => rec.status.as_str().into(), Err(e) => e.code.as_str().into() }),
-            ]));
+            let routed_entry = |outcome: &str| {
+                Value::map([
+                    ("request_id", request_id.as_str().into()),
+                    ("operation_id", operation_id.as_str().into()),
+                    ("outcome", outcome.into()),
+                ])
+            };
+            match world.submit(&intent) {
+                Ok(rec) => {
+                    self.outstanding_requests.push((request_id.clone(), operation_id.clone(), target_tick));
+                    routed.push(routed_entry(rec.status.as_str()));
+                }
+                Err(e) => {
+                    // The world did not take the request (one that refuses it answers `Rejected`, whose result returns at a
+                    // B4). The request is over: the narrative is told now, as it is told a refusal (NEXUS §12.3), and
+                    // nothing is left outstanding for a status the world will never have.
+                    let payload = Value::map([
+                        ("request_id", request_id.as_str().into()),
+                        ("status", "failed".into()),
+                        ("result", Value::map([("code", e.code.as_str().into()), ("message", e.message.as_str().into())])),
+                    ]);
+                    if let Some(nar) = narrative.as_deref_mut() {
+                        nar.submit_narrative_input(&format!("{operation_id}:result"), INPUT_RECORD_TASK_RESULT, payload)?;
+                    }
+                    // The entry says the request is over, as a delivered result's does (`status`).
+                    let mut entry = routed_entry(e.code.as_str());
+                    if let Value::Map(m) = &mut entry {
+                        m.insert("status".into(), "failed".into());
+                    }
+                    routed.push(entry);
+                }
+            }
         }
         routed.extend(delivered);
 

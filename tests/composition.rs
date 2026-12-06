@@ -1326,3 +1326,50 @@ fn an_advance_stopped_by_the_budget_is_not_committed_as_the_target_tick() {
     assert!(!world.events.iter().any(|e| e.correlation_id.as_deref().is_some_and(|c| c.starts_with("op:2:"))), "the aborted attempt's never are");
 }
 
+#[test]
+fn a_request_whose_submit_fails_is_not_left_outstanding_for_ever() {
+    // NEXUS 12.3: a narrative request goes to the world as an intent at B6, and its outcome comes back to the
+    // narrative as a task result. A world that refuses a request answers Ok(Rejected), and the result returns at a
+    // B4. A submit that fails did not take it: the request is over, the narrative is told at once (as it is told a
+    // refusal), and nothing is left outstanding for a status the world will never have. The tick goes on (the
+    // world's tick committed at B3), the report says what came of the request, and the next tick runs.
+    let slots = Slots { clock: "host:clock".into(), world: Some("ext:world".into()), narrative: Some("narrative:1".into()), ..Slots::default() };
+    let obs = Observer::unrestricted("coord");
+    let request = Value::map([("request_id", "req:open".into()), ("target_adapter", "world".into()), ("action_type", "example:narrow".into()), ("parameters", Value::Map(BTreeMap::new()))]);
+    // The narrative's request at B6 is the tick's first submit: there is no agency.
+    let mut world = ExternalWorld::new("ext:world");
+    world.fail_submit_at = Some(1);
+    let mut comp = Composition::new("sess:r", &slots, &[&world]).unwrap();
+    let mut narrative = AskingNarrative { requests: vec![request], inputs: Vec::new() };
+    let outstanding = |comp: &Composition| {
+        comp.checkpoint().get("payload").and_then(|p| p.get("outstanding_requests")).and_then(Value::as_list).map(|l| l.len()).unwrap_or(0)
+    };
+
+    let rep = comp.step_tick(&mut world, None, Some(&mut narrative), &obs, 1, 100).unwrap();
+    let routed = rep.routed_requests.iter().find(|r| r.get("request_id").and_then(Value::as_str) == Some("req:open")).expect("the report says what came of the request");
+    assert_eq!(outstanding(&comp), 0, "the request is not left outstanding");
+    assert_eq!(routed.get("outcome").and_then(Value::as_str), Some("PROVIDER_UNAVAILABLE"));
+    assert_eq!(routed.get("status").and_then(Value::as_str), Some("failed"), "the request is over");
+    assert_eq!(recorded_decision(&comp, "sess:r:tx:1").as_deref(), Some("committed"), "the world's tick stands");
+    // The narrative is told, as a failed task result.
+    assert_eq!(narrative.inputs.len(), 1, "told once, at B6");
+    let (op, kind, payload) = &narrative.inputs[0];
+    assert_eq!((op.as_str(), kind.as_str()), ("sess:r:request:req:open:result", nexus::contract::INPUT_RECORD_TASK_RESULT));
+    assert_eq!(payload.get("request_id").and_then(Value::as_str), Some("req:open"));
+    assert_eq!(payload.get("status").and_then(Value::as_str), Some("failed"));
+    assert_eq!(payload.get("result").and_then(|r| r.get("code")).and_then(Value::as_str), Some("PROVIDER_UNAVAILABLE"));
+    assert_eq!(payload.get("result").and_then(|r| r.get("message")).and_then(Value::as_str), Some("simulated failure at submit"));
+
+    // The next tick runs. This narrative asks again each tick: the request is taken this time, is outstanding until
+    // its result returns at the B4 after, and is told then as completed.
+    let rep = comp.step_tick(&mut world, None, Some(&mut narrative), &obs, 2, 100).unwrap();
+    assert_eq!(rep.tick, 2);
+    assert_eq!(outstanding(&comp), 1, "the request the world took is outstanding until its result returns");
+    assert_eq!(narrative.inputs.len(), 1, "nothing new to tell yet");
+    comp.step_tick(&mut world, None, Some(&mut narrative), &obs, 3, 100).unwrap();
+    assert_eq!(narrative.inputs.len(), 2, "told the result of the request it took");
+    assert_eq!(narrative.inputs[1].0, "sess:r:request:req:open:result");
+    assert_eq!(narrative.inputs[1].2.get("status").and_then(Value::as_str), Some("completed"));
+    assert_eq!(outstanding(&comp), 1, "and tick 3's own ask is what is outstanding now");
+}
+
