@@ -171,6 +171,28 @@ impl Observer {
     pub fn may_read(&self, policy: &str) -> bool {
         self.unrestricted || policy == PUBLIC_POLICY || self.policies.contains(policy)
     }
+
+    pub fn to_value(&self) -> Value {
+        Value::map([
+            ("id", self.id.as_str().into()),
+            ("unrestricted", self.unrestricted.into()),
+            ("policies", Value::List(self.policies.iter().map(|s| s.as_str().into()).collect())),
+        ])
+    }
+
+    pub fn from_value(v: &Value) -> Result<Self> {
+        let id = crate::message::req_str(v, "id")?;
+        let unrestricted = v.get("unrestricted").and_then(Value::as_bool).unwrap_or(false);
+        let policies = match v.get("policies") {
+            None => BTreeSet::new(),
+            Some(Value::List(l)) => l
+                .iter()
+                .map(|x| x.as_str().map(str::to_string).ok_or_else(|| NexusError::new(ErrorCode::InvalidSchema, "observer policies must hold strings")))
+                .collect::<Result<BTreeSet<_>>>()?,
+            Some(_) => return Err(NexusError::new(ErrorCode::InvalidSchema, "observer policies must be a list")),
+        };
+        Ok(Observer { id, unrestricted, policies })
+    }
 }
 
 /// Whether `observer` may read `event`: by its visibility policy, or, for a witnessed event, by having been

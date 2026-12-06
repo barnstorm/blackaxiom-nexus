@@ -14,6 +14,7 @@ pub mod message;
 pub mod ownership;
 pub mod provider;
 pub mod query;
+pub mod record;
 pub mod value;
 pub mod vocabulary;
 

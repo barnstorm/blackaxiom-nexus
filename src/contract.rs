@@ -260,3 +260,22 @@ pub enum InterventionDecision {
     Refuse { reason: String },
     Defer,
 }
+
+impl InterventionDecision {
+    pub fn to_value(&self) -> Value {
+        match self {
+            InterventionDecision::Accept => Value::map([("decision", "accept".into())]),
+            InterventionDecision::Defer => Value::map([("decision", "defer".into())]),
+            InterventionDecision::Refuse { reason } => Value::map([("decision", "refuse".into()), ("reason", reason.as_str().into())]),
+        }
+    }
+
+    pub fn from_value(v: &Value) -> Result<Self> {
+        match req_str(v, "decision")?.as_str() {
+            "accept" => Ok(InterventionDecision::Accept),
+            "defer" => Ok(InterventionDecision::Defer),
+            "refuse" => Ok(InterventionDecision::Refuse { reason: req_str(v, "reason")? }),
+            other => Err(NexusError::new(ErrorCode::InvalidSchema, format!("unknown intervention decision {other:?}"))),
+        }
+    }
+}

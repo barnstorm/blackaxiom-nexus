@@ -3,8 +3,9 @@
 //! This module links NO engine crate. Any slot (world, agency, narrative, host) can be filled by a
 //! BlackAxiom engine or by external/host code implementing `Provider` and the optional contract traits.
 
-use crate::contract::{ActivityHandoff, Advance, DecisionCollector, HandoffRequest, InterventionClass, InterventionDecision, NarrativeRequest, NarrativeRunner};
+use crate::contract::{ActivityHandoff, Advance, Checkpoint, DecisionCollector, HandoffRequest, InterventionClass, InterventionDecision, NarrativeRequest, NarrativeRunner};
 use crate::contract::INPUT_RECORD_TASK_RESULT;
+use crate::record::{DivergenceReport, RecordedIntent, RecordedNarrativeInput, Recording, ReplayCollector, TickRecord};
 use crate::coordinator::{Barrier, ComponentCheckpoint, Coordinator, CoordinatorLimits, TxDecision, ENGINE_TYPE};
 use crate::error::{ErrorCode, NexusError, Result};
 use crate::id::{Cursor, Frontier, Revision, Tick};
@@ -394,8 +395,8 @@ impl Composition {
     pub fn step_tick<W>(
         &mut self,
         world: &mut W,
-        mut agency: Option<&mut dyn DecisionCollector>,
-        mut narrative: Option<&mut dyn NarrativeRunner>,
+        agency: Option<&mut dyn DecisionCollector>,
+        narrative: Option<&mut dyn NarrativeRunner>,
         observer: &Observer,
         target_tick: Tick,
         budget: usize,
@@ -403,6 +404,159 @@ impl Composition {
     where
         W: Provider + Advance,
     {
+        self.step_tick_inner(world, agency, narrative, observer, target_tick, budget).map(|(rep, _, _)| rep)
+    }
+
+    /// Drives one coordinated tick like [`step_tick`](Self::step_tick) and appends a [`TickRecord`] (with component
+    /// state hashes for `"world"` and `"coordinator"`) to `recording` (NEXUS §19, I-18).
+    pub fn step_tick_recorded<W>(
+        &mut self,
+        world: &mut W,
+        agency: Option<&mut dyn DecisionCollector>,
+        narrative: Option<&mut dyn NarrativeRunner>,
+        observer: &Observer,
+        target_tick: Tick,
+        budget: usize,
+        recording: &mut Recording,
+    ) -> Result<TickReport>
+    where
+        W: Provider + Advance + Checkpoint,
+    {
+        let (report, submitted_intents, narrative_inputs) =
+            self.step_tick_inner(world, agency, narrative, observer, target_tick, budget)?;
+        let mut component_hashes = BTreeMap::new();
+        component_hashes.insert("world".into(), world.state_hash());
+        if let Some(ch) = self.checkpoint().get("state_hash").and_then(Value::as_str) {
+            component_hashes.insert("coordinator".into(), ch.to_string());
+        }
+        recording.ticks.push(TickRecord {
+            target_tick,
+            budget,
+            observer: observer.clone(),
+            submitted_intents: submitted_intents.iter().map(RecordedIntent::from_intent).collect(),
+            submitted_receipts: report.submitted_receipts.clone(),
+            delivered_event_ids: report.world_events.iter().map(|e| e.event_id.clone()).collect(),
+            final_receipts: report.final_receipts.clone(),
+            routed_requests: report.routed_requests.clone(),
+            narrative_inputs,
+            world_frontier: report.world_frontier.clone(),
+            component_hashes,
+        });
+        Ok(report)
+    }
+
+    /// Replays a [`Recording`] into a fresh composition over a caller-supplied `world` (such as an isolated branch)
+    /// using [`ReplayCollector`] as the agency (NEXUS §19, I-18, I-19).
+    ///
+    /// Returns `Ok(Ok(reports))` if every tick matches its recorded component state hashes, events, and receipts;
+    /// returns `Ok(Err(DivergenceReport))` on the first divergent tick.
+    pub fn replay<W>(
+        recording: &Recording,
+        slots: &Slots,
+        world: &mut W,
+        mut narrative: Option<&mut dyn NarrativeRunner>,
+    ) -> Result<std::result::Result<Vec<TickReport>, DivergenceReport>>
+    where
+        W: Provider + Advance + Checkpoint,
+    {
+        let mut comp = Composition::new(&recording.session_id, slots, &[world])?;
+        let mut replay_agency = slots.agency.as_ref().map(|_| ReplayCollector::from_recording(recording));
+        let mut reports = Vec::with_capacity(recording.ticks.len());
+        for tick_rec in &recording.ticks {
+            let step_res = {
+                let ag: Option<&mut dyn DecisionCollector> = replay_agency.as_mut().map(|a| a as &mut dyn DecisionCollector);
+                let nar: Option<&mut dyn NarrativeRunner> = match narrative.as_mut() {
+                    Some(n) => Some(&mut **n),
+                    None => None,
+                };
+                comp.step_tick_inner(world, ag, nar, &tick_rec.observer, tick_rec.target_tick, tick_rec.budget)
+            };
+            let (report, _, _) = match step_res {
+                Ok(v) => v,
+                Err(e) => {
+                    if let Some((expected, actual)) = replay_agency.as_ref().and_then(ReplayCollector::last_mismatch) {
+                        return Ok(Err(DivergenceReport {
+                            tick: tick_rec.target_tick,
+                            component: "agency".into(),
+                            expected: expected.into(),
+                            actual: actual.into(),
+                            first_differing_event: None,
+                            first_differing_receipt: None,
+                        }));
+                    }
+                    return Err(e);
+                }
+            };
+
+            let actual_events: Vec<String> = report.world_events.iter().map(|e| e.event_id.clone()).collect();
+            let first_diff_event = first_diff_str(&tick_rec.delivered_event_ids, &actual_events);
+            let first_diff_receipt = first_diff_receipt(&tick_rec.submitted_receipts, &report.submitted_receipts)
+                .or_else(|| first_diff_receipt(&tick_rec.final_receipts, &report.final_receipts));
+
+            let mut actual_hashes = BTreeMap::new();
+            actual_hashes.insert("world".to_string(), world.state_hash());
+            if let Some(ch) = comp.checkpoint().get("state_hash").and_then(Value::as_str) {
+                actual_hashes.insert("coordinator".to_string(), ch.to_string());
+            }
+
+            // Check "world" first so a world divergence is reported at its source rather than via the downstream
+            // coordinator cursor hash.
+            let check_order = std::iter::once("world")
+                .chain(tick_rec.component_hashes.keys().map(String::as_str).filter(|k| *k != "world"));
+            for component in check_order {
+                if let (Some(expected), Some(actual)) = (tick_rec.component_hashes.get(component), actual_hashes.get(component)) {
+                    if actual != expected {
+                        return Ok(Err(DivergenceReport {
+                            tick: tick_rec.target_tick,
+                            component: component.to_string(),
+                            expected: expected.clone(),
+                            actual: actual.clone(),
+                            first_differing_event: first_diff_event,
+                            first_differing_receipt: first_diff_receipt,
+                        }));
+                    }
+                }
+            }
+
+            if let Some(ev) = first_diff_event {
+                return Ok(Err(DivergenceReport {
+                    tick: tick_rec.target_tick,
+                    component: "events".into(),
+                    expected: format!("{:?}", tick_rec.delivered_event_ids),
+                    actual: format!("{actual_events:?}"),
+                    first_differing_event: Some(ev),
+                    first_differing_receipt: first_diff_receipt,
+                }));
+            }
+            if let Some(rc) = first_diff_receipt {
+                return Ok(Err(DivergenceReport {
+                    tick: tick_rec.target_tick,
+                    component: "receipts".into(),
+                    expected: format!("{:?}", tick_rec.submitted_receipts),
+                    actual: format!("{:?}", report.submitted_receipts),
+                    first_differing_event: None,
+                    first_differing_receipt: Some(rc),
+                }));
+            }
+
+            reports.push(report);
+        }
+        Ok(Ok(reports))
+    }
+
+    fn step_tick_inner<W>(
+        &mut self,
+        world: &mut W,
+        mut agency: Option<&mut dyn DecisionCollector>,
+        mut narrative: Option<&mut dyn NarrativeRunner>,
+        observer: &Observer,
+        target_tick: Tick,
+        budget: usize,
+    ) -> Result<(TickReport, Vec<Intent>, Vec<RecordedNarrativeInput>)>
+    where
+        W: Provider + Advance,
+    {
+        let mut narrative_inputs: Vec<RecordedNarrativeInput> = Vec::new();
         let next_tx = self.tx_counter + 1;
         let tx_id = format!("{}:tx:{next_tx}", self.coordinator.session_id);
 
@@ -570,8 +724,10 @@ impl Composition {
                             ("status", status.into()),
                             ("result", Value::map([("code", r.code.map(|c| c.as_str().into()).unwrap_or(Value::Null)), ("message", r.message.as_str().into())])),
                         ]);
-                        match nar.submit_narrative_input(&format!("{operation_id}:result"), INPUT_RECORD_TASK_RESULT, payload) {
+                        let input_op_id = format!("{operation_id}:result");
+                        match nar.submit_narrative_input(&input_op_id, INPUT_RECORD_TASK_RESULT, payload.clone()) {
                             Ok(_) => {
+                                narrative_inputs.push(RecordedNarrativeInput { operation_id: input_op_id, input_type: INPUT_RECORD_TASK_RESULT.into(), payload });
                                 self.coordinator.complete_in_flight(&operation_id);
                                 delivered.push(Value::map([("request_id", request_id.as_str().into()), ("operation_id", operation_id.as_str().into()), ("status", r.status.as_str().into())]));
                             }
@@ -677,7 +833,9 @@ impl Composition {
                             ("result", Value::map([("code", reason.as_str().into()), ("message", format!("refused by the actor's decision authority: {reason}").into())])),
                         ]);
                         if let Some(nar) = narrative.as_deref_mut() {
-                            nar.submit_narrative_input(&format!("{operation_id}:result"), INPUT_RECORD_TASK_RESULT, payload)?;
+                            let input_op_id = format!("{operation_id}:result");
+                            nar.submit_narrative_input(&input_op_id, INPUT_RECORD_TASK_RESULT, payload.clone())?;
+                            narrative_inputs.push(RecordedNarrativeInput { operation_id: input_op_id, input_type: INPUT_RECORD_TASK_RESULT.into(), payload });
                         }
                         (Some(format!("refused:{reason}")), Some("failed"))
                     }
@@ -744,7 +902,9 @@ impl Composition {
                         ("result", Value::map([("code", e.code.as_str().into()), ("message", e.message.as_str().into())])),
                     ]);
                     if let Some(nar) = narrative.as_deref_mut() {
-                        nar.submit_narrative_input(&format!("{operation_id}:result"), INPUT_RECORD_TASK_RESULT, payload)?;
+                        let input_op_id = format!("{operation_id}:result");
+                        nar.submit_narrative_input(&input_op_id, INPUT_RECORD_TASK_RESULT, payload.clone())?;
+                        narrative_inputs.push(RecordedNarrativeInput { operation_id: input_op_id, input_type: INPUT_RECORD_TASK_RESULT.into(), payload });
                     }
                     // The entry says the request is over, as a delivered result's does (`status`).
                     let mut entry = routed_entry(e.code.as_str());
@@ -760,15 +920,45 @@ impl Composition {
         // B7: publish
         self.coordinator.advance_barrier(Barrier::B7PublishHost)?;
 
-        Ok(TickReport {
-            tick: target_tick,
-            world_frontier: Some(world_frontier),
-            submitted_receipts,
-            final_receipts,
-            world_events: event_page.events,
-            narrative_epoch,
-            narrative_requests,
-            routed_requests: routed,
-        })
+        Ok((
+            TickReport {
+                tick: target_tick,
+                world_frontier: Some(world_frontier),
+                submitted_receipts,
+                final_receipts,
+                world_events: event_page.events,
+                narrative_epoch,
+                narrative_requests,
+                routed_requests: routed,
+            },
+            collected,
+            narrative_inputs,
+        ))
     }
+}
+
+fn first_diff_str(expected: &[String], actual: &[String]) -> Option<String> {
+    let max = expected.len().max(actual.len());
+    for i in 0..max {
+        match (expected.get(i), actual.get(i)) {
+            (Some(e), Some(a)) if e == a => continue,
+            (_, Some(a)) => return Some(a.clone()),
+            (Some(e), None) => return Some(e.clone()),
+            (None, None) => break,
+        }
+    }
+    None
+}
+
+fn first_diff_receipt(expected: &[Receipt], actual: &[Receipt]) -> Option<String> {
+    let max = expected.len().max(actual.len());
+    for i in 0..max {
+        match (expected.get(i), actual.get(i)) {
+            (Some(e), Some(a)) if e == a => continue,
+            (_, Some(a)) => return Some(a.operation_id.clone()),
+            (Some(e), None) => return Some(e.operation_id.clone()),
+            (None, None) => break,
+        }
+    }
+    None
 }
