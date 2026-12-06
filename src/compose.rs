@@ -403,11 +403,12 @@ impl Composition {
     where
         W: Provider + Advance,
     {
-        self.tx_counter += 1;
-        let tx_id = format!("{}:tx:{}", self.coordinator.session_id, self.tx_counter);
+        let next_tx = self.tx_counter + 1;
+        let tx_id = format!("{}:tx:{next_tx}", self.coordinator.session_id);
 
-        // B0
+        // B0: advance tx_counter only after the target tick is authorized so a refused target leaves no gap.
         self.coordinator.begin_tick(target_tick, &tx_id)?;
+        self.tx_counter = next_tx;
         // B1
         self.coordinator.advance_barrier(Barrier::B1WorldPreDecision)?;
 
@@ -461,6 +462,24 @@ impl Composition {
                 let e = NexusError::new(
                     ErrorCode::WorkLimitReached,
                     format!("the world stopped at tick {} short of the target {target_tick}: the tick did not commit", f.tick),
+                )
+                .with_details(Value::map([
+                    ("target_tick", target_tick.into()),
+                    ("frontier_tick", f.tick.into()),
+                    ("revision", f.revision.0.as_str().into()),
+                    ("cursor", (f.cursor as i64).into()),
+                ]));
+                return Err(Self::tick_failed(e, cancelled));
+            }
+            Ok(f) if f.tick > target_tick => {
+                // NEXUS §11: the clock owner authorizes each target logical tick; other services shall not advance
+                // it independently. A world that overshoots the target is rejected with a defined error.
+                let cancelled = Self::cancel_submitted(world, &submitted_receipts);
+                self.close_in_flight(&cancelled);
+                self.abort_tx(&tx_id, agency.as_deref_mut().filter(|_| !agency_suspended));
+                let e = NexusError::new(
+                    ErrorCode::InvalidTransition,
+                    format!("the world overshot target tick {target_tick} to tick {}", f.tick),
                 )
                 .with_details(Value::map([
                     ("target_tick", target_tick.into()),

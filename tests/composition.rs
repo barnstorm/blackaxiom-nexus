@@ -48,6 +48,8 @@ struct ExternalWorld {
     /// The most ticks one `advance_to` steps, as a work budget allows: a target further away is not reached, and
     /// the frontier is where the world stopped (EDICT under its work limit).
     max_ticks_per_advance: Option<Tick>,
+    /// If non-zero, `advance_to` overshoots the target tick by this many ticks (to test overshoot detection).
+    overshoot_by: Tick,
 }
 
 impl ExternalWorld {
@@ -74,6 +76,7 @@ impl ExternalWorld {
             cancelled: Vec::new(),
             supports_cancel: true,
             max_ticks_per_advance: None,
+            overshoot_by: 0,
             scopes: vec![family::ENTITIES.into(), family::FACTS.into(), family::HISTORY.into()],
         }
     }
@@ -248,7 +251,11 @@ impl Advance for ExternalWorld {
         if self.fail_on_tick == Some(target) {
             return Err(NexusError::new(ErrorCode::PreconditionFailed, "simulated world failure"));
         }
-        let reach = self.max_ticks_per_advance.map_or(target, |most| self.tick.saturating_add(most).min(target));
+        let reach = if self.overshoot_by > 0 {
+            target + self.overshoot_by
+        } else {
+            self.max_ticks_per_advance.map_or(target, |most| self.tick.saturating_add(most).min(target))
+        };
         let complete = reach == target;
         self.tick = reach;
         self.rev += 1;
@@ -1835,5 +1842,44 @@ fn a_refused_narrative_request_routed_entry_carries_its_status() {
     let entry = rep.routed_requests.iter().find(|r| r.get("request_id").and_then(Value::as_str) == Some("req:refused")).expect("routed entry present");
     assert_eq!(entry.get("outcome").and_then(Value::as_str), Some("refused:NO_DECISION_HANDLER"));
     assert_eq!(entry.get("status").and_then(Value::as_str), Some("failed"), "a refused narrative request's routed entry must carry status: failed; got {entry:?}");
+}
+
+#[test]
+fn tx_counter_leaves_no_gap_for_a_refused_target_and_overshoot_is_detected() {
+    // NEXUS 11: the clock owner authorizes each target logical tick; other services shall not advance it
+    // independently. A target refused at B0 (in the past) leaves no gap in tx_counter, and a world that overshoots
+    // the authorized target tick is detected with a defined error, cancelling queued intents and aborting the agency.
+    let obs = Observer::unrestricted("coord");
+    let slots = Slots { clock: "host:clock".into(), world: Some("ext:world".into()), agency: Some("agency:1".into()), ..Slots::default() };
+
+    // 1. Refused target leaves no gap in tx_counter.
+    let mut world = ExternalWorld::new("ext:world");
+    let mut comp = Composition::new("sess:tx", &slots, &[&world]).unwrap();
+    comp.step_tick(&mut world, None, None, &obs, 2, 100).unwrap();
+    let tx_after_1 = comp.checkpoint().get("payload").and_then(|p| p.get("tx_counter")).and_then(Value::as_int);
+    assert_eq!(tx_after_1, Some(1));
+    // Target 1 is in the past: refused at B0.
+    let err = comp.step_tick(&mut world, None, None, &obs, 1, 100).unwrap_err();
+    assert_eq!(err.code, ErrorCode::PreconditionFailed);
+    let tx_after_refusal = comp.checkpoint().get("payload").and_then(|p| p.get("tx_counter")).and_then(Value::as_int);
+    assert_eq!(tx_after_refusal, Some(1), "a refused target at B0 must not advance tx_counter");
+    // Next valid tick gets tx:2, with no gap.
+    comp.step_tick(&mut world, None, None, &obs, 3, 100).unwrap();
+    assert_eq!(recorded_decision(&comp, "sess:tx:tx:2").as_deref(), Some("committed"));
+
+    // 2. World overshoot is detected as a defined error, cancelling queued intents and aborting the agency.
+    let mut world = ExternalWorld::new("ext:world");
+    world.queue_then_complete = true;
+    world.overshoot_by = 2;
+    let mut comp = Composition::new("sess:ov", &slots, &[&world]).unwrap();
+    let mut agency = FailingAgency::new(None);
+    let err = comp.step_tick(&mut world, Some(&mut agency), None, &obs, 1, 100).unwrap_err();
+    assert_eq!(err.code, ErrorCode::InvalidTransition, "overshoot must return a defined InvalidTransition error; got {err}");
+    assert_eq!(err.details.get("target_tick").and_then(Value::as_int), Some(1));
+    assert_eq!(err.details.get("frontier_tick").and_then(Value::as_int), Some(3));
+    assert!(agency.called("abort", "sess:ov:tx:1"), "agency must be aborted on overshoot");
+    assert!(!agency.called("commit", "sess:ov:tx:1"));
+    assert_eq!(recorded_decision(&comp, "sess:ov:tx:1").as_deref(), Some("aborted"));
+    assert_eq!(world.cancelled.len(), 2, "queued intents must be cancelled on overshoot");
 }
 
