@@ -2,21 +2,31 @@
 
 **What it is for.** NEXUS is the shared protocol every other package speaks. It contains no simulation logic. How the packages divide the work, and how to tell a missing capability from a missing example: [ARCHITECTURE.md](ARCHITECTURE.md).
 
-Shared protocol, identifiers, canonical JSON/SHA-256 codec, `Provider` contract, `LocalBus`, `LeaseManager`, `ContentRegistry`, `Coordinator` (B0–B7 barriers & `CoordinatedCheckpoint`), C Session ABI (`include/nexus.h`), and cross-engine conformance checks. Depends on **no** simulation engine.
+Shared protocol, identifiers, canonical JSON/SHA-256 codec, the `Provider` contract and its optional traits, who owns
+which state, the shared vocabulary, the composition that drives a tick over the contract (B0 to B7), recording and
+replay, content manifests, the C Session ABI (`include/nexus.h`) and a conformance kit. Depends on **no** simulation
+engine (`tests/alone.rs`).
 
 ## Build & Test
 
 ```powershell
-cargo test                      # 17 tests (protocol, leases, content manifests, coordinator, C ABI, I-04..I-24)
+cargo test                      # 94 tests: alone 1, bundle 2, clock 10, composition 33, conformance 7, manifest 2,
+                                # ownership 6, protocol 20, record 3, vocabulary 10
 cargo build --release           # builds rlib + cdylib (include/nexus.h)
 ```
 
 ## Modules
 
-- **`id` / `value` / `json` / `error`**: `QualifiedId`, `RecordRef`, `Tick`, `Frontier`, integer/fixed-point `Value` (distinct absent/`Null`/`Unknown`/`Bool(false)`), strict canonical JSON + SHA-256, and machine-readable `ErrorCode`s with `details`.
-- **`message`**: `Envelope`, `Intent` (with `execution_epoch`), `Receipt` (with `external_task_id`), `Event`, and protocol version negotiation.
-- **`provider`**: `Provider` trait, `ServiceDescriptor`, `Observer`, `Registry`, `Profile`/`ProfileKind` (`Observation`/`Analysis` isolation), `LeaseManager`, and in-process `LocalBus`.
-- **`content`**: `ContentManifest` and `ContentRegistry` with topological dependency resolution and lockfile hashing.
-- **`coordinator`**: `Coordinator` (`Barrier` B0–B7, `TxDecision`, backpressure, failure isolation) and `CoordinatedCheckpoint` manifest with content-hash locking.
+- **`id` / `value` / `json` / `error`**: `QualifiedId`, `RecordRef`, `Tick`, `Cursor`, `Frontier`, integer/fixed-point `Value` (distinct absent/`Null`/`Unknown`/`Bool(false)`), strict canonical JSON + SHA-256, and machine-readable `ErrorCode`s with `details`.
+- **`message`**: `Envelope`, `Intent` (with `execution_epoch` and `expected_revisions`), `Receipt` (with `external_task_id`), `Event`, and protocol version negotiation.
+- **`provider`**: `Provider` trait (`describe`, `get_frontier`, `query_at`, `read_events` over a named journal with `EventFilter`, `validate`, `submit`, `status`, `cancel`), `ServiceDescriptor` (clock mode, schemas, tick unit), `Observer`, `Journal`, `Registry`, `Profile`/`ProfileKind` (`Observation`/`Analysis` isolation), `LeaseManager`, and in-process `LocalBus`.
+- **`contract`**: the optional traits, one per capability (`Advance`, `Checkpoint`, `DecisionCollector`, `NarrativeRunner`, `ReservationProvider`, `ActivityHandoff`), the pinned `PendingRequest` shape, and the messages of NEXUS 13 and 14 (`HandoffRequest`, `NarrativeRequest`, `InterventionDecision`).
+- **`query`**: the shared `Fact` and `SharedQuery` shapes a world answers.
+- **`ownership`**: `OwnershipMap` and `Slots`: one owner for each family of state, write, read, decision and execution authority kept apart (NEXUS 7).
+- **`vocabulary`**: `Vocabulary`, `Symbol`, `SymbolKind`, `FieldType` and `builtin_vocabulary()`: one name, one definition, imports pinned (NEXUS 15).
+- **`content`**: `ContentManifest` (definition paths with their hashes, engine sections) and `ContentRegistry` with topological dependency resolution, definition validation and lockfile hashing; `BUNDLE_FORMAT` and `bundle_hash`.
+- **`coordinator`**: `Coordinator` (`Barrier` B0–B7, a registered clock owner, `TxDecision`, the in-flight limit, suspended scopes) and `CoordinatedCheckpoint` with content-hash locking.
+- **`compose`**: `Composition`, which drives B0 to B7 over the contract traits only: decisions collected at B2 and committed or aborted with the world's tick, events and final receipts at B4 with gap detection and resynchronization, the narrative epoch at B5 and its requests routed at B6; `PartSchedule` intervals, host wakes and `advance_to` (NX-02); the coordinator's and the presentation journals; the coordinator's checkpoint.
+- **`record`**: `RunRecord`, `ReplayCollector`, `ReplayNarrative` and `Divergence`: a run recorded as data and replayed on a branch with no live dispatch, the first divergence reported (NEXUS 19, I-18).
 - **`abi` / `include/nexus.h`**: Pure canonical helpers (`nx_*`) and versioned C Session ABI (`sim_create`, `sim_register`, `sim_start`, `sim_receive`, `sim_poll`, `sim_advance`, `sim_checkpoint`, `sim_restore`, `sim_destroy`, `sim_buffer_free`).
-- **`conformance`**: Reusable `check_submission_contract`, `check_stale_cursor`, and `check_filtered_cursor` checks passed by EDICT, ORACLE, ANIMUS, and OMEN.
+- **`conformance`**: reusable `check_submission_contract`, `check_stale_cursor`, `check_filtered_cursor`, `check_scope_and_through` and `check_pending_requests`, the four journal checks run by EDICT and ANIMUS in their own tests and, for OMEN's narrative journal and ORACLE's decision journal, by `blackaxiom-settlement/tests/cross_engine.rs`; `check_pending_requests` holds a narrative to the pinned request shape.
