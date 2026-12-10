@@ -269,7 +269,12 @@ impl Provider for ExternalWorld {
             Some(i) => {
                 self.queued.remove(i);
                 let r = Receipt::new(operation_id, Status::Cancelled);
-                self.receipts.insert(operation_id.into(), r.clone());
+                // Withdrawn (the tick it was taken in did not commit): forgotten, its id free (nexus::contract::WITHDRAW_REASON).
+                if reason == nexus::contract::WITHDRAW_REASON {
+                    self.receipts.remove(operation_id);
+                } else {
+                    self.receipts.insert(operation_id.into(), r.clone());
+                }
                 Ok(r)
             }
             None => {
@@ -1339,8 +1344,8 @@ fn intents_submitted_before_a_failing_submit_are_cancelled() {
     let err = comp.step_tick(&mut world, Some(&mut agency), None, &obs, 1, 100).unwrap_err();
     assert_eq!(err.code, ErrorCode::ProviderUnavailable);
     assert_eq!(world.submitted, vec!["example:act0".to_string()], "the second submit failed and nothing after it was asked");
-    assert_eq!(world.cancelled, vec![("op:1:0".to_string(), "tick aborted".to_string())]);
-    assert_eq!(world.status("op:1:0").unwrap().status, Status::Cancelled);
+    assert_eq!(world.cancelled, vec![("op:1:0".to_string(), nexus::contract::WITHDRAW_REASON.to_string())]);
+    assert_eq!(world.status("op:1:0").unwrap_err().code, ErrorCode::UnknownReference, "withdrawn: the world keeps no record of it");
     assert!(world.queued.is_empty(), "nothing of the tick is left with the world");
     assert_eq!(cancelled(&err), vec![("op:1:0".into(), "queued".into(), "cancelled".into())]);
     assert!(agency.called("abort", "sess:c:tx:1"), "the agency is aborted");
@@ -1838,44 +1843,32 @@ fn b4_a_failing_submit_narrative_input_keeps_outstanding_requests_and_a_failing_
 }
 
 #[test]
-fn cancelled_receipts_from_an_aborted_tick_reach_the_agency_at_the_next_b4() {
-    // NEXUS 9, 11, 12.2, I-08: when a tick aborts at B3 and the world cancels intents it had queued, those
-    // `Cancelled` receipts reach the agency at the next B4 (and appear in `final_receipts`).
+fn an_aborted_tick_s_withdrawn_intents_are_told_to_the_agency_by_the_abort_alone() {
+    // NEXUS 9, 11, 12.2, I-08: when a tick aborts at B3, the world is asked to withdraw the intents it had queued
+    // (nexus::contract::WITHDRAW_REASON) and the agency is aborted: its decision state for the tick is restored, so the
+    // intents are not its any more. Nothing of them is owed or delivered to it at the next B4, and nothing of them is
+    // left in flight: the abort is their outcome (SYS-08, GEN-05).
     let slots = Slots { clock: "host:clock".into(), world: Some("ext:world".into()), agency: Some("agency:1".into()), ..Slots::default() };
     let obs = Observer::unrestricted("coord");
 
-    // Case 1: submit fails on 2nd intent; 1st intent was queued and cancelled.
-    let mut world = ExternalWorld::new("ext:world");
-    world.queue_then_complete = true;
-    world.fail_submit_at = Some(2);
-    let mut comp = Composition::new("sess:cr1", &slots, &[&world]).unwrap();
-    let mut agency = FailingAgency::new(None);
-    comp.step_tick(&mut world, Some(&mut agency), None, &obs, 1, 100).unwrap_err();
-    let rep = comp.step_tick(&mut world, Some(&mut agency), None, &obs, 2, 100).unwrap();
-    assert!(
-        rep.final_receipts.iter().any(|r| r.operation_id == "op:1:0" && r.status == Status::Cancelled),
-        "expected Cancelled receipt for op:1:0 in final_receipts, got {:?}",
-        rep.final_receipts
-    );
-    assert!(
-        agency.outcomes.contains(&("op:1:0".into(), Status::Cancelled)),
-        "expected agency to receive Cancelled outcome for op:1:0, got {:?}",
-        agency.outcomes
-    );
-
-    // Case 2: advance fails after two intents were queued and cancelled.
-    let mut world = ExternalWorld::new("ext:world");
-    world.queue_then_complete = true;
-    world.fail_on_tick = Some(1);
-    let mut comp = Composition::new("sess:cr2", &slots, &[&world]).unwrap();
-    let mut agency = FailingAgency::new(None);
-    comp.step_tick(&mut world, Some(&mut agency), None, &obs, 1, 100).unwrap_err();
-    world.fail_on_tick = None;
-    let rep = comp.step_tick(&mut world, Some(&mut agency), None, &obs, 2, 100).unwrap();
-    let cancelled_ops: Vec<&str> = rep.final_receipts.iter().filter(|r| r.status == Status::Cancelled).map(|r| r.operation_id.as_str()).collect();
-    assert_eq!(cancelled_ops, vec!["op:1:0", "op:1:1"]);
-    assert!(agency.outcomes.contains(&("op:1:0".into(), Status::Cancelled)));
-    assert!(agency.outcomes.contains(&("op:1:1".into(), Status::Cancelled)));
+    // Case 1: submit fails on the 2nd intent; the 1st was queued and is withdrawn. Case 2: the advance fails after two
+    // intents were queued; both are withdrawn.
+    for (name, arm) in [("submit", (|w: &mut ExternalWorld| w.fail_submit_at = Some(2)) as fn(&mut ExternalWorld)), ("advance", |w: &mut ExternalWorld| w.fail_on_tick = Some(1))] {
+        let mut world = ExternalWorld::new("ext:world");
+        world.queue_then_complete = true;
+        arm(&mut world);
+        let mut comp = Composition::new("sess:cr", &slots, &[&world]).unwrap();
+        let mut agency = FailingAgency::new(None);
+        comp.step_tick(&mut world, Some(&mut agency), None, &obs, 1, 100).unwrap_err();
+        assert!(agency.called("abort", "sess:cr:tx:1"), "{name}");
+        assert!(world.cancelled.iter().all(|(_, reason)| reason == nexus::contract::WITHDRAW_REASON) && !world.cancelled.is_empty(), "{name}: {:?}", world.cancelled);
+        world.fail_on_tick = None;
+        let rep = comp.step_tick(&mut world, Some(&mut agency), None, &obs, 2, 100).unwrap();
+        assert!(!rep.final_receipts.iter().any(|r| r.operation_id.starts_with("op:1:")), "{name}: {:?}", rep.final_receipts);
+        assert!(!agency.outcomes.iter().any(|(op, _)| op.starts_with("op:1:")), "{name}: {:?}", agency.outcomes);
+        assert!(!in_flight(&comp).iter().any(|op| op.starts_with("op:1:")), "{name}");
+        assert!(!world.events.iter().any(|e| e.correlation_id.as_deref().is_some_and(|c| c.starts_with("op:1:"))), "{name}: never committed");
+    }
 }
 
 #[test]
@@ -2352,9 +2345,9 @@ fn the_coordinator_keeps_a_journal_of_its_own_records_read_through_the_contract(
             ev::TICK_ABORTED,
             // Tick 3 again, the agency's scope suspended by the host.
             ev::SCOPE_SUSPENDED, ev::TICK_COMMITTED,
-            // Tick 4: resumed; committed, which is when the wake took effect; the two cancelled receipts of the failed
-            // tick and this tick's two.
-            ev::SCOPE_RESUMED, ev::TICK_COMMITTED, ev::PART_WOKEN, ev::RECEIPT_DELIVERED, ev::RECEIPT_DELIVERED, ev::RECEIPT_DELIVERED, ev::RECEIPT_DELIVERED,
+            // Tick 4: resumed; committed, which is when the wake took effect; this tick's two receipts (the failed
+            // tick's two intents were withdrawn: nothing of them is owed or delivered).
+            ev::SCOPE_RESUMED, ev::TICK_COMMITTED, ev::PART_WOKEN, ev::RECEIPT_DELIVERED, ev::RECEIPT_DELIVERED,
             // The hand-over between ticks.
             ev::AUTHORITY_TRANSFERRED,
             // Tick 5: committed; the gap in the world's journal at B4; two receipts.
@@ -2376,7 +2369,7 @@ fn the_coordinator_keeps_a_journal_of_its_own_records_read_through_the_contract(
     }
     assert!(vocabulary.get(nexus::SymbolKind::ObserverPolicy, nexus::provider::INSPECTION).is_some());
     assert_eq!(nexus::builtin_vocabulary().of_kind(nexus::SymbolKind::Event).count(), 0, "the coordinator's own event names are not content vocabulary");
-    assert_eq!(journal.iter().map(|e| e.tick).collect::<Vec<_>>(), vec![1, 1, 1, 1, 2, 2, 2, 2, 3, 3, 3, 4, 4, 4, 4, 4, 4, 4, 4, 5, 5, 5, 5]);
+    assert_eq!(journal.iter().map(|e| e.tick).collect::<Vec<_>>(), vec![1, 1, 1, 1, 2, 2, 2, 2, 3, 3, 3, 4, 4, 4, 4, 4, 4, 5, 5, 5, 5]);
     // What each says.
     let said = |e: &Event, key: &str| e.payload.get(key).cloned().unwrap_or(Value::Null);
     assert_eq!((journal[0].correlation_id.as_deref(), said(&journal[0], "tx_id"), said(&journal[0], "frontier_tick")), (Some("sess:j:tx:1"), "sess:j:tx:1".into(), 1.into()));
@@ -2388,9 +2381,9 @@ fn the_coordinator_keeps_a_journal_of_its_own_records_read_through_the_contract(
     assert_eq!((said(&journal[9], "scope"), said(&journal[9], "reason")), ("agency:1".into(), "host".into()));
     assert_eq!((said(&journal[11], "scope"), said(&journal[11], "reason")), ("agency:1".into(), "host".into()));
     assert_eq!((said(&journal[13], "part"), said(&journal[13], "reasons")), ("agency".into(), Value::List(vec!["catch up".into()])));
-    assert_eq!((said(&journal[14], "operation_id"), said(&journal[14], "status")), ("op:3:0".into(), "cancelled".into()));
-    assert_eq!((said(&journal[18], "actor_id"), said(&journal[18], "from_executor"), said(&journal[18], "to_executor"), said(&journal[18], "granted_epoch")), ("actor:1".into(), "executor:default".into(), "host:view".into(), 2.into()));
-    assert_eq!((said(&journal[20], "code"), said(&journal[20], "resynchronized")), ("HISTORY_GAP".into(), true.into()));
+    assert_eq!((said(&journal[14], "operation_id"), said(&journal[14], "status")), ("op:5:0".into(), "completed".into()), "tick 4's own receipts: the failed tick's intents were withdrawn");
+    assert_eq!((said(&journal[16], "actor_id"), said(&journal[16], "from_executor"), said(&journal[16], "to_executor"), said(&journal[16], "granted_epoch")), ("actor:1".into(), "executor:default".into(), "host:view".into(), 2.into()));
+    assert_eq!((said(&journal[18], "code"), said(&journal[18], "resynchronized")), ("HISTORY_GAP".into(), true.into()));
 
     // The journal is another journal, not the world's: the agency was shown none of it, and the world's holds none.
     assert!(!world.events.iter().any(|e| e.event_type.starts_with("coordinator.")));
@@ -2407,7 +2400,7 @@ fn the_coordinator_keeps_a_journal_of_its_own_records_read_through_the_contract(
     assert_eq!(aborted.events.iter().map(|e| e.sequence).collect::<Vec<_>>(), vec![9]);
     let one_op = nexus::EventFilter { correlation_id: Some("op:1:0".into()), ..nexus::EventFilter::any() };
     assert_eq!(Provider::read_events(&comp, nexus::journal::COORDINATOR, 0, None, &one_op, &inspector, 1000).unwrap().events.len(), 1, "one correlation id is traced");
-    assert_eq!(journal_page(&comp, nexus::journal::COORDINATOR, 20).len(), 3, "a consumer resumes after its cursor");
+    assert_eq!(journal_page(&comp, nexus::journal::COORDINATOR, 18).len(), 3, "a consumer resumes after its cursor");
     assert_eq!(comp.describe().instance_id, "sess:j");
     assert_eq!(comp.describe().engine_type, "nexus:coordinator");
     assert!(comp.describe().has(cap::HISTORY_READ));
@@ -2424,9 +2417,9 @@ fn the_coordinator_keeps_a_journal_of_its_own_records_read_through_the_contract(
     let rep_a = comp.step_tick(&mut world, Some(&mut agency), None, &obs, 6, 100).unwrap();
     let rep_b = restored.step_tick(&mut world_b, Some(&mut agency_b), None, &obs, 6, 100).unwrap();
     assert_eq!(rep_a, rep_b);
-    let (tail_a, tail_b) = (journal_page(&comp, nexus::journal::COORDINATOR, 23), journal_page(&restored, nexus::journal::COORDINATOR, 23));
+    let (tail_a, tail_b) = (journal_page(&comp, nexus::journal::COORDINATOR, 21), journal_page(&restored, nexus::journal::COORDINATOR, 21));
     assert_eq!(tail_a, tail_b);
-    assert_eq!(tail_a.first().map(|e| (e.sequence, e.event_type.as_str())), Some((24, ev::TICK_COMMITTED)));
+    assert_eq!(tail_a.first().map(|e| (e.sequence, e.event_type.as_str())), Some((22, ev::TICK_COMMITTED)));
     assert_eq!(comp.checkpoint(), restored.checkpoint());
 
     // The narrative's scope suspended on a gap at B5 and resumed by the next epoch without one is in it too.
@@ -2831,4 +2824,165 @@ fn nx03_t4_a_failure_at_the_b3_commit_is_retried_and_each_outcome_reaches_the_ag
         assert_eq!(world.events.iter().filter(|e| e.correlation_id.as_deref() == Some("op:1")).count(), 1, "{label}");
         assert_eq!(world.intents.iter().filter(|i| i.operation_id == "op:1").count(), 1, "{label}: op:1 was submitted once");
     }
+}
+
+/// An agency that decides the same at a tick whatever happened before (its decisions are restored on an abort,
+/// I-08): two intents a tick, named by the tick, so that a tick retried after an abort offers the same operation ids
+/// and payloads again, as ANIMUS does when it restores its decision cycle.
+#[derive(Default)]
+struct TickAgency {
+    provisional: BTreeMap<String, Tick>,
+    committed: Vec<Tick>,
+    aborted: Vec<String>,
+    outcomes: Vec<(String, Status)>,
+}
+
+impl DecisionCollector for TickAgency {
+    fn collect_decisions(&mut self, tx_id: &str, tick: Tick, _world: &dyn Provider, _observer: &Observer, _budget: usize) -> Result<Vec<Intent>> {
+        self.provisional.insert(tx_id.into(), tick);
+        Ok((0..2)
+            .map(|n| Intent {
+                operation_id: format!("op:t{tick}:{n}"),
+                issuer_id: "agency:1".into(),
+                actor_ref: None,
+                action_type: format!("example:work{n}"),
+                schema_version: 1,
+                effective_tick: Some(tick),
+                expected_revisions: Default::default(),
+                execution_epoch: None,
+                parameters: Value::map([("tick", tick.into())]),
+            })
+            .collect())
+    }
+    fn commit_decisions(&mut self, tx_id: &str) -> Result<()> {
+        let t = self.provisional.remove(tx_id).expect("a transaction collected before");
+        self.committed.push(t);
+        Ok(())
+    }
+    fn abort_decisions(&mut self, tx_id: &str) -> Result<()> {
+        self.provisional.remove(tx_id);
+        self.aborted.push(tx_id.into());
+        Ok(())
+    }
+    fn observe_events(&mut self, _events: &[Event]) -> Result<()> {
+        Ok(())
+    }
+    fn apply_outcome(&mut self, receipt: &Receipt) -> Result<()> {
+        self.outcomes.push((receipt.operation_id.clone(), receipt.status));
+        Ok(())
+    }
+}
+
+#[test]
+fn sys08_an_aborted_tick_s_operations_are_withdrawn_and_the_retried_tick_is_the_uninterrupted_one() {
+    // SYS-08: "Failure injection does not leave partial commitments"; GEN-05: failure "does not cause unauthorized or
+    // duplicate state changes". NEXUS 11 (I-08): a tick that fails before the world commits is aborted and the
+    // agency's decision state restored; NEXUS 9: the receipt index answers a resubmitted id with its original receipt.
+    // So an operation of a tick that did not commit is withdrawn (`nexus::contract::WITHDRAW_REASON`): the world is
+    // asked to cancel it under that reason and forgets it, its id free again, and the agency is told nothing of it but
+    // the abort. The agency, restored, offers the same ids at the retried tick, and the world takes them as new: the
+    // retried run is the uninterrupted one (reports, journal, receipts, outcomes), each operation committed once.
+    let slots = Slots { clock: "host:clock".into(), world: Some("ext:world".into()), agency: Some("agency:1".into()), ..Slots::default() };
+    let obs = Observer::unrestricted("coord");
+    for fault in ["advance", "submit"] {
+        let run = |inject: bool| {
+            let mut world = ExternalWorld::new("ext:world");
+            world.queue_then_complete = true;
+            let mut comp = Composition::new("sess:w", &slots, &[&world]).unwrap();
+            let mut agency = TickAgency::default();
+            let mut reports = BTreeMap::new();
+            for t in 1..=4 {
+                if inject && t == 2 {
+                    match fault {
+                        "advance" => world.fail_on_tick = Some(2),
+                        _ => world.fail_submit_at = Some(world.submitted.len() + 2),
+                    }
+                    let err = comp.step_tick(&mut world, Some(&mut agency), None, &obs, 2, 100).unwrap_err();
+                    let cancels: Vec<(String, String)> = world.cancelled.clone();
+                    let expected: Vec<(String, String)> = match fault {
+                        "advance" => vec![("op:t2:0".into(), nexus::contract::WITHDRAW_REASON.into()), ("op:t2:1".into(), nexus::contract::WITHDRAW_REASON.into())],
+                        _ => vec![("op:t2:0".into(), nexus::contract::WITHDRAW_REASON.into())],
+                    };
+                    assert_eq!(cancels, expected, "{fault}: each operation the world took is withdrawn ({})", err.message);
+                    assert!(world.status("op:t2:0").is_err(), "{fault}: the world keeps no record of a withdrawn operation");
+                    assert!(world.queued.is_empty(), "{fault}: nothing of the aborted tick is left with the world");
+                    world.fail_on_tick = None;
+                }
+                reports.insert(t, comp.step_tick(&mut world, Some(&mut agency), None, &obs, t, 100).unwrap());
+            }
+            // Ticks 5 and 6 deliver what tick 4 queued.
+            for t in 5..=6 {
+                reports.insert(t, comp.step_tick(&mut world, Some(&mut agency), None, &obs, t, 100).unwrap());
+            }
+            (world, comp, agency, reports)
+        };
+        let (w1, c1, a1, r1) = run(false);
+        let (w2, c2, a2, r2) = run(true);
+        assert_eq!(a2.aborted, vec!["sess:w:tx:2"], "{fault}");
+        assert_eq!(r2, r1, "{fault}: every report from the retried tick on is the uninterrupted run's");
+        assert_eq!(w2.events, w1.events, "{fault}: the same journal");
+        assert_eq!(w2.receipts, w1.receipts, "{fault}: the same receipt index");
+        assert_eq!(a2.outcomes, a1.outcomes, "{fault}: the agency is told the same outcomes, each once");
+        assert_eq!(a2.committed, a1.committed, "{fault}");
+        for op in ["op:t2:0", "op:t2:1"] {
+            assert_eq!(w2.events.iter().filter(|e| e.correlation_id.as_deref() == Some(op)).count(), 1, "{fault}: {op} is committed once");
+            assert_eq!(a2.outcomes.iter().filter(|(o, s)| o == op && s.is_terminal()).count(), 1, "{fault}: {op}'s final outcome reaches the agency once");
+        }
+        let state = |c: &Composition| {
+            let p = c.checkpoint().get("payload").cloned().unwrap();
+            (p.get("pending_outcomes").cloned(), p.get("outstanding_requests").cloned(), p.get("world_cursor").cloned(), p.get("coordinator").and_then(|c| c.get("in_flight")).cloned())
+        };
+        assert_eq!(state(&c2), state(&c1), "{fault}: nothing is left owed or in flight that the uninterrupted run does not have");
+    }
+}
+
+#[test]
+fn sys08_a_withdrawn_operation_is_not_owed_to_an_agency_that_decides_otherwise_at_the_retry() {
+    // The same withdrawal, with an agency that decides otherwise when the tick is retried (its own ids, for instance):
+    // the withdrawn operations are owed to no one. Nothing of them is left owed or in flight, the agency is told no
+    // outcome of them, and the world never commits them.
+    let slots = Slots { clock: "host:clock".into(), world: Some("ext:world".into()), agency: Some("agency:1".into()), ..Slots::default() };
+    let obs = Observer::unrestricted("coord");
+    let mut world = ExternalWorld::new("ext:world");
+    world.queue_then_complete = true;
+    let mut comp = Composition::new("sess:w2", &slots, &[&world]).unwrap();
+    let mut agency = FailingAgency::new(None);
+    comp.step_tick(&mut world, Some(&mut agency), None, &obs, 1, 100).unwrap();
+    world.fail_on_tick = Some(2);
+    comp.step_tick(&mut world, Some(&mut agency), None, &obs, 2, 100).unwrap_err();
+    world.fail_on_tick = None;
+    // FailingAgency names its operations by transaction: the retried tick offers op:3:*, not op:2:*.
+    for t in 2..=4 {
+        comp.step_tick(&mut world, Some(&mut agency), None, &obs, t, 100).unwrap();
+    }
+    let payload = comp.checkpoint().get("payload").cloned().unwrap();
+    let owed: Vec<String> = payload.get("pending_outcomes").and_then(Value::as_list).unwrap().iter().filter_map(|v| v.as_str().map(str::to_string)).collect();
+    assert!(!owed.iter().any(|op| op.starts_with("op:2:")), "a withdrawn operation is owed to no one: {owed:?}");
+    assert!(!in_flight(&comp).iter().any(|op| op.starts_with("op:2:")), "nor in flight");
+    assert!(!agency.outcomes.iter().any(|(op, _)| op.starts_with("op:2:")), "the agency is told nothing of it but the abort: {:?}", agency.outcomes);
+    assert!(agency.called("abort", "sess:w2:tx:2"));
+    assert!(!world.events.iter().any(|e| e.correlation_id.as_deref().is_some_and(|c| c.starts_with("op:2:"))), "the world never commits it");
+    for op in ["op:3:0", "op:3:1"] {
+        assert_eq!(world.events.iter().filter(|e| e.correlation_id.as_deref() == Some(op)).count(), 1, "{op}: the retried tick's decisions commit once");
+    }
+}
+
+#[test]
+fn a_provider_that_withdraws_holds_to_the_contract() {
+    // The conformance kit holds a world to the withdrawal contract: an operation it queued and is asked to cancel under
+    // WITHDRAW_REASON is answered `cancelled`, it keeps no record of it, and the same id is taken again as new.
+    let mut world = ExternalWorld::new("ext:world");
+    world.queue_then_complete = true;
+    let intent = Intent {
+        operation_id: "op:w".into(),
+        issuer_id: "agency:1".into(),
+        actor_ref: None,
+        action_type: "example:act".into(),
+        schema_version: 1,
+        effective_tick: Some(1),
+        expected_revisions: Default::default(),
+        execution_epoch: None,
+        parameters: Value::map([]),
+    };
+    nexus::conformance::check_withdrawal(&mut world, &intent).unwrap();
 }

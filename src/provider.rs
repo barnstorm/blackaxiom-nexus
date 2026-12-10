@@ -469,6 +469,9 @@ pub trait Provider {
     fn status(&self, _operation_id: &str) -> Result<Receipt> {
         Err(NexusError::new(ErrorCode::Unsupported, "status"))
     }
+    /// Cancels an operation not yet resolved (NEXUS 8 `action.cancel`). Under
+    /// [`WITHDRAW_REASON`](crate::contract::WITHDRAW_REASON) the operation is withdrawn: answered `cancelled`, then
+    /// forgotten, its id free for a new submission.
     fn cancel(&mut self, _operation_id: &str, _reason: &str) -> Result<Receipt> {
         Err(NexusError::new(ErrorCode::Unsupported, "cancel"))
     }

@@ -121,3 +121,30 @@ pub fn check_pending_requests(narrative: &dyn NarrativeRunner) -> Result<(), Str
     }
     Ok(())
 }
+
+/// Checks the withdrawal contract ([`WITHDRAW_REASON`](crate::contract::WITHDRAW_REASON); NEXUS 8, 9, 11, I-08) with
+/// an intent the provider queues and has not resolved: cancelled under that reason it is answered `cancelled`; the
+/// provider then keeps no record of it (`status` is `UNKNOWN_REFERENCE`); and the same intent submitted again is
+/// taken as a new operation, not answered `cancelled`. A provider that completes the intent at submit has nothing to
+/// withdraw, and fails the check: give it an intent it queues.
+pub fn check_withdrawal(p: &mut dyn Provider, intent: &Intent) -> Result<(), String> {
+    let op = intent.operation_id.as_str();
+    let first = p.submit(intent).map_err(|e| format!("submit: {e}"))?;
+    if first.status.is_terminal() {
+        return Err(format!("{op} was resolved at submit ({}): nothing to withdraw", first.status.as_str()));
+    }
+    let cancelled = p.cancel(op, crate::contract::WITHDRAW_REASON).map_err(|e| format!("cancel under the withdraw reason: {e}"))?;
+    if cancelled.status != Status::Cancelled || cancelled.operation_id != op {
+        return Err(format!("a withdrawn operation is answered cancelled, not {} for {}", cancelled.status.as_str(), cancelled.operation_id));
+    }
+    match p.status(op) {
+        Err(e) if e.code == ErrorCode::UnknownReference => {}
+        Err(e) => return Err(format!("status of a withdrawn operation is UNKNOWN_REFERENCE, not {}", e.code.as_str())),
+        Ok(r) => return Err(format!("the provider still keeps a record of a withdrawn operation: {}", r.status.as_str())),
+    }
+    let again = p.submit(intent).map_err(|e| format!("a withdrawn id submitted again: {e}"))?;
+    if again.operation_id != op || again.status == Status::Cancelled {
+        return Err(format!("a withdrawn id submitted again is a new operation, not answered {}", again.status.as_str()));
+    }
+    Ok(())
+}

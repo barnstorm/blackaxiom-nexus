@@ -4,7 +4,7 @@
 //! BlackAxiom engine or by external/host code implementing `Provider` and the optional contract traits.
 
 use crate::contract::{request_target, ActivityHandoff, Advance, Checkpoint, DecisionCollector, HandoffRequest, InterventionClass, InterventionDecision, NarrativeRequest, NarrativeRunner, PendingRequest};
-use crate::contract::INPUT_RECORD_TASK_RESULT;
+use crate::contract::{INPUT_RECORD_TASK_RESULT, WITHDRAW_REASON};
 use crate::record::{
     composite_hash, error_from_value, input, result_value, Divergence, DivergenceReport, RecordedCollector, RecordedInput, RecordedIntent, RecordedNarrative,
     RecordedNarrativeInput, RecordedStep, Recording, ReplayCollector, ReplayMismatch, ReplayNarrative, RunEntry, RunRecord, RunStart, StepOutcome, TickRecord,
@@ -20,8 +20,8 @@ use crate::value::Value;
 use std::collections::{BTreeMap, BTreeSet};
 
 /// The reason the composition gives when it asks the world to cancel an intent it submitted this tick: the tick
-/// did not commit (NEXUS §8 `action.cancel`).
-const TICK_ABORTED: &str = "tick aborted";
+/// did not commit, and the operation is withdrawn (NEXUS §8 `action.cancel`; [`WITHDRAW_REASON`]).
+const TICK_ABORTED: &str = WITHDRAW_REASON;
 
 /// How many events each of the composition's own journals keeps unless the host sets another retention
 /// ([`Composition::set_journal_retention`]; NEXUS §20: "Configure maximum ... retained history").
@@ -918,20 +918,22 @@ impl Composition {
         Ok(())
     }
 
-    /// Ends the in-flight tracking of the intents whose cancel made them terminal: the world cancelled them, or had
-    /// completed them already (the `cancelled` list of [`cancel_submitted`](Self::cancel_submitted)). Intents the world
-    /// cancelled are added to `pending_outcomes` so their `Cancelled` receipts reach the agency at the next B4
-    /// (NEXUS §9, §12.2). One the world keeps (it does not cancel, or the cancel failed) stays in flight and is owed
-    /// too: the world commits it at a later advance, and that committed outcome is delivered at the B4 that follows,
-    /// where the operation leaves the in-flight set (NEXUS §20: "Preserve mandatory receipts and committed outcomes").
+    /// Ends the in-flight tracking of the intents whose cancel made them terminal: the world withdrew them, or had
+    /// completed them already (the `cancelled` list of [`cancel_submitted`](Self::cancel_submitted)). An intent the
+    /// world withdrew ([`WITHDRAW_REASON`]) was never part of a committed tick: the agency, aborted (I-08), is told
+    /// nothing more of it, and owes nothing for it; the world forgot it, so the agency offering it again under the same
+    /// id is a new operation (SYS-08, GEN-05). One the world keeps (it does not cancel, or the cancel failed) stays in
+    /// flight and is owed: the world commits it at a later advance, and that committed outcome is delivered at the B4
+    /// that follows, where the operation leaves the in-flight set (NEXUS §20: "Preserve mandatory receipts and
+    /// committed outcomes").
     fn close_in_flight(&mut self, cancelled: &[Value]) {
         for c in cancelled {
             let cancel = c.get("cancel").and_then(Value::as_str);
             if let Some(op) = c.get("operation_id").and_then(Value::as_str) {
                 if matches!(cancel, Some("cancelled" | "final")) {
                     self.coordinator.complete_in_flight(op);
-                }
-                if cancel != Some("final") && !self.pending_outcomes.iter().any(|p| p == op) {
+                    self.pending_outcomes.retain(|p| p != op);
+                } else if !self.pending_outcomes.iter().any(|p| p == op) {
                     self.pending_outcomes.push(op.to_string());
                 }
             }

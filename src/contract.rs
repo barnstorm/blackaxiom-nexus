@@ -80,6 +80,18 @@ impl<T: DecisionCollector + ?Sized> DecisionCollector for &mut T {
     }
 }
 
+/// The reason a coordinator gives when it cancels an operation of a tick that did not commit (NEXUS 8 `action.cancel`;
+/// NEXUS 11, I-08: the tick is aborted and the agency's decision state restored). Such an operation is **withdrawn**:
+/// it was never part of a committed tick, so a provider asked to cancel it under this reason answers `cancelled` and
+/// then forgets it. Its receipt index keeps no record of it (`status` answers `UNKNOWN_REFERENCE`), and a later
+/// submission under the same id is taken as a new operation, not answered with the withdrawn one's receipt (NEXUS 9:
+/// the index deduplicates operations, and a withdrawn operation is not one). The agency restored by the abort offers
+/// the same decisions again under the same ids, and the retried tick is the one that would have run (SYS-08, GEN-05).
+/// The agency is told nothing of a withdrawn operation but the abort itself. A provider that cannot withdraw answers
+/// the cancel with an error and keeps the operation; the coordinator then owes the agency its committed outcome.
+/// [`check_withdrawal`](crate::conformance::check_withdrawal) holds a provider to this.
+pub const WITHDRAW_REASON: &str = "tick aborted";
+
 /// The input a narrative accepts for how a request ended. It is OMEN's own published name (`omen::InputType::
 /// RecordTaskResult`, in its vocabulary under omen:core); the composition sends it, so it is named here once.
 pub const INPUT_RECORD_TASK_RESULT: &str = "core:record_task_result";
