@@ -38,6 +38,12 @@ pub struct TickReport {
     /// failed) is over: its entry says `status: failed` with the code as the outcome, and the narrative was told at
     /// once, as it is told a refusal.
     pub routed_requests: Vec<Value>,
+    /// A gap in the world's journal found at B4 (NEXUS §10, §20; I-15), or none: `code` (`HISTORY_GAP` or
+    /// `STALE_CURSOR`), `message`, `cursor` (where the composition stood), `frontier_cursor` and `frontier_tick` (the
+    /// world's committed frontier), `resynchronized` (whether the agency rebuilt from that frontier and the cursor
+    /// moved there) and, when it did not, `error` (the code the agency's `resynchronize` answered; its scope is then
+    /// suspended) or `waiting` (the agency took no part in this tick: the gap stands for its next run).
+    pub history_gap: Option<Value>,
 }
 
 /// Which optional part of a composition a [`PartSchedule`] or host wake targets (NX-02, NEXUS §11).
@@ -473,6 +479,31 @@ impl Composition {
         epoch.get("history_gap").and_then(Value::as_bool) == Some(true) || epoch.get("code").and_then(Value::as_str) == Some(ErrorCode::HistoryGap.as_str())
     }
 
+    /// Whether a page read from `after` continues from it (NEXUS §10: the provider cursor contract): `next_cursor` is
+    /// not before `after`, and the events are in sequence order, each after `after` and none beyond `next_cursor`.
+    /// Sequences may skip (a filtered stream passes events the observer may not read, I-16). A page that does not
+    /// continue is `HISTORY_GAP`, with what was wrong in the details.
+    fn page_continues(after: Cursor, page: &crate::provider::EventPage) -> Result<()> {
+        let gap = |what: String| {
+            Err(NexusError::new(ErrorCode::HistoryGap, format!("the page read from cursor {after} does not continue from it: {what}"))
+                .with_details(Value::map([("after", (after as i64).into()), ("next_cursor", (page.next_cursor as i64).into())])))
+        };
+        if page.next_cursor < after {
+            return gap(format!("its next cursor {} is before the cursor", page.next_cursor));
+        }
+        let mut last = after;
+        for e in &page.events {
+            if e.sequence <= last {
+                return gap(format!("event {} has sequence {}, not after {last}", e.event_id, e.sequence));
+            }
+            if e.sequence > page.next_cursor {
+                return gap(format!("event {} has sequence {}, beyond the page's next cursor {}", e.event_id, e.sequence, page.next_cursor));
+            }
+            last = e.sequence;
+        }
+        Ok(())
+    }
+
     /// Ends the in-flight tracking of the intents whose cancel made them terminal: the world cancelled them, or had
     /// completed them already (the `cancelled` list of [`cancel_submitted`](Self::cancel_submitted)). Intents the world
     /// cancelled are added to `pending_outcomes` so their `Cancelled` receipts reach the agency at the next B4
@@ -844,16 +875,64 @@ impl Composition {
         // B4: read committed world events and deliver to agency. The cursor is where the agency was shown up to: it
         // moves once the page was delivered (a delivery that fails leaves the events to be read again), waits while
         // the agency's scope is suspended or not due on its schedule, and moves on when there is no agency, as before.
+        //
+        // A journal that does not continue from the cursor is a gap, not a failed tick (NEXUS §10: "Detect gaps using
+        // the provider cursor contract ... Suspend dependent processing on an unresolved gap. Recover by replay or
+        // compatible snapshot and cursor"; I-15): the world answers `HISTORY_GAP` (it no longer keeps what follows the
+        // cursor) or `STALE_CURSOR` (NEXUS §8: the required frontier is unavailable; the cursor is beyond its head), or
+        // its page breaks the cursor contract. Nothing of that page is delivered. The agency is asked to rebuild from
+        // the world's committed frontier (`DecisionCollector::resynchronize`) and the cursor moves there; if it cannot,
+        // its scope is suspended with the cursor where it was, and the other parts complete the tick (NEXUS §20).
         self.coordinator.advance_barrier(Barrier::B4DeliverEvents)?;
-        let event_page = world.read_events(journal::WORLD, self.world_cursor, None, &EventFilter::any(), observer, budget)?;
-        if let Some(ag) = agency.as_deref_mut().filter(|_| agency_active) {
-            if !event_page.events.is_empty() {
-                ag.observe_events(&event_page.events)?;
+        let read = world
+            .read_events(journal::WORLD, self.world_cursor, None, &EventFilter::any(), observer, budget)
+            .and_then(|page| Self::page_continues(self.world_cursor, &page).map(|()| page));
+        let (world_events, history_gap) = match read {
+            Ok(page) => {
+                if let Some(ag) = agency.as_deref_mut().filter(|_| agency_active) {
+                    if !page.events.is_empty() {
+                        ag.observe_events(&page.events)?;
+                    }
+                }
+                if agency.is_none() || agency_active {
+                    self.world_cursor = page.next_cursor;
+                }
+                (page.events, None)
             }
-        }
-        if agency.is_none() || agency_active {
-            self.world_cursor = event_page.next_cursor;
-        }
+            Err(gap) if matches!(gap.code, ErrorCode::HistoryGap | ErrorCode::StaleCursor) => {
+                let frontier = world.get_frontier(journal::WORLD)?;
+                let mut said = BTreeMap::from([
+                    ("code".to_string(), Value::from(gap.code.as_str())),
+                    ("message".to_string(), gap.message.as_str().into()),
+                    ("cursor".to_string(), (self.world_cursor as i64).into()),
+                    ("frontier_cursor".to_string(), (frontier.cursor as i64).into()),
+                    ("frontier_tick".to_string(), frontier.tick.into()),
+                ]);
+                let resolved = match agency.as_deref_mut() {
+                    // No dependent consumer: the cursor follows the world.
+                    None => Ok(true),
+                    Some(ag) if agency_active => ag.resynchronize(world, observer, &frontier).map(|()| true),
+                    // The agency takes no part in this tick: the gap stands for its next run.
+                    Some(_) => Ok(false),
+                };
+                let resynchronized = matches!(resolved, Ok(true));
+                match resolved {
+                    Ok(true) => self.world_cursor = frontier.cursor,
+                    Ok(false) => {
+                        said.insert("waiting".into(), true.into());
+                    }
+                    Err(e) => {
+                        said.insert("error".into(), e.code.as_str().into());
+                        if let Some(scope) = self.agency_scope.clone() {
+                            self.coordinator.suspend_scope(&scope);
+                        }
+                    }
+                }
+                said.insert("resynchronized".into(), resynchronized.into());
+                (Vec::new(), Some(Value::Map(said)))
+            }
+            Err(e) => return Err(e),
+        };
 
         // B4 (continued): the final receipt of an intent the world queued at B3 (this tick's or an earlier one)
         // goes to the agency as its outcome (NEXUS §9, §12.2). One still not terminal, or one the world cannot
@@ -1111,10 +1190,11 @@ impl Composition {
                 world_frontier: Some(world_frontier),
                 submitted_receipts,
                 final_receipts,
-                world_events: event_page.events,
+                world_events,
                 narrative_epoch,
                 narrative_requests,
                 routed_requests: routed,
+                history_gap,
             },
             collected,
             narrative_inputs,

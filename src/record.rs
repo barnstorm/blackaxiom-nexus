@@ -388,6 +388,10 @@ impl<C: DecisionCollector> DecisionCollector for RecordedCollector<C> {
         self.inner.apply_outcome(receipt)
     }
 
+    fn resynchronize(&mut self, world: &dyn Provider, observer: &Observer, frontier: &Frontier) -> Result<()> {
+        self.inner.resynchronize(world, observer, frontier)
+    }
+
     fn narrative_request(&mut self, req: &NarrativeRequest) -> Result<InterventionDecision> {
         let request_hash = narrative_request_hash(req);
         let answer = self.inner.narrative_request(req)?;

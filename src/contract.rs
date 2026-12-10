@@ -35,6 +35,17 @@ pub trait DecisionCollector {
     fn observe_events(&mut self, events: &[Event]) -> Result<()>;
     /// Delivers a terminal or progress receipt for a submitted intent.
     fn apply_outcome(&mut self, receipt: &Receipt) -> Result<()>;
+    /// Rebuilds what the agency projects from the world's journal, after a gap in it (NEXUS §10: "Suspend dependent
+    /// processing on an unresolved gap. Recover by replay or compatible snapshot and cursor"; I-15). The composition
+    /// calls it at B4 when the world's journal does not continue from the cursor the agency was shown up to
+    /// (`HISTORY_GAP`, `STALE_CURSOR`, or a page that breaks the cursor contract): `frontier` is the world's committed
+    /// frontier, the agency reads what it needs of the world there through `observer`, and from then on it is shown
+    /// the events after `frontier.cursor`. An error leaves the gap unresolved: the composition suspends the agency's
+    /// scope and asks again at the agency's next B4 once the host has resumed it. The default does nothing and
+    /// succeeds: a collector that keeps no projection of the journal has nothing to rebuild.
+    fn resynchronize(&mut self, _world: &dyn Provider, _observer: &Observer, _frontier: &Frontier) -> Result<()> {
+        Ok(())
+    }
     /// A narrative request addressed to an actor (NEXUS §14: a motivation request; AUTH-003, AUTH-004). The
     /// actor's decision authority accepts, refuses or defers; nothing is sent until it accepts. The default
     /// refuses (rule 3: a fixed default, no handler means nobody takes it up).

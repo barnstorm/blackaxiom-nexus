@@ -50,6 +50,24 @@ struct ExternalWorld {
     max_ticks_per_advance: Option<Tick>,
     /// If non-zero, `advance_to` overshoots the target tick by this many ticks (to test overshoot detection).
     overshoot_by: Tick,
+    /// The world keeps its journal only from this cursor on: a read from before it is `HISTORY_GAP` (the events
+    /// between are gone; NEXUS 10, 20).
+    retained_from: Cursor,
+    /// A page that breaks the cursor contract, served once: see [`PageFault`].
+    page_fault: std::cell::Cell<Option<PageFault>>,
+}
+
+/// How a page of `read_events` breaks the cursor contract (NEXUS 10: "Detect gaps using the provider cursor contract").
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PageFault {
+    /// `next_cursor` is before the cursor the page was read from.
+    CursorWentBack,
+    /// The page begins again with an event at or before the cursor it was read from.
+    EventRepeated,
+    /// The page holds an event beyond its own `next_cursor`.
+    EventBeyondCursor,
+    /// The page's events are not in sequence order.
+    OutOfOrder,
 }
 
 impl ExternalWorld {
@@ -77,6 +95,8 @@ impl ExternalWorld {
             supports_cancel: true,
             max_ticks_per_advance: None,
             overshoot_by: 0,
+            retained_from: 0,
+            page_fault: std::cell::Cell::new(None),
             scopes: vec![family::ENTITIES.into(), family::FACTS.into(), family::HISTORY.into()],
         }
     }
@@ -188,6 +208,9 @@ impl Provider for ExternalWorld {
         if after > head || through > head {
             return Err(NexusError::new(ErrorCode::StaleCursor, format!("cursor beyond the journal head {head}")));
         }
+        if after < self.retained_from {
+            return Err(NexusError::new(ErrorCode::HistoryGap, format!("the journal is kept from cursor {}; {after} is before it", self.retained_from)));
+        }
         let mut events = Vec::new();
         let mut next = after;
         // The range examined is bounded by `through` and by `limit`; the cursor advances past what is not returned.
@@ -196,6 +219,13 @@ impl Provider for ExternalWorld {
             if observer.may_read(&e.visibility) && filter.matches(e) {
                 events.push(e.clone());
             }
+        }
+        match self.page_fault.take() {
+            Some(PageFault::CursorWentBack) => next = after.saturating_sub(1),
+            Some(PageFault::EventRepeated) => events.insert(0, self.events[(after - 1) as usize].clone()),
+            Some(PageFault::EventBeyondCursor) => next = events.last().map_or(after, |e| e.sequence - 1),
+            Some(PageFault::OutOfOrder) => events.reverse(),
+            None => {}
         }
         Ok(nexus::provider::EventPage {
             events,
@@ -1923,4 +1953,220 @@ fn an_intent_the_world_keeps_after_a_refused_cancel_is_owed_its_final_receipt() 
     // Tick 3: nothing of it is delivered again.
     comp.step_tick(&mut world, Some(&mut agency), None, &obs, 3, 100).unwrap();
     assert_eq!(agency.outcomes.iter().filter(|(op, _)| op == "op:1:0").count(), 1, "{:?}", agency.outcomes);
+}
+
+// ------------------------------------------------------------------------------------- NEXUS 10, 20: a gap in the world's journal at B4 (I-15)
+
+/// An agency that keeps what it was shown and can rebuild it from the world at a frontier.
+struct ResyncAgency {
+    shown: Vec<u64>,
+    /// The frontier of each resynchronization asked of it.
+    resyncs: Vec<Frontier>,
+    /// Whether it can resynchronize: one that cannot answers `Unsupported`.
+    can_resync: bool,
+    collected: Vec<Tick>,
+}
+
+impl ResyncAgency {
+    fn new() -> Self {
+        ResyncAgency { shown: Vec::new(), resyncs: Vec::new(), can_resync: true, collected: Vec::new() }
+    }
+}
+
+impl DecisionCollector for ResyncAgency {
+    fn collect_decisions(&mut self, _tx_id: &str, tick: Tick, _world: &dyn Provider, _observer: &Observer, _budget: usize) -> Result<Vec<Intent>> {
+        self.collected.push(tick);
+        Ok(Vec::new())
+    }
+    fn commit_decisions(&mut self, _tx_id: &str) -> Result<()> {
+        Ok(())
+    }
+    fn abort_decisions(&mut self, _tx_id: &str) -> Result<()> {
+        Ok(())
+    }
+    fn observe_events(&mut self, events: &[Event]) -> Result<()> {
+        self.shown.extend(events.iter().map(|e| e.sequence));
+        Ok(())
+    }
+    fn apply_outcome(&mut self, _receipt: &Receipt) -> Result<()> {
+        Ok(())
+    }
+    fn resynchronize(&mut self, world: &dyn Provider, _observer: &Observer, frontier: &Frontier) -> Result<()> {
+        if !self.can_resync {
+            return Err(NexusError::new(ErrorCode::Unsupported, "this agency keeps no snapshot path"));
+        }
+        assert_eq!(&world.get_frontier(nexus::journal::WORLD)?, frontier, "the frontier handed over is the world's committed one");
+        self.resyncs.push(frontier.clone());
+        Ok(())
+    }
+}
+
+/// A host command committed by the world outside any tick.
+fn host_event(world: &mut ExternalWorld, n: usize) {
+    let intent = Intent {
+        operation_id: format!("host:{n}"),
+        issuer_id: "host:1".into(),
+        actor_ref: None,
+        action_type: "example:host".into(),
+        schema_version: 1,
+        effective_tick: None,
+        expected_revisions: Default::default(),
+        execution_epoch: None,
+        parameters: Value::map([]),
+    };
+    world.commit(&intent);
+}
+
+fn gap_of(rep: &TickReport) -> (Option<&str>, Option<bool>) {
+    let g = rep.history_gap.as_ref();
+    (g.and_then(|g| g.get("code")).and_then(Value::as_str), g.and_then(|g| g.get("resynchronized")).and_then(Value::as_bool))
+}
+
+#[test]
+fn a_history_gap_from_the_world_at_b4_resynchronizes_the_agency_and_no_tick_fails_for_it() {
+    // I-15 ("Consumer suspends and resynchronizes"); NEXUS 10: "Suspend dependent processing on an unresolved gap.
+    // Recover by replay or compatible snapshot and cursor." NEXUS 8: "Return STALE_CURSOR when the required frontier
+    // is unavailable." The world answers the composition's read at B4 with HISTORY_GAP (it no longer keeps the events
+    // after the composition's cursor) or with STALE_CURSOR (the cursor is beyond its head: it was put back). The tick
+    // does not fail, at this tick or any later one: the world's tick stands, the agency is asked to rebuild what it
+    // projects from the world at its committed frontier, the cursor moves to that frontier, and the report says so.
+    let slots = Slots { clock: "host:clock".into(), world: Some("ext:world".into()), agency: Some("agency:1".into()), ..Slots::default() };
+    let obs = Observer::unrestricted("coord");
+    let mut world = ExternalWorld::new("ext:world");
+    let mut comp = Composition::new("sess:gap", &slots, &[&world]).unwrap();
+    let mut agency = ResyncAgency::new();
+    host_event(&mut world, 1);
+    let rep = comp.step_tick(&mut world, Some(&mut agency), None, &obs, 1, 100).unwrap();
+    assert_eq!((agency.shown.clone(), world_cursor(&comp), rep.history_gap.clone()), (vec![1], 1, None), "no gap: the page is delivered");
+
+    // The world commits three more events and keeps its journal only from cursor 3 on: events 2 and 3 are gone.
+    for n in 2..=4 {
+        host_event(&mut world, n);
+    }
+    world.retained_from = 3;
+    let rep = comp.step_tick(&mut world, Some(&mut agency), None, &obs, 2, 100).unwrap();
+    assert_eq!(rep.tick, 2, "the tick does not fail");
+    assert_eq!(recorded_decision(&comp, "sess:gap:tx:2").as_deref(), Some("committed"), "the world's tick stands");
+    assert_eq!(gap_of(&rep), (Some("HISTORY_GAP"), Some(true)), "{:?}", rep.history_gap);
+    let g = rep.history_gap.as_ref().unwrap();
+    assert_eq!((g.get("cursor").and_then(Value::as_int), g.get("frontier_cursor").and_then(Value::as_int)), (Some(1), Some(4)), "from where to where: {g:?}");
+    assert_eq!(agency.resyncs.iter().map(|f| (f.cursor, f.tick)).collect::<Vec<_>>(), vec![(4, 2)], "asked once, at the world's committed frontier");
+    assert_eq!(agency.shown, vec![1], "nothing of the broken range is delivered as if it were whole");
+    assert!(rep.world_events.is_empty());
+    assert_eq!(world_cursor(&comp), 4, "the cursor is the frontier's: a compatible snapshot and cursor");
+    assert!(!comp.coordinator.is_scope_suspended("agency:1"), "resolved in the tick: nothing stays suspended");
+
+    // The next ticks run from the new cursor: each event once, none again.
+    host_event(&mut world, 5);
+    let rep = comp.step_tick(&mut world, Some(&mut agency), None, &obs, 3, 100).unwrap();
+    assert_eq!((agency.shown.clone(), rep.history_gap.clone(), agency.resyncs.len()), (vec![1, 5], None, 1));
+    assert_eq!(agency.collected, vec![1, 2, 3]);
+
+    // STALE_CURSOR: the world is put back to an earlier journal (its head is before the composition's cursor).
+    world.events.truncate(2);
+    world.retained_from = 0;
+    let rep = comp.step_tick(&mut world, Some(&mut agency), None, &obs, 4, 100).unwrap();
+    assert_eq!(gap_of(&rep), (Some("STALE_CURSOR"), Some(true)), "{:?}", rep.history_gap);
+    assert_eq!((agency.resyncs.len(), world_cursor(&comp)), (2, 2));
+    host_event(&mut world, 6);
+    comp.step_tick(&mut world, Some(&mut agency), None, &obs, 5, 100).unwrap();
+    assert_eq!(agency.shown, vec![1, 5, 3], "and delivery goes on from the world's journal as it now stands");
+
+    // With no agency there is no dependent consumer: the cursor moves to the frontier and the tick completes.
+    let slots = Slots { clock: "host:clock".into(), world: Some("ext:world".into()), ..Slots::default() };
+    let mut world = ExternalWorld::new("ext:world");
+    let mut comp = Composition::new("sess:gap0", &slots, &[&world]).unwrap();
+    for n in 1..=3 {
+        host_event(&mut world, n);
+    }
+    world.retained_from = 2;
+    let rep = comp.step_tick(&mut world, None, None, &obs, 1, 100).unwrap();
+    assert_eq!((gap_of(&rep), world_cursor(&comp)), ((Some("HISTORY_GAP"), Some(true)), 3));
+    assert_eq!(comp.step_tick(&mut world, None, None, &obs, 2, 100).unwrap().history_gap, None);
+}
+
+#[test]
+fn an_agency_that_cannot_resynchronize_is_suspended_on_the_gap_and_the_others_complete_their_ticks() {
+    // NEXUS 10: "Suspend dependent processing on an unresolved gap." NEXUS 20: "Suspend dependent scopes when providers
+    // fail. Continue independent scopes." The agency cannot rebuild from a snapshot: the gap is unresolved, its scope
+    // is suspended, its cursor stays at the gap, and the world and the narrative complete this tick and the next. When
+    // the host has repaired it and resumes the scope, its next B4 resynchronizes it and delivery goes on.
+    let obs = Observer::unrestricted("coord");
+    let mut world = ExternalWorld::new("ext:world");
+    let mut comp = Composition::new("sess:gapu", &full_slots(), &[&world]).unwrap();
+    let mut agency = ResyncAgency::new();
+    agency.can_resync = false;
+    let mut narrative = MockNarrative { epochs: 0, seen_open: false, requests: Vec::new(), inputs: Vec::new() };
+    for n in 1..=3 {
+        host_event(&mut world, n);
+    }
+    world.retained_from = 2;
+
+    let rep = comp.step_tick(&mut world, Some(&mut agency), Some(&mut narrative), &obs, 1, 100).unwrap();
+    assert_eq!(gap_of(&rep), (Some("HISTORY_GAP"), Some(false)), "{:?}", rep.history_gap);
+    assert_eq!(rep.history_gap.as_ref().and_then(|g| g.get("error")).and_then(Value::as_str), Some("UNSUPPORTED"), "why it was not resolved");
+    assert!(comp.coordinator.is_scope_suspended("agency:1"), "the dependent scope is suspended");
+    assert_eq!(world_cursor(&comp), 0, "its cursor stays at the gap");
+    assert_eq!((rep.tick, rep.world_frontier.as_ref().map(|f| f.tick), narrative.epochs), (1, Some(1), 1), "the world and the narrative complete the tick");
+    assert_eq!(comp.coordinator.barrier(), Barrier::B7PublishHost);
+
+    // While suspended it is asked nothing, and no tick fails.
+    let rep = comp.step_tick(&mut world, Some(&mut agency), Some(&mut narrative), &obs, 2, 100).unwrap();
+    assert_eq!((agency.collected.clone(), narrative.epochs, rep.tick), (vec![1], 2, 2));
+    assert!(agency.shown.is_empty());
+
+    // Repaired and resumed: resynchronized at its next B4, then shown what follows.
+    agency.can_resync = true;
+    comp.coordinator.resume_scope("agency:1");
+    let rep = comp.step_tick(&mut world, Some(&mut agency), Some(&mut narrative), &obs, 3, 100).unwrap();
+    assert_eq!(gap_of(&rep), (Some("HISTORY_GAP"), Some(true)));
+    assert_eq!(agency.resyncs.len(), 1);
+    // The frontier it rebuilt from is the world's at B4 (the narrative's requests of this tick are committed after it).
+    let before = rep.history_gap.as_ref().and_then(|g| g.get("frontier_cursor")).and_then(Value::as_int).unwrap() as u64;
+    assert_eq!((agency.resyncs[0].cursor, world_cursor(&comp)), (before, before));
+    assert!(before > 3 && before <= world.events.len() as u64);
+    assert!(!comp.coordinator.is_scope_suspended("agency:1"));
+    let rep = comp.step_tick(&mut world, Some(&mut agency), Some(&mut narrative), &obs, 4, 100).unwrap();
+    assert_eq!(rep.history_gap, None);
+    assert!(!agency.shown.is_empty() && agency.shown.iter().all(|s| *s > before), "only what followed the resynchronization: {:?}", agency.shown);
+}
+
+#[test]
+fn b4_checks_that_a_page_continues_from_the_cursor() {
+    // NEXUS 10: "Detect gaps using the provider cursor contract; a filtered stream shall expose a next cursor even when
+    // intervening events are not visible." A page continues from the cursor it was read from: its `next_cursor` is not
+    // before that cursor, and its events are in sequence order, each after the cursor and none beyond `next_cursor`.
+    // A page that does not is a gap: it is not delivered, and the agency is resynchronized at the world's frontier.
+    let slots = Slots { clock: "host:clock".into(), world: Some("ext:world".into()), agency: Some("agency:1".into()), ..Slots::default() };
+    let obs = Observer::unrestricted("coord");
+    for fault in [PageFault::CursorWentBack, PageFault::EventRepeated, PageFault::EventBeyondCursor, PageFault::OutOfOrder] {
+        let mut world = ExternalWorld::new("ext:world");
+        let mut comp = Composition::new("sess:page", &slots, &[&world]).unwrap();
+        let mut agency = ResyncAgency::new();
+        host_event(&mut world, 1);
+        host_event(&mut world, 2);
+        comp.step_tick(&mut world, Some(&mut agency), None, &obs, 1, 100).unwrap();
+        assert_eq!(agency.shown, vec![1, 2], "{fault:?}: a page that continues is delivered");
+        host_event(&mut world, 3);
+        host_event(&mut world, 4);
+        world.page_fault.set(Some(fault));
+        let rep = comp.step_tick(&mut world, Some(&mut agency), None, &obs, 2, 100).unwrap();
+        assert_eq!(gap_of(&rep), (Some("HISTORY_GAP"), Some(true)), "{fault:?}: {:?}", rep.history_gap);
+        assert_eq!(agency.shown, vec![1, 2], "{fault:?}: the page is not delivered");
+        assert_eq!(agency.resyncs.iter().map(|f| f.cursor).collect::<Vec<_>>(), vec![4], "{fault:?}");
+        assert_eq!(world_cursor(&comp), 4, "{fault:?}");
+        // The page after it continues, and is delivered.
+        host_event(&mut world, 5);
+        let rep = comp.step_tick(&mut world, Some(&mut agency), None, &obs, 3, 100).unwrap();
+        assert_eq!((agency.shown.clone(), rep.history_gap.clone()), (vec![1, 2, 5], None), "{fault:?}");
+    }
+    // An invisible event is no gap (I-16): the cursor passes it and nothing is reported.
+    let mut world = ExternalWorld::new("ext:world");
+    let mut comp = Composition::new("sess:page", &slots, &[&world]).unwrap();
+    let mut agency = ResyncAgency::new();
+    host_event(&mut world, 1);
+    host_event(&mut world, 2);
+    world.events[0].visibility = "secret".into();
+    let rep = comp.step_tick(&mut world, Some(&mut agency), None, &Observer::scoped("coord", &[]), 1, 100).unwrap();
+    assert_eq!((agency.shown.clone(), world_cursor(&comp), rep.history_gap.clone()), (vec![2], 2, None));
 }
