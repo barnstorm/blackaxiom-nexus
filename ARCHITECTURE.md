@@ -307,7 +307,7 @@ refuses an action name used by two action sections instead of dropping one (scri
 | Filling an office by the institution's procedure: a vote, or the host deciding | EDICT §10.3, §10.5 | On `vision` (edict `f59d407`, D5): the office's appointment procedure puts the question as an external task with the candidates in fixed order; the host or any decision provider answers, the first candidate is the default. The vote procedures are frozen (D4) and untouched. Left: quorum, tie, abstention and expiry inside those procedures |
 | A selection condition and a ranking for who fills a narrative role | OMEN §11 | On `vision` (omen `bee71b7`, D5): who fills a role is put to a decision point with the candidates in fixed order as the default; the alternatives and their reason codes are returned. Left with the owner's reason (rule 3): a general selection predicate |
 | Conditions on membership, quantities, counts and comparisons; conditions on the event that was matched | OMEN §9.2, §9.3 | On `vision` (omen `98c76d8`): membership, quantity and count conditions are the world's predicates, asked through the shared query; comparisons on the event that matched are left with the reason "rule 3: new expression operator; the owner's decision" |
-| Repeat limits per binding (once per person) | OMEN §12.1 | On `vision` (omen `bcd2489`): a repeat may be scoped per binding with key roles (once per person); old content without a scope repeats per instance as before. SCRIBE authors it in the node's `repeat` object (`scope`, `key_roles`), which reaches the pack as written, and `scribe validate` reports a key role the node does not have at the node: the compiled pack is now put through OMEN's own content validation (scribe `b09ede3`). The studio page has no node inspector yet for any node field |
+| Repeat limits per binding (once per person) | OMEN §12.1 | On `vision` (omen `bcd2489`): a repeat may be scoped per binding with key roles (once per person); old content without a scope repeats per instance as before. SCRIBE authors it in the node's `repeat` object (`scope`, `key_roles`), which reaches the pack as written, and `scribe validate` reports a key role the node does not have at the node: the compiled pack is now put through OMEN's own content validation (scribe `b09ede3`). Since scribe `7e9e936` (2026-12-10) the narrative view's page edits every part of a graph OMEN's loader reads, a node's repetition, visibility, policy, cost, exclusion keys, timeout, failure policy and invalidation included |
 | Starting a graph instance with a context | OMEN §7.2, §22 | On `vision` (omen `432bdfb`): reachable through the input envelope. `blackaxiom-link` passed an empty context and is deleted (2026-12-05); the settlement composition still passes an empty context |
 | Use of episodic memory and of summaries of dealings with others | ANIMUS §8, addendum A8 | On `vision` (animus `8a46d37`): memory is saved (when non-empty), restored and read, and goes to the decision point with each goal and action candidate; relationship summaries are a projection written from the world's committed `relationship.dimension_changed` and changed only by asking the world (`AnimusKernel::request_relationship_update`, which submits `core:set_dimension` through the provider contract). Left for the owner: an assessment the actor computes (the frozen adaptation formula, D4) |
 | Inference rules, routines and activities in SCRIBE | ANIMUS §8, addendum A4 | Inference rules are the actors view's `inference_rules` section (scribe `fcaad16`); persistent activities and recurring routines are its `activities` and `routines` sections (scribe `66a4569`): an `ActivityDefinition` (the archetypes permitted to carry it out, the capabilities it requires as shared names, the goals it serves, the progress units that complete it, its conflict scope, whether it can be interrupted) and a `RoutineSpec` (every actor of an archetype or one named actor; the activity, interval, first tick, and the units, overlap and scope it overrides) load with the actor package, are validated against its goals, archetypes, actors and activities, register one routine per actor named, and gate which activities an actor may start (animus `0a6d8aa`). An entry that does not load is reported at its place (animus `cfb6db7`). Left for the owner's reason (rule 3, D4): the assignment rules and lifecycle conditions A4.1 names beyond these fields |
@@ -332,7 +332,7 @@ package and kind:
 | ANIMUS | 56 | Decision providers and profiles; persistent activities and routines; collectives' authority and shared plans; adaptation; scheduler budgets and fairness; snapshot of everything it holds; random streams; the C interface beyond creating an agent |
 | OMEN | 49 | Restore; atomic epochs; edges other than `requires` (parsed and ignored); obligation deadlines; observer-filtered queries; replay; the predicate families; failed and cancelled instances; a default outcome |
 | ORACLE | 27 | Scheduling of jobs; executed fallback; pipelines; the query path; transports; plugin loading; bindings beyond C; separable protocol and algorithm packages |
-| SCRIBE | 32 | Imports pinned by version and hash; binding a model to a host-defined provider; diagnostics with a source range; the reference command line; debugger, replay and batch tools; a decision view |
+| SCRIBE | 32 | Binding a model to a host-defined provider; diagnostics with a source range; the reference command line; debugger, replay and batch tools; a decision view |
 | `blackaxiom-link` and hosts | 13 | Listed under the NEXUS rows above, seen from the composition |
 
 **Code that departs from the specifications.**
@@ -391,10 +391,16 @@ package and kind:
 
 **Other gaps between the levels.**
 
-- **EDICT beyond what SCRIBE has forms for:** society commands (places, individuals, institutions) are editable only
-  in `project.json` by hand. World actions, projections, conditions and intent order compile and have no form.
-  Addendum 01 features (collections, procedures, stabilisation and others) have no project section and no form.
-  Work a place offers, holds, witnessed events and report templates have forms.
+- **EDICT in SCRIBE's forms** (as of scribe `5013db6`, 2026-12-10): the world view has a form for every EDICT
+  definition, rendered from the catalogue built from EDICT's own schemas (scribe `aa4f976`): world actions (command,
+  inputs, required capabilities, precondition, effects, score terms), projections, end conditions, a resource's
+  expiry and conservation, the intent order, one form per society and setup command (places, individuals,
+  institutions and the rest), and the shared kinds. Addendum 01's general-purpose state has its forms too (scribe
+  `5013db6`): collection definitions, procedures with their steps, permitted operations, costs and cancellation,
+  stabilization rules and content invariants, and collection instances, rule instances and procedure windows as
+  society entries, each checked by EDICT's own parser and exported in the world package. Work a place offers, holds,
+  witnessed events and report templates had forms before. (Imports pinned by version and hash were built earlier:
+  scribe `66ced56`.)
 - **The host library and its Godot binding** have, on `vision` (host `0b1ee89` to `86ae3e8`, its own repository; godot
   `22c9ba3` to `96da692`): `blackaxiom-host`, the session over `nexus::compose::Composition`, with NEXUS always and the
   engines behind cargo features (`edict`, `animus`, `omen`; `--no-default-features` builds NEXUS alone) and no host
