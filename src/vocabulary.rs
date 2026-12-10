@@ -513,3 +513,22 @@ pub fn builtin_vocabulary() -> Vocabulary {
     v.define(witnessed).expect("witnessed does not collide with family names");
     v
 }
+
+/// The names of the coordinator's own records: the event schemas of the coordinator's journal
+/// ([`coordinator::event`](crate::coordinator::event)) and the `inspection` observer policy it is written under.
+/// Owned by `nexus:core` at the crate's version. They are kept apart from [`builtin_vocabulary`]: that one is the
+/// shared vocabulary content is written against, and no content names a coordinator record; a consumer of the
+/// coordinator's journal reads its schemas here.
+pub fn coordinator_vocabulary() -> Vocabulary {
+    let mut v = Vocabulary::new();
+    for (event_type, fields) in crate::coordinator::event::ALL {
+        let fields = fields.iter().map(|(name, ty)| Value::map([("name", (*name).into()), ("type", (*ty).into())])).collect();
+        let symbol = Symbol::new(SymbolKind::Event, event_type, OWNER, VERSION, Value::map([("fields", Value::List(fields))])).expect("a coordinator event is a valid event symbol");
+        v.define(symbol).expect("coordinator event names are distinct");
+    }
+    let inspection = Symbol::new(SymbolKind::ObserverPolicy, crate::provider::INSPECTION, OWNER, VERSION, Value::Map(BTreeMap::new()))
+        .expect("inspection is a valid observer_policy symbol")
+        .with_label("The privileged inspection channel: the coordinator's own records");
+    v.define(inspection).expect("inspection is one name");
+    v
+}

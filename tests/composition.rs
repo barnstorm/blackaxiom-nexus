@@ -1236,17 +1236,18 @@ fn a_failure_at_b2_b4_b5_or_b6_records_the_transaction_and_aborts_the_agency_bef
     let obs = Observer::unrestricted("coord");
     // (where it fails, how the world is made to fail, the code the failing call answers with, what the record
     // says, whether the agency is aborted)
-    let cases: [(FailAt, fn(&mut ExternalWorld), ErrorCode, TxDecision, bool); 8] = [
-        (FailAt::Collect, |_| {}, ErrorCode::ProviderUnavailable, TxDecision::Aborted, true),
-        (FailAt::Submit, |w| w.fail_submit_at = Some(2), ErrorCode::ProviderUnavailable, TxDecision::Aborted, true),
-        (FailAt::Advance, |w| w.fail_on_tick = Some(1), ErrorCode::PreconditionFailed, TxDecision::Aborted, true),
-        (FailAt::Commit, |_| {}, ErrorCode::ProviderUnavailable, TxDecision::Committed, false),
-        (FailAt::Observe, |_| {}, ErrorCode::ProviderUnavailable, TxDecision::Committed, false),
-        (FailAt::Input, |_| {}, ErrorCode::ProviderUnavailable, TxDecision::Committed, false),
-        (FailAt::Epoch, |_| {}, ErrorCode::ProviderUnavailable, TxDecision::Committed, false),
-        (FailAt::NarrativeRequest, |_| {}, ErrorCode::ProviderUnavailable, TxDecision::Committed, false),
+    // The last column is the barrier the coordinator's journal says the tick stopped at (NEXUS 10).
+    let cases: [(FailAt, fn(&mut ExternalWorld), ErrorCode, TxDecision, bool, i64); 8] = [
+        (FailAt::Collect, |_| {}, ErrorCode::ProviderUnavailable, TxDecision::Aborted, true, 2),
+        (FailAt::Submit, |w| w.fail_submit_at = Some(2), ErrorCode::ProviderUnavailable, TxDecision::Aborted, true, 3),
+        (FailAt::Advance, |w| w.fail_on_tick = Some(1), ErrorCode::PreconditionFailed, TxDecision::Aborted, true, 3),
+        (FailAt::Commit, |_| {}, ErrorCode::ProviderUnavailable, TxDecision::Committed, false, 3),
+        (FailAt::Observe, |_| {}, ErrorCode::ProviderUnavailable, TxDecision::Committed, false, 4),
+        (FailAt::Input, |_| {}, ErrorCode::ProviderUnavailable, TxDecision::Committed, false, 4),
+        (FailAt::Epoch, |_| {}, ErrorCode::ProviderUnavailable, TxDecision::Committed, false, 5),
+        (FailAt::NarrativeRequest, |_| {}, ErrorCode::ProviderUnavailable, TxDecision::Committed, false, 6),
     ];
-    for (fail_at, arm_world, code, decision, aborted) in cases {
+    for (fail_at, arm_world, code, decision, aborted, barrier) in cases {
         let mut world = ExternalWorld::new("ext:world");
         arm_world(&mut world);
         let mut comp = Composition::new("sess:f", &slots(), &[&world]).unwrap();
@@ -1266,6 +1267,18 @@ fn a_failure_at_b2_b4_b5_or_b6_records_the_transaction_and_aborts_the_agency_bef
         assert_eq!(err.code, code, "{fail_at:?}: the error of the call that failed");
         assert_eq!(recorded_decision(&comp, &tx).as_deref(), Some(decision.as_str()), "{fail_at:?}: the transaction is recorded in the checkpoint, not left prepared");
         assert_eq!(agency.called("abort", &tx), aborted, "{fail_at:?}: the agency is told to abort before the world commits and not after it");
+        // The coordinator's journal says how the tick ended: aborted before the world committed, interrupted after
+        // it, with the code and the barrier it stopped at; and a committed one says committed before that.
+        let journal = journal_page(&comp, nexus::journal::COORDINATOR, 0);
+        let of_tx: Vec<&Event> = journal.iter().filter(|e| e.correlation_id.as_deref() == Some(tx.as_str())).collect();
+        let last = of_tx.last().unwrap_or_else(|| panic!("{fail_at:?}: the failed tick is in the coordinator's journal"));
+        let ended = if aborted { nexus::coordinator::event::TICK_ABORTED } else { nexus::coordinator::event::TICK_INTERRUPTED };
+        assert_eq!(
+            (last.event_type.as_str(), last.tick, last.payload.get("tx_id"), last.payload.get("code"), last.payload.get("barrier")),
+            (ended, failing, Some(&tx.as_str().into()), Some(&code.as_str().into()), Some(&barrier.into())),
+            "{fail_at:?}"
+        );
+        assert_eq!(of_tx.iter().any(|e| e.event_type == nexus::coordinator::event::TICK_COMMITTED), !aborted, "{fail_at:?}");
         // The next tick runs, and is recorded committed.
         agency.fail = None;
         narrative.fail = None;
@@ -2270,4 +2283,232 @@ fn a_narrative_request_for_an_action_the_world_does_not_register_is_refused_befo
     comp.step_tick(&mut world, Some(&mut agency), Some(&mut narrative), &obs, 1, 100).unwrap();
     assert_eq!(world.submitted, vec!["example:narrow".to_string(), "example:unheard_of".to_string(), "example:unheard_of".to_string()]);
     assert_eq!(agency.asked, vec!["req:actor".to_string()]);
+}
+
+// ------------------------------------------------------------------------- NEXUS 10: the coordinator's and the presentation journal
+
+fn journal_page(comp: &Composition, scope: &str, after: Cursor) -> Vec<Event> {
+    Provider::read_events(comp, scope, after, None, &nexus::EventFilter::any(), &Observer::unrestricted("inspector"), 10_000).unwrap().events
+}
+
+#[test]
+fn the_coordinator_keeps_a_journal_of_its_own_records_read_through_the_contract() {
+    // NEXUS 10: "Maintain independent world, decision, narrative, presentation, and coordinator journals." "Each event
+    // shall identify its source journal, sequence, event ID, effective tick, schema, visibility, correlation ID, and
+    // causal references. Assign sequences at commitment." NEXUS 7 gives the coordinator "routing receipts and
+    // barriers"; NEXUS 18 its transaction decisions; NEXUS 20: administrative interventions produce audit records.
+    // The composition keeps the coordinator's journal: one event for each transaction decision, each final receipt
+    // and request result it delivered, each request it routed, each scope suspended or resumed (by itself or by the
+    // host), each wake that took effect, each gap and each hand-over. It is read as any journal is
+    // (`read_events(journal::COORDINATOR, ..)`), on a privileged channel (the `inspection` policy), and comes back
+    // with a restore.
+    use nexus::coordinator::event as ev;
+    let obs = Observer::unrestricted("coord");
+    let mut world = ExternalWorld::new("ext:world");
+    world.queue_then_complete = true;
+    let mut comp = Composition::new("sess:j", &full_slots(), &[&world]).unwrap();
+    let mut agency = FailingAgency::new(None);
+    let request = Value::map([("request_id", "req:1".into()), ("target_adapter", "world".into()), ("action_type", "example:narrow".into())]);
+    let mut narrative = AskingNarrative { requests: vec![request], inputs: Vec::new() };
+    assert!(journal_page(&comp, nexus::journal::COORDINATOR, 0).is_empty());
+
+    comp.step_tick(&mut world, Some(&mut agency), Some(&mut narrative), &obs, 1, 100).unwrap();
+    narrative.requests.clear();
+    comp.step_tick(&mut world, Some(&mut agency), Some(&mut narrative), &obs, 2, 100).unwrap();
+    world.fail_on_tick = Some(3);
+    comp.step_tick(&mut world, Some(&mut agency), Some(&mut narrative), &obs, 3, 100).unwrap_err();
+    world.fail_on_tick = None;
+    comp.coordinator.suspend_scope("agency:1");
+    comp.step_tick(&mut world, Some(&mut agency), Some(&mut narrative), &obs, 3, 100).unwrap();
+    comp.coordinator.resume_scope("agency:1");
+    comp.wake(nexus::ScheduledPart::Agency, "catch up");
+    comp.step_tick(&mut world, Some(&mut agency), Some(&mut narrative), &obs, 4, 100).unwrap();
+    let mut executor = HandoffAgency { leases: LeaseManager::new(), checkpoints: Vec::new(), supports: 1 };
+    executor.leases.grant("actor:1", "executor:default").unwrap();
+    comp.hand_off(&mut executor, handoff("host:claim:1", "executor:default", "host:view", 1, 2, 1)).unwrap();
+    world.retained_from = world.events.len() as Cursor + 1;
+    comp.step_tick(&mut world, Some(&mut agency), Some(&mut narrative), &obs, 5, 100).unwrap();
+
+    let journal = journal_page(&comp, nexus::journal::COORDINATOR, 0);
+    let types: Vec<&str> = journal.iter().map(|e| e.event_type.as_str()).collect();
+    assert_eq!(
+        types,
+        vec![
+            // Tick 1: committed; the two intents the world resolved in its tick; the request routed at B6.
+            ev::TICK_COMMITTED, ev::RECEIPT_DELIVERED, ev::RECEIPT_DELIVERED, ev::REQUEST_ROUTED,
+            // Tick 2: committed; two receipts; the request's result returned to the narrative.
+            ev::TICK_COMMITTED, ev::RECEIPT_DELIVERED, ev::RECEIPT_DELIVERED, ev::REQUEST_ANSWERED,
+            // Tick 3, failed at the world's advance.
+            ev::TICK_ABORTED,
+            // Tick 3 again, the agency's scope suspended by the host.
+            ev::SCOPE_SUSPENDED, ev::TICK_COMMITTED,
+            // Tick 4: resumed and woken; the two cancelled receipts of the failed tick and this tick's two.
+            ev::SCOPE_RESUMED, ev::PART_WOKEN, ev::TICK_COMMITTED, ev::RECEIPT_DELIVERED, ev::RECEIPT_DELIVERED, ev::RECEIPT_DELIVERED, ev::RECEIPT_DELIVERED,
+            // The hand-over between ticks.
+            ev::AUTHORITY_TRANSFERRED,
+            // Tick 5: committed; the gap in the world's journal at B4; two receipts.
+            ev::TICK_COMMITTED, ev::HISTORY_GAP, ev::RECEIPT_DELIVERED, ev::RECEIPT_DELIVERED,
+        ]
+    );
+    // Every event identifies its journal, sequence, id, tick, schema, visibility and correlation (NEXUS 10).
+    let vocabulary = nexus::vocabulary::coordinator_vocabulary();
+    for (i, e) in journal.iter().enumerate() {
+        assert_eq!((e.source.as_str(), e.sequence, e.event_id.as_str()), ("sess:j", i as u64 + 1, format!("sess:j:coordinator:{}", i + 1).as_str()), "sequences are assigned at commitment");
+        assert_eq!(e.visibility, nexus::provider::INSPECTION);
+        assert!(e.correlation_id.is_some(), "{e:?}");
+        let symbol = vocabulary.get(nexus::SymbolKind::Event, &e.event_type).unwrap_or_else(|| panic!("{} is a defined event schema", e.event_type));
+        assert_eq!(symbol.owner, "nexus:core");
+        let declared: Vec<&str> = symbol.definition.get("fields").and_then(Value::as_list).unwrap().iter().filter_map(|f| f.get("name").and_then(Value::as_str)).collect();
+        for key in e.payload.as_map().unwrap().keys() {
+            assert!(declared.contains(&key.as_str()), "{}: field {key} is in its schema {declared:?}", e.event_type);
+        }
+    }
+    assert!(vocabulary.get(nexus::SymbolKind::ObserverPolicy, nexus::provider::INSPECTION).is_some());
+    assert_eq!(nexus::builtin_vocabulary().of_kind(nexus::SymbolKind::Event).count(), 0, "the coordinator's own event names are not content vocabulary");
+    assert_eq!(journal.iter().map(|e| e.tick).collect::<Vec<_>>(), vec![1, 1, 1, 1, 2, 2, 2, 2, 3, 3, 3, 4, 4, 4, 4, 4, 4, 4, 4, 5, 5, 5, 5]);
+    // What each says.
+    let said = |e: &Event, key: &str| e.payload.get(key).cloned().unwrap_or(Value::Null);
+    assert_eq!((journal[0].correlation_id.as_deref(), said(&journal[0], "tx_id"), said(&journal[0], "frontier_tick")), (Some("sess:j:tx:1"), "sess:j:tx:1".into(), 1.into()));
+    assert_eq!((journal[1].correlation_id.as_deref(), said(&journal[1], "operation_id"), said(&journal[1], "status")), (Some("op:1:0"), "op:1:0".into(), "completed".into()));
+    assert_eq!(journal[1].cause_event_ids, world.status("op:1:0").unwrap().event_refs, "the cause is the world's committed event, by the world's own receipt");
+    assert_eq!((said(&journal[3], "request_id"), said(&journal[3], "operation_id"), said(&journal[3], "outcome")), ("req:1".into(), "sess:j:request:req:1".into(), "queued".into()));
+    assert_eq!((journal[7].correlation_id.as_deref(), said(&journal[7], "request_id"), said(&journal[7], "status")), (Some("sess:j:request:req:1"), "req:1".into(), "completed".into()));
+    assert_eq!((said(&journal[8], "tx_id"), said(&journal[8], "code"), said(&journal[8], "barrier")), ("sess:j:tx:3".into(), "PRECONDITION_FAILED".into(), 3.into()));
+    assert_eq!((said(&journal[9], "scope"), said(&journal[9], "reason")), ("agency:1".into(), "host".into()));
+    assert_eq!((said(&journal[11], "scope"), said(&journal[11], "reason")), ("agency:1".into(), "host".into()));
+    assert_eq!((said(&journal[12], "part"), said(&journal[12], "reasons")), ("agency".into(), Value::List(vec!["catch up".into()])));
+    assert_eq!((said(&journal[14], "operation_id"), said(&journal[14], "status")), ("op:3:0".into(), "cancelled".into()));
+    assert_eq!((said(&journal[18], "actor_id"), said(&journal[18], "from_executor"), said(&journal[18], "to_executor"), said(&journal[18], "granted_epoch")), ("actor:1".into(), "executor:default".into(), "host:view".into(), 2.into()));
+    assert_eq!((said(&journal[20], "code"), said(&journal[20], "resynchronized")), ("HISTORY_GAP".into(), true.into()));
+
+    // The journal is another journal, not the world's: the agency was shown none of it, and the world's holds none.
+    assert!(!world.events.iter().any(|e| e.event_type.starts_with("coordinator.")));
+    // It is read by the cursor contract, like any provider's (the conformance kit), on a privileged channel.
+    nexus::conformance::check_scope_and_through(&comp, nexus::journal::COORDINATOR).unwrap();
+    nexus::conformance::check_stale_cursor(&comp, nexus::journal::COORDINATOR).unwrap();
+    nexus::conformance::check_filtered_cursor(&comp, nexus::journal::COORDINATOR, nexus::provider::INSPECTION).unwrap();
+    let head = comp.get_frontier(nexus::journal::COORDINATOR).unwrap();
+    assert_eq!((head.cursor, head.tick), (journal.len() as Cursor, 5));
+    let unprivileged = Provider::read_events(&comp, nexus::journal::COORDINATOR, 0, None, &nexus::EventFilter::any(), &Observer::scoped("player", &[]), 1000).unwrap();
+    assert_eq!((unprivileged.events.len(), unprivileged.next_cursor), (0, head.cursor), "a player's observer reads none of it, and its cursor still advances (I-16)");
+    let inspector = Observer::scoped("ops", &[nexus::provider::INSPECTION]);
+    let aborted = Provider::read_events(&comp, nexus::journal::COORDINATOR, 0, None, &nexus::EventFilter::of_type(ev::TICK_ABORTED), &inspector, 1000).unwrap();
+    assert_eq!(aborted.events.iter().map(|e| e.sequence).collect::<Vec<_>>(), vec![9]);
+    let one_op = nexus::EventFilter { correlation_id: Some("op:1:0".into()), ..nexus::EventFilter::any() };
+    assert_eq!(Provider::read_events(&comp, nexus::journal::COORDINATOR, 0, None, &one_op, &inspector, 1000).unwrap().events.len(), 1, "one correlation id is traced");
+    assert_eq!(journal_page(&comp, nexus::journal::COORDINATOR, 20).len(), 3, "a consumer resumes after its cursor");
+    assert_eq!(comp.describe().instance_id, "sess:j");
+    assert_eq!(comp.describe().engine_type, "nexus:coordinator");
+    assert!(comp.describe().has(cap::HISTORY_READ));
+
+    // It comes back with a restore (NEXUS 18), and the next tick appends to it as the original's does.
+    let saved = comp.checkpoint();
+    let mut restored = Composition::new("sess:j", &full_slots(), &[&ExternalWorld::new("ext:world")]).unwrap();
+    restored.restore(&saved).unwrap();
+    assert_eq!(journal_page(&restored, nexus::journal::COORDINATOR, 0), journal);
+    assert_eq!(restored.checkpoint(), saved);
+    let (mut world_b, mut agency_b) = (world.clone(), agency.clone());
+    world.retained_from = 0;
+    world_b.retained_from = 0;
+    let rep_a = comp.step_tick(&mut world, Some(&mut agency), None, &obs, 6, 100).unwrap();
+    let rep_b = restored.step_tick(&mut world_b, Some(&mut agency_b), None, &obs, 6, 100).unwrap();
+    assert_eq!(rep_a, rep_b);
+    let (tail_a, tail_b) = (journal_page(&comp, nexus::journal::COORDINATOR, 23), journal_page(&restored, nexus::journal::COORDINATOR, 23));
+    assert_eq!(tail_a, tail_b);
+    assert_eq!(tail_a.first().map(|e| (e.sequence, e.event_type.as_str())), Some((24, ev::TICK_COMMITTED)));
+    assert_eq!(comp.checkpoint(), restored.checkpoint());
+
+    // The narrative's scope suspended on a gap at B5 and resumed by the next epoch without one is in it too.
+    let mut world = ExternalWorld::new("ext:world");
+    let mut comp = Composition::new("sess:jg", &full_slots(), &[&world]).unwrap();
+    let mut narrative = GapNarrative { flagged: BTreeSet::from([1]), coded: BTreeSet::new(), epochs: 0, ran_at: Vec::new(), requests: Vec::new(), inputs: Vec::new() };
+    comp.step_tick(&mut world, None, Some(&mut narrative), &obs, 1, 100).unwrap();
+    comp.step_tick(&mut world, None, Some(&mut narrative), &obs, 2, 100).unwrap();
+    let scopes: Vec<(String, Value, Value)> = journal_page(&comp, nexus::journal::COORDINATOR, 0)
+        .iter()
+        .filter(|e| e.event_type == ev::SCOPE_SUSPENDED || e.event_type == ev::SCOPE_RESUMED)
+        .map(|e| (e.event_type.clone(), e.payload.get("scope").cloned().unwrap(), e.payload.get("reason").cloned().unwrap()))
+        .collect();
+    assert_eq!(scopes, vec![(ev::SCOPE_SUSPENDED.to_string(), "narrative:1".into(), "HISTORY_GAP".into()), (ev::SCOPE_RESUMED.to_string(), "narrative:1".into(), "epoch without a gap".into())]);
+}
+
+#[test]
+fn the_presentation_journal_is_the_host_s_to_write_and_is_kept_apart_from_what_agents_observe() {
+    // NEXUS 10: the presentation journal is one of the five. NEXUS 7: presentation acknowledgment is the host's.
+    // NEXUS 14: "Keep audience disclosures separate from agent observations." AUTH-001: "Only the owner shall commit a
+    // mutation." The composition keeps the journal of what the audience was shown; only the part that fills the host
+    // slot writes to it; it is read through the contract (`journal::PRESENTATION`) and never delivered to the agency.
+    // NEXUS 10: "Reject unverified cause references and cycles": a cause is an event the composition can verify, one of
+    // its own two journals; another authority's event is tied by the correlation id.
+    use nexus::compose::Presentation;
+    let obs = Observer::unrestricted("coord");
+    let slots = Slots { host: Some("host:1".into()), ..full_slots() };
+    let mut world = ExternalWorld::new("ext:world");
+    let mut comp = Composition::new("sess:p", &slots, &[&world]).unwrap();
+    let mut agency = MockAgency::new();
+    comp.step_tick(&mut world, Some(&mut agency), None, &obs, 1, 100).unwrap();
+    let committed = journal_page(&comp, nexus::journal::COORDINATOR, 0)[0].event_id.clone();
+
+    let shown = |what: &str| Presentation {
+        tick: 1,
+        event_type: "example:line_shown".into(),
+        payload: Value::map([("text", what.into())]),
+        subject_ids: vec!["audience:1".into()],
+        correlation_id: Some("req:disclose:1".into()),
+        cause_event_ids: Vec::new(),
+        visibility: nexus::provider::PUBLIC_POLICY.into(),
+    };
+    let first = comp.record_presentation("host:1", shown("The bell rings.")).unwrap();
+    assert_eq!((first.event_id.as_str(), first.source.as_str(), first.sequence, first.tick), ("sess:p:presentation:1", "sess:p", 1, 1));
+    // Only the host writes it.
+    for other in ["agency:1", "narrative:1", "ext:world", "sess:p"] {
+        assert_eq!(comp.record_presentation(other, shown("forged")).unwrap_err().code, ErrorCode::NotAuthorised, "{other}");
+    }
+    // A cause the composition can verify is kept; one it cannot is refused, and nothing is appended.
+    let second = comp.record_presentation("host:1", Presentation { cause_event_ids: vec![committed.clone(), first.event_id.clone()], visibility: "audience:backstage".into(), ..shown("A door closes.") }).unwrap();
+    assert_eq!(second.cause_event_ids, vec![committed, first.event_id.clone()]);
+    for unknown in ["ext:world:ev:1", "sess:p:presentation:9", "sess:p:presentation:3"] {
+        let e = comp.record_presentation("host:1", Presentation { cause_event_ids: vec![unknown.into()], ..shown("unfounded") }).unwrap_err();
+        assert_eq!(e.code, ErrorCode::UnknownReference, "{unknown}");
+    }
+    // It is recorded at a committed tick, in order, under a schema and a visibility.
+    assert_eq!(comp.record_presentation("host:1", Presentation { tick: 2, ..shown("not yet") }).unwrap_err().code, ErrorCode::PreconditionFailed, "tick 2 is not committed");
+    assert_eq!(comp.record_presentation("host:1", Presentation { tick: 0, ..shown("before the last") }).unwrap_err().code, ErrorCode::PreconditionFailed);
+    assert_eq!(comp.record_presentation("host:1", Presentation { event_type: String::new(), ..shown("unnamed") }).unwrap_err().code, ErrorCode::InvalidSchema);
+    assert_eq!(comp.record_presentation("host:1", Presentation { visibility: String::new(), ..shown("for nobody") }).unwrap_err().code, ErrorCode::InvalidSchema);
+    let all = journal_page(&comp, nexus::journal::PRESENTATION, 0);
+    assert_eq!(all.iter().map(|e| (e.sequence, e.payload.get("text").and_then(Value::as_str).unwrap())).collect::<Vec<_>>(), vec![(1, "The bell rings."), (2, "A door closes.")]);
+    assert_eq!(all[0].correlation_id.as_deref(), Some("req:disclose:1"));
+    // An observer reads what its policies allow, and its cursor passes the rest (I-06, I-16).
+    let audience = Provider::read_events(&comp, nexus::journal::PRESENTATION, 0, None, &nexus::EventFilter::any(), &Observer::scoped("audience:1", &[]), 100).unwrap();
+    assert_eq!((audience.events.iter().map(|e| e.sequence).collect::<Vec<_>>(), audience.next_cursor), (vec![1], 2));
+    nexus::conformance::check_scope_and_through(&comp, nexus::journal::PRESENTATION).unwrap();
+    nexus::conformance::check_stale_cursor(&comp, nexus::journal::PRESENTATION).unwrap();
+    nexus::conformance::check_filtered_cursor(&comp, nexus::journal::PRESENTATION, "audience:backstage").unwrap();
+    assert_eq!(Provider::read_events(&comp, "no:such:journal", 0, None, &nexus::EventFilter::any(), &obs, 10).unwrap_err().code, ErrorCode::UnknownReference);
+    assert_eq!(Provider::read_events(&comp, nexus::journal::WORLD, 0, None, &nexus::EventFilter::any(), &obs, 10).unwrap_err().code, ErrorCode::UnknownReference, "the world's journal is the world's");
+
+    // What the audience was shown is not an agent's observation: the next tick delivers none of it.
+    comp.step_tick(&mut world, Some(&mut agency), None, &obs, 2, 100).unwrap();
+    assert!(agency.observed_events.iter().all(|t| t == "example:act"), "{:?}", agency.observed_events);
+    assert!(!world.events.iter().any(|e| e.event_type == "example:line_shown"));
+
+    // It is in the checkpoint; and a journal keeps a bounded history (NEXUS 20: "Configure maximum ... retained
+    // history"): a reader behind what is kept is told HISTORY_GAP, never handed a page with a hole.
+    let saved = comp.checkpoint();
+    let mut restored = Composition::new("sess:p", &slots, &[&ExternalWorld::new("ext:world")]).unwrap();
+    restored.restore(&saved).unwrap();
+    assert_eq!(journal_page(&restored, nexus::journal::PRESENTATION, 0), all);
+    restored.set_journal_retention(2).unwrap();
+    assert_eq!(restored.set_journal_retention(0).unwrap_err().code, ErrorCode::InvalidSchema);
+    let third = restored.record_presentation("host:1", shown("Curtain.")).unwrap();
+    assert_eq!(third.sequence, 3, "the sequence goes on after a restore");
+    let behind = Provider::read_events(&restored, nexus::journal::PRESENTATION, 0, None, &nexus::EventFilter::any(), &obs, 100).unwrap_err();
+    assert_eq!(behind.code, ErrorCode::HistoryGap);
+    assert_eq!(journal_page(&restored, nexus::journal::PRESENTATION, 1).iter().map(|e| e.sequence).collect::<Vec<_>>(), vec![2, 3]);
+    assert_eq!(restored.get_frontier(nexus::journal::PRESENTATION).unwrap().cursor, 3);
+
+    // With no host slot filled nobody owns it, and nobody writes it.
+    let mut comp = Composition::new("sess:p0", &full_slots(), &[&world]).unwrap();
+    assert_eq!(comp.record_presentation("host:1", shown("unowned")).unwrap_err().code, ErrorCode::NotAuthorised);
 }

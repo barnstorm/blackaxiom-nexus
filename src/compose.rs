@@ -6,19 +6,41 @@
 use crate::contract::{request_target, ActivityHandoff, Advance, Checkpoint, DecisionCollector, HandoffRequest, InterventionClass, InterventionDecision, NarrativeRequest, NarrativeRunner, PendingRequest};
 use crate::contract::INPUT_RECORD_TASK_RESULT;
 use crate::record::{DivergenceReport, RecordedIntent, RecordedNarrativeInput, Recording, ReplayCollector, TickRecord};
-use crate::coordinator::{Barrier, ComponentCheckpoint, Coordinator, CoordinatorLimits, TxDecision, ENGINE_TYPE};
+use crate::coordinator::{event, Barrier, ComponentCheckpoint, Coordinator, CoordinatorLimits, TxDecision, ENGINE_TYPE};
 use crate::error::{ErrorCode, NexusError, Result};
 use crate::id::{Cursor, Frontier, Revision, Tick};
 use crate::json;
 use crate::message::{req, req_int, req_str, str_list, Event, Intent, Receipt, Status};
 use crate::ownership::{family, Authority, OwnershipMap, Slots};
-use crate::provider::{journal, ClockMode, EventFilter, Observer, Provider};
+use crate::provider::{cap, journal, ClockMode, EventFilter, EventPage, Journal, Observer, ProjectionPage, Provider, ServiceDescriptor, INSPECTION};
 use crate::value::Value;
 use std::collections::{BTreeMap, BTreeSet};
 
 /// The reason the composition gives when it asks the world to cancel an intent it submitted this tick: the tick
 /// did not commit (NEXUS §8 `action.cancel`).
 const TICK_ABORTED: &str = "tick aborted";
+
+/// How many events each of the composition's own journals keeps unless the host sets another retention
+/// ([`Composition::set_journal_retention`]; NEXUS §20: "Configure maximum ... retained history").
+pub const JOURNAL_RETENTION: usize = 256;
+
+/// Something the audience was shown, as the host records it in the presentation journal
+/// ([`Composition::record_presentation`]; NEXUS §10, §14). The journal assigns the event's source, sequence and id.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Presentation {
+    /// The logical tick it was shown at: a committed one, not before the journal's last.
+    pub tick: Tick,
+    /// The event's schema: a name of the game's vocabulary.
+    pub event_type: String,
+    pub payload: Value,
+    pub subject_ids: Vec<String>,
+    /// What ties it to another authority's record (a disclosure request, an operation): the correlation id.
+    pub correlation_id: Option<String>,
+    /// Events of the composition's own journals (the coordinator's, the presentation's) that caused it.
+    pub cause_event_ids: Vec<String>,
+    /// The observer policy under which it is read.
+    pub visibility: String,
+}
 
 /// Result of one coordinated tick across whichever slots are present.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -158,6 +180,17 @@ pub struct Composition {
     /// The clock mode the world's descriptor declares (NEXUS §6): an observed world is read and never advanced or
     /// written.
     world_clock_mode: ClockMode,
+    /// The coordinator's journal (NEXUS §10, `journal::COORDINATOR`): the coordinator's own records, each an event of
+    /// [`coordinator::event`](crate::coordinator::event), written as the thing recorded happens. Served through
+    /// `Provider` on the composition.
+    coordinator_journal: Journal,
+    /// The presentation journal (NEXUS §10, `journal::PRESENTATION`): what the audience was shown, written by the
+    /// host alone ([`record_presentation`](Self::record_presentation)) and kept here, apart from what agents observe
+    /// (NEXUS §14).
+    presentation_journal: Journal,
+    /// The suspended scopes as the coordinator's journal last recorded them. A scope the host suspended or resumed on
+    /// the coordinator directly differs from it, and is journaled when the next tick begins.
+    journaled_suspended: BTreeSet<String>,
 }
 
 impl Composition {
@@ -213,7 +246,15 @@ impl Composition {
         }
         // The reference profile and the declared scopes, before anything is registered at run time (AUTH-005).
         let content_hash = json::hash(&ownership.to_value());
+        let own_journal = |scope: &str| {
+            let mut j = Journal::new(session_id, scope);
+            j.set_retention(JOURNAL_RETENTION).expect("the default retention is positive");
+            j
+        };
         Ok(Composition {
+            coordinator_journal: own_journal(journal::COORDINATOR),
+            presentation_journal: own_journal(journal::PRESENTATION),
+            journaled_suspended: BTreeSet::new(),
             coordinator,
             ownership,
             content_hash,
@@ -242,9 +283,132 @@ impl Composition {
         }
     }
 
-    /// Requests an early evaluation of `part` on the next tick regardless of its [`PartSchedule`] (NX-02.T2).
+    /// Requests an early evaluation of `part` on the next tick regardless of its [`PartSchedule`] (NX-02.T2). A reason
+    /// already waiting for the part is not added twice.
     pub fn wake(&mut self, part: ScheduledPart, reason: impl Into<String>) {
-        self.pending_wakes.entry(part).or_default().push(reason.into());
+        let reason = reason.into();
+        let reasons = self.pending_wakes.entry(part).or_default();
+        if !reasons.contains(&reason) {
+            reasons.push(reason);
+        }
+    }
+
+    /// Keeps at most the last `events` events in each of the composition's own journals from now on (NEXUS §20:
+    /// "Configure maximum ... retained history"). A reader whose cursor is behind what is kept is answered
+    /// `HistoryGap`. Refused for 0.
+    pub fn set_journal_retention(&mut self, events: usize) -> Result<()> {
+        if events == 0 {
+            return Err(NexusError::new(ErrorCode::InvalidSchema, "a journal keeps at least one event"));
+        }
+        self.coordinator_journal.set_retention(events)?;
+        self.presentation_journal.set_retention(events)
+    }
+
+    /// Appends one record to the coordinator's journal (NEXUS §10): read on the inspection channel, correlated by
+    /// `correlation_id`, its causes events their owner named.
+    fn journal(&mut self, tick: Tick, event_type: &str, correlation_id: &str, cause_event_ids: Vec<String>, payload: Value) {
+        self.coordinator_journal.append(Event {
+            event_id: String::new(),
+            source: String::new(),
+            sequence: 0,
+            tick,
+            event_type: event_type.into(),
+            actor_id: None,
+            subject_ids: Vec::new(),
+            payload,
+            cause_event_ids,
+            correlation_id: Some(correlation_id.into()),
+            visibility: INSPECTION.into(),
+            schema_version: 1,
+        });
+    }
+
+    /// Records that `scope` was suspended or resumed, once: a change the journal already holds is not written again.
+    fn journal_scope(&mut self, tick: Tick, correlation_id: &str, scope: &str, suspended: bool, reason: &str) {
+        let changed = if suspended { self.journaled_suspended.insert(scope.into()) } else { self.journaled_suspended.remove(scope) };
+        if changed {
+            let event_type = if suspended { event::SCOPE_SUSPENDED } else { event::SCOPE_RESUMED };
+            self.journal(tick, event_type, correlation_id, Vec::new(), Value::map([("scope", scope.into()), ("reason", reason.into())]));
+        }
+    }
+
+    /// Records the scopes the host suspended or resumed on the coordinator since the journal last looked (NEXUS §20:
+    /// an administrative intervention leaves an audit record).
+    fn journal_host_scopes(&mut self, tick: Tick, correlation_id: &str) {
+        let now: BTreeSet<String> = self.coordinator.suspended_scopes().map(str::to_string).collect();
+        let suspended: Vec<String> = now.difference(&self.journaled_suspended).cloned().collect();
+        let resumed: Vec<String> = self.journaled_suspended.difference(&now).cloned().collect();
+        for scope in suspended {
+            self.journal_scope(tick, correlation_id, &scope, true, "host");
+        }
+        for scope in resumed {
+            self.journal_scope(tick, correlation_id, &scope, false, "host");
+        }
+    }
+
+    /// Records a final receipt delivered to the agency. Its causes are the events the owner's receipt names.
+    fn journal_receipt(&mut self, tick: Tick, r: &Receipt) {
+        let mut said = BTreeMap::from([("operation_id".to_string(), Value::from(r.operation_id.as_str())), ("status".to_string(), r.status.as_str().into())]);
+        if let Some(code) = r.code {
+            said.insert("code".into(), code.as_str().into());
+        }
+        self.journal(tick, event::RECEIPT_DELIVERED, &r.operation_id, r.event_refs.clone(), Value::Map(said));
+    }
+
+    /// Adds a routed entry to the tick's report and records it in the coordinator's journal, as it happens.
+    fn route(&mut self, tick: Tick, routed: &mut Vec<Value>, entry: Value) {
+        let correlation = entry.get("operation_id").and_then(Value::as_str).unwrap_or_default().to_string();
+        self.journal(tick, event::REQUEST_ROUTED, &correlation, Vec::new(), entry.clone());
+        routed.push(entry);
+    }
+
+    /// Records in the presentation journal something the audience was shown (NEXUS §10, §14). Only the part that
+    /// holds the presentation acknowledgment writes it (NEXUS §7; AUTH-001): the host slot, and nobody where no host
+    /// slot is filled (`NotAuthorised`). A cause is an event the composition can verify, one its own two journals
+    /// still keep (NEXUS §10: "Reject unverified cause references and cycles"; an event cites only events committed
+    /// before it, so no cycle forms); another authority's event is tied by the correlation id. Refused, with nothing
+    /// appended: an empty event type or visibility (`InvalidSchema`), a tick beyond the coordinator's or before the
+    /// journal's last (`PreconditionFailed`), a cause that is not such an event (`UnknownReference`). Returns the
+    /// event as committed. It is never delivered to an agency: agents observe the world's journal.
+    pub fn record_presentation(&mut self, issuer: &str, shown: Presentation) -> Result<Event> {
+        self.ownership.authorise(family::ACKNOWLEDGMENT, Authority::Write, issuer, None)?;
+        if shown.event_type.is_empty() || shown.visibility.is_empty() {
+            return Err(NexusError::new(ErrorCode::InvalidSchema, "a presentation event names its schema and its visibility"));
+        }
+        let last = self.presentation_journal.frontier().tick;
+        if shown.tick > self.coordinator.tick() || shown.tick < last {
+            return Err(NexusError::new(
+                ErrorCode::PreconditionFailed,
+                format!("a presentation is recorded at a committed tick, from {last} (the journal's last) to {} (the coordinator's); {} is not", self.coordinator.tick(), shown.tick),
+            ));
+        }
+        if let Some(unknown) = shown.cause_event_ids.iter().find(|c| !self.coordinator_journal.contains(c) && !self.presentation_journal.contains(c)) {
+            return Err(NexusError::new(ErrorCode::UnknownReference, format!("cause {unknown} is not an event of the coordinator's or the presentation journal")));
+        }
+        Ok(self.presentation_journal.append(Event {
+            event_id: String::new(),
+            source: String::new(),
+            sequence: 0,
+            tick: shown.tick,
+            event_type: shown.event_type,
+            actor_id: None,
+            subject_ids: shown.subject_ids,
+            payload: shown.payload,
+            cause_event_ids: shown.cause_event_ids,
+            correlation_id: shown.correlation_id,
+            visibility: shown.visibility,
+            schema_version: 1,
+        }))
+    }
+
+    /// The journal the composition keeps under `scope`, or `UnknownReference`: the world's, the decision and the
+    /// narrative journals are their owners'.
+    fn own_journal(&self, scope: &str) -> Result<&Journal> {
+        match scope {
+            journal::COORDINATOR => Ok(&self.coordinator_journal),
+            journal::PRESENTATION => Ok(&self.presentation_journal),
+            other => Err(NexusError::new(ErrorCode::UnknownReference, format!("the composition keeps the coordinator and the presentation journals, not {other:?}"))),
+        }
     }
 
     /// Maps an exact logical-tick `deadline` into a provider's `tick_unit` (NEXUS §11).
@@ -317,7 +481,18 @@ impl Composition {
         let before = self.ownership.owner(family::DECISIONS, Authority::Execution, Some(actor)).map(str::to_string);
         self.ownership.transfer(family::DECISIONS, Authority::Execution, Some(actor), &req.to_executor)?;
         match agency.hand_off(&req) {
-            Ok(r) => Ok(r),
+            Ok(r) => {
+                let said = Value::map([
+                    ("actor_id", req.actor_id.as_str().into()),
+                    ("operation_id", req.operation_id.as_str().into()),
+                    ("from_executor", req.from_executor.as_str().into()),
+                    ("to_executor", req.to_executor.as_str().into()),
+                    ("revoked_epoch", (req.revoked_epoch as i64).into()),
+                    ("granted_epoch", (req.granted_epoch as i64).into()),
+                ]);
+                self.journal(self.coordinator.tick(), event::AUTHORITY_TRANSFERRED, &req.operation_id, Vec::new(), said);
+                Ok(r)
+            }
             Err(e) => {
                 // Put the authority back as it was (NEXUS §13: a failed transfer changes nothing).
                 match before {
@@ -366,8 +541,8 @@ impl Composition {
     /// The payload is the composition's coordination state: the world cursor (the events delivered at B4 so far),
     /// the narrative requests outstanding at the world with their operation ids, the final receipts owed to the
     /// agency, the transaction counter with the coordinator's record (tick, barrier, transaction decisions), and
-    /// the authority map as registered (decision controllers included, AUTH-005). Its engine version is this
-    /// crate's. A host adds it to its
+    /// the authority map as registered (decision controllers included, AUTH-005), and the coordinator's and the
+    /// presentation journal as kept (NEXUS §10). Its engine version is this crate's. A host adds it to its
     /// [`CoordinatedCheckpoint`](crate::CoordinatedCheckpoint) beside the engines' components.
     pub fn checkpoint(&self) -> Value {
         let payload = Value::map([
@@ -387,6 +562,11 @@ impl Composition {
             ("pending_outcomes", Value::List(self.pending_outcomes.iter().map(|op| op.as_str().into()).collect())),
             ("coordinator", self.coordinator.to_value()),
             ("ownership", self.ownership.to_value()),
+            (
+                "journals",
+                Value::map([(journal::COORDINATOR, self.coordinator_journal.to_value()), (journal::PRESENTATION, self.presentation_journal.to_value())]),
+            ),
+            ("journaled_suspended", Value::List(self.journaled_suspended.iter().map(|s| s.as_str().into()).collect())),
         ]);
         ComponentCheckpoint {
             instance_id: self.coordinator.session_id.clone(),
@@ -452,6 +632,20 @@ impl Composition {
         let ownership = OwnershipMap::from_value(req(p, "ownership")?)?;
         let mut coordinator = self.coordinator.clone();
         coordinator.restore(req(p, "coordinator")?)?;
+        // The journals as kept. A checkpoint written before the composition kept them has none: they start empty.
+        let mut coordinator_journal = self.coordinator_journal.clone();
+        let mut presentation_journal = self.presentation_journal.clone();
+        if let Some(journals) = p.get("journals").filter(|j| **j != Value::Null) {
+            coordinator_journal.restore(req(journals, journal::COORDINATOR)?)?;
+            presentation_journal.restore(req(journals, journal::PRESENTATION)?)?;
+        }
+        let journaled_suspended: BTreeSet<String> = match p.get("journaled_suspended") {
+            Some(Value::List(_)) => str_list(p, "journaled_suspended")?.into_iter().collect(),
+            _ => coordinator.suspended_scopes().map(str::to_string).collect(),
+        };
+        self.coordinator_journal = coordinator_journal;
+        self.presentation_journal = presentation_journal;
+        self.journaled_suspended = journaled_suspended;
         self.world_cursor = world_cursor;
         self.tx_counter = tx_counter;
         self.outstanding_requests = outstanding_requests;
@@ -792,7 +986,37 @@ impl Composition {
         Ok(Ok(reports))
     }
 
+    /// One tick through the barriers, with the failure of a tick that began recorded in the coordinator's journal: a
+    /// transaction recorded aborted is `tick_aborted`, one the world committed before the failure is
+    /// `tick_interrupted`, each with the code and the barrier it stopped at. A target the clock did not authorize
+    /// began no tick and leaves no record.
     fn step_tick_inner<W>(
+        &mut self,
+        clock_caller: Option<&str>,
+        world: &mut W,
+        agency: Option<&mut dyn DecisionCollector>,
+        narrative: Option<&mut dyn NarrativeRunner>,
+        observer: &Observer,
+        target_tick: Tick,
+        budget: usize,
+    ) -> Result<(TickReport, Vec<Intent>, Vec<RecordedNarrativeInput>)>
+    where
+        W: Provider + Advance,
+    {
+        let tx_before = self.tx_counter;
+        let result = self.run_barriers(clock_caller, world, agency, narrative, observer, target_tick, budget);
+        if let Err(e) = &result {
+            if self.tx_counter != tx_before {
+                let tx_id = format!("{}:tx:{}", self.coordinator.session_id, self.tx_counter);
+                let event_type = if self.coordinator.tx_decision(&tx_id) == Some(TxDecision::Committed) { event::TICK_INTERRUPTED } else { event::TICK_ABORTED };
+                let said = Value::map([("tx_id", tx_id.as_str().into()), ("code", e.code.as_str().into()), ("barrier", (self.coordinator.barrier() as u8 as i64).into())]);
+                self.journal(target_tick, event_type, &tx_id, Vec::new(), said);
+            }
+        }
+        result
+    }
+
+    fn run_barriers<W>(
         &mut self,
         clock_caller: Option<&str>,
         world: &mut W,
@@ -819,16 +1043,29 @@ impl Composition {
         // B1
         self.coordinator.advance_barrier(Barrier::B1WorldPreDecision)?;
 
-        // Determine whether each optional part is active this tick (suspension, PartSchedule, and host wakes).
+        // What the host did to the scopes since the last tick is recorded before anything is decided by it.
+        self.journal_host_scopes(target_tick, &tx_id);
+
+        // Determine whether each optional part is active this tick (suspension, PartSchedule, and host wakes). A wake
+        // for an agency whose scope is suspended waits with its inputs: it takes effect at the first tick the agency
+        // takes part in.
         let agency_suspended = self.agency_suspended();
-        let agency_woken = self.pending_wakes.remove(&ScheduledPart::Agency).is_some();
+        let agency_wake = if agency_suspended { None } else { self.pending_wakes.remove(&ScheduledPart::Agency) };
+        let agency_woken = agency_wake.is_some();
         let agency_due = agency_woken
             || self.agency_schedule.as_ref().map_or(true, |s| s.is_due_in_range(prev_tick, target_tick, self.agency_tick_unit));
         let agency_active = !agency_suspended && agency_due;
 
-        let narrative_woken = self.pending_wakes.remove(&ScheduledPart::Narrative).is_some();
+        let narrative_wake = self.pending_wakes.remove(&ScheduledPart::Narrative);
+        let narrative_woken = narrative_wake.is_some();
         let narrative_due = narrative_woken
             || self.narrative_schedule.as_ref().map_or(true, |s| s.is_due_in_range(prev_tick, target_tick, self.narrative_tick_unit));
+        for (part, reasons) in [(ScheduledPart::Agency, agency_wake), (ScheduledPart::Narrative, narrative_wake)] {
+            if let Some(reasons) = reasons {
+                let said = Value::map([("part", part.as_str().into()), ("reasons", Value::List(reasons.iter().map(|r| r.as_str().into()).collect()))]);
+                self.journal(target_tick, event::PART_WOKEN, &tx_id, Vec::new(), said);
+            }
+        }
 
         // B2: collect decisions against immutable world view
         self.coordinator.advance_barrier(Barrier::B2DecisionCollect)?;
@@ -916,10 +1153,21 @@ impl Composition {
             }
             Ok(f) => {
                 self.coordinator.record_tx_decision(&tx_id, TxDecision::Committed);
+                let said = Value::map([
+                    ("tx_id", tx_id.as_str().into()),
+                    ("frontier_revision", f.revision.0.as_str().into()),
+                    ("frontier_cursor", (f.cursor as i64).into()),
+                    ("frontier_tick", f.tick.into()),
+                ]);
+                self.journal(target_tick, event::TICK_COMMITTED, &tx_id, Vec::new(), said);
                 if let Some(ag) = agency.as_deref_mut().filter(|_| agency_active) {
                     ag.commit_decisions(&tx_id)?;
                     for r in &submitted_receipts {
                         ag.apply_outcome(r)?;
+                        // A receipt that is already terminal is the intent's final one, delivered here.
+                        if r.status.is_terminal() {
+                            self.journal_receipt(target_tick, r);
+                        }
                     }
                 }
                 // A receipt that is not terminal is progress, not the outcome (NEXUS §9): a world that resolves
@@ -986,13 +1234,17 @@ impl Composition {
                     }
                     Err(e) => {
                         said.insert("error".into(), e.code.as_str().into());
-                        if let Some(scope) = self.agency_scope.clone() {
-                            self.coordinator.suspend_scope(&scope);
-                        }
                     }
                 }
                 said.insert("resynchronized".into(), resynchronized.into());
-                (Vec::new(), Some(Value::Map(said)))
+                let said = Value::Map(said);
+                self.journal(target_tick, event::HISTORY_GAP, &tx_id, Vec::new(), said.clone());
+                // An agency that could not rebuild is suspended, its cursor at the gap.
+                if let (Some(code), Some(scope)) = (said.get("error").and_then(Value::as_str), self.agency_scope.clone()) {
+                    self.coordinator.suspend_scope(&scope);
+                    self.journal_scope(target_tick, &tx_id, &scope, true, code);
+                }
+                (Vec::new(), Some(said))
             }
             Err(e) => return Err(e),
         };
@@ -1013,6 +1265,7 @@ impl Composition {
                 match ag.apply_outcome(&r) {
                     Ok(()) => {
                         self.coordinator.complete_in_flight(&r.operation_id);
+                        self.journal_receipt(target_tick, &r);
                         final_receipts.push(r);
                     }
                     Err(e) => {
@@ -1048,7 +1301,9 @@ impl Composition {
                             Ok(_) => {
                                 narrative_inputs.push(RecordedNarrativeInput { operation_id: input_op_id, input_type: INPUT_RECORD_TASK_RESULT.into(), payload });
                                 self.coordinator.complete_in_flight(&operation_id);
-                                delivered.push(Value::map([("request_id", request_id.as_str().into()), ("operation_id", operation_id.as_str().into()), ("status", r.status.as_str().into())]));
+                                let answered = Value::map([("request_id", request_id.as_str().into()), ("operation_id", operation_id.as_str().into()), ("status", r.status.as_str().into())]);
+                                self.journal(target_tick, event::REQUEST_ANSWERED, &operation_id, r.event_refs.clone(), answered.clone());
+                                delivered.push(answered);
                             }
                             Err(e) => {
                                 still_open.push((request_id, operation_id, tick));
@@ -1086,11 +1341,13 @@ impl Composition {
         // A gap in the world's event stream suspends the narrative (NEXUS §10, §20: "Suspend dependent scopes when
         // providers fail. Continue independent scopes"; I-15). The narrative keeps being asked at B5, since its next
         // epoch is how it resynchronizes when the world supplies the missing event; an epoch without a gap resumes it.
-        if let (Some(scope), Some(epoch)) = (self.narrative_scope.as_deref(), narrative_epoch.as_ref()) {
+        if let (Some(scope), Some(epoch)) = (self.narrative_scope.clone(), narrative_epoch.as_ref()) {
             if Self::history_gap(epoch) {
-                self.coordinator.suspend_scope(scope);
-            } else if self.coordinator.is_scope_suspended(scope) {
-                self.coordinator.resume_scope(scope);
+                self.coordinator.suspend_scope(&scope);
+                self.journal_scope(target_tick, &tx_id, &scope, true, ErrorCode::HistoryGap.as_str());
+            } else if self.coordinator.is_scope_suspended(&scope) {
+                self.coordinator.resume_scope(&scope);
+                self.journal_scope(target_tick, &tx_id, &scope, false, "epoch without a gap");
             }
         }
         let narrative_suspended = self.narrative_scope.as_deref().map_or(false, |s| self.coordinator.is_scope_suspended(s));
@@ -1134,14 +1391,15 @@ impl Composition {
                             narrative_inputs.push(RecordedNarrativeInput { operation_id: input_op_id, input_type: INPUT_RECORD_TASK_RESULT.into(), payload });
                         }
                     }
-                    routed.push(Value::map([
+                    let entry = Value::map([
                         ("request_id", request_id.as_str().into()),
                         ("operation_id", operation_id.as_str().into()),
                         ("index", (index as i64).into()),
                         ("outcome", e.code.as_str().into()),
                         ("status", "failed".into()),
                         ("message", e.message.as_str().into()),
-                    ]));
+                    ]);
+                    self.route(target_tick, &mut routed, entry);
                     continue;
                 }
             };
@@ -1160,7 +1418,8 @@ impl Composition {
                 None
             };
             if let Some(e) = unroutable {
-                routed.push(Self::fail_request(narrative.as_deref_mut(), &mut narrative_inputs, &request_id, &operation_id, &e)?);
+                let entry = Self::fail_request(narrative.as_deref_mut(), &mut narrative_inputs, &request_id, &operation_id, &e)?;
+                self.route(target_tick, &mut routed, entry);
                 continue;
             }
             // NEXUS §11: reject lossy tick_unit mappings for deadlines that require exact time.
@@ -1220,7 +1479,7 @@ impl Composition {
                     if let (Some(st), Value::Map(m)) = (status, &mut entry) {
                         m.insert("status".into(), st.into());
                     }
-                    routed.push(entry);
+                    self.route(target_tick, &mut routed, entry);
                     continue;
                 }
             }
@@ -1246,12 +1505,13 @@ impl Composition {
                 // The in-flight limit (I-20): the request is held over, not failed. The narrative keeps it and it is
                 // routed at the next permitted boundary (NEXUS §11).
                 Err(e) => {
-                    routed.push(Value::map([
+                    let entry = Value::map([
                         ("request_id", request_id.as_str().into()),
                         ("operation_id", operation_id.as_str().into()),
                         ("outcome", "deferred".into()),
                         ("reason", e.code.as_str().into()),
-                    ]));
+                    ]);
+                    self.route(target_tick, &mut routed, entry);
                     Ok(None)
                 }
                 Ok(()) => world.submit(&intent).map(Some),
@@ -1264,7 +1524,8 @@ impl Composition {
                         self.coordinator.complete_in_flight(&operation_id);
                     }
                     self.outstanding_requests.push((request_id.clone(), operation_id.clone(), target_tick));
-                    routed.push(routed_entry(rec.status.as_str()));
+                    let entry = routed_entry(rec.status.as_str());
+                    self.route(target_tick, &mut routed, entry);
                 }
                 Err(e) => {
                     self.coordinator.complete_in_flight(&operation_id);
@@ -1286,7 +1547,7 @@ impl Composition {
                     if let Value::Map(m) = &mut entry {
                         m.insert("status".into(), "failed".into());
                     }
-                    routed.push(entry);
+                    self.route(target_tick, &mut routed, entry);
                 }
             }
         }
@@ -1337,4 +1598,28 @@ fn first_diff_receipt(expected: &[Receipt], actual: &[Receipt]) -> Option<String
         }
     }
     None
+}
+
+/// The composition is the provider of the two journals it keeps (NEXUS §10): the coordinator's and the presentation
+/// journal are read through the contract like any other, by the cursor contract and under the observer's policies.
+/// It answers for no other journal, takes no intent and has no projection.
+impl Provider for Composition {
+    fn describe(&self) -> ServiceDescriptor {
+        let mut d = ServiceDescriptor::new(&self.coordinator.session_id, ENGINE_TYPE, env!("CARGO_PKG_VERSION"));
+        d.schemas = event::ALL.iter().map(|(event_type, _)| event_type.to_string()).collect();
+        d.capabilities.insert(cap::HISTORY_READ.into());
+        d
+    }
+
+    fn get_frontier(&self, scope: &str) -> Result<Frontier> {
+        self.own_journal(scope).map(Journal::frontier)
+    }
+
+    fn query_at(&self, _frontier: Option<&Frontier>, _query: &Value, _observer: &Observer) -> Result<ProjectionPage> {
+        Err(NexusError::new(ErrorCode::Unsupported, "the coordinator has no projection: its records are its journal"))
+    }
+
+    fn read_events(&self, scope: &str, after: Cursor, through: Option<Cursor>, filter: &EventFilter, observer: &Observer, limit: usize) -> Result<EventPage> {
+        self.own_journal(scope)?.read(after, through, filter, observer, limit)
+    }
 }

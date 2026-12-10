@@ -11,6 +11,61 @@ use std::collections::{BTreeMap, BTreeSet};
 /// The `engine_type` of the coordinator's own component in a coordinated checkpoint (spec 18).
 pub const ENGINE_TYPE: &str = "nexus:coordinator";
 
+/// The event types of the coordinator's journal (NEXUS §10; `journal::COORDINATOR`): the coordinator's own records,
+/// named here once and published as schemas by [`coordinator_vocabulary`](crate::vocabulary::coordinator_vocabulary).
+pub mod event {
+    /// The world committed the tick and the transaction is recorded committed: `tx_id`, `frontier_revision`,
+    /// `frontier_cursor`, `frontier_tick`.
+    pub const TICK_COMMITTED: &str = "coordinator.tick_committed";
+    /// A tick failed before the world committed and the transaction is recorded aborted: `tx_id`, `code`, `barrier`
+    /// (the barrier it failed at, 0 to 7).
+    pub const TICK_ABORTED: &str = "coordinator.tick_aborted";
+    /// A tick failed after the world committed: the transaction stands committed, and the barriers from `barrier` on
+    /// did not complete: `tx_id`, `code`, `barrier`.
+    pub const TICK_INTERRUPTED: &str = "coordinator.tick_interrupted";
+    /// The final receipt of an intent was delivered to the agency at B4: `operation_id`, `status`, `code`.
+    pub const RECEIPT_DELIVERED: &str = "coordinator.receipt_delivered";
+    /// A narrative request was routed, refused, deferred or found unroutable at B6: `request_id`, `operation_id`,
+    /// `outcome`, and where it is over `status`, with `reason`, `message` or `index` where the report has them.
+    pub const REQUEST_ROUTED: &str = "coordinator.request_routed";
+    /// The world's outcome of a routed request was returned to the narrative at B4: `request_id`, `operation_id`,
+    /// `status`.
+    pub const REQUEST_ANSWERED: &str = "coordinator.request_answered";
+    /// A scope was suspended: `scope`, `reason` (`host`, or the code that suspended it).
+    pub const SCOPE_SUSPENDED: &str = "coordinator.scope_suspended";
+    /// A scope was resumed: `scope`, `reason`.
+    pub const SCOPE_RESUMED: &str = "coordinator.scope_resumed";
+    /// A wake took effect: the part was run at this tick whatever its interval: `part`, `reasons`.
+    pub const PART_WOKEN: &str = "coordinator.part_woken";
+    /// A gap in the world's journal was found at B4: `code`, `message`, `cursor`, `frontier_cursor`, `frontier_tick`,
+    /// `resynchronized`, and `error` or `waiting` when it was not.
+    pub const HISTORY_GAP: &str = "coordinator.history_gap";
+    /// An actor's activity changed hands between ticks: `actor_id`, `operation_id`, `from_executor`, `to_executor`,
+    /// `revoked_epoch`, `granted_epoch`.
+    pub const AUTHORITY_TRANSFERRED: &str = "coordinator.authority_transferred";
+
+    /// Every event type of the coordinator's journal with its payload fields, as `(type, [(field, field type)])`.
+    pub const ALL: [(&str, &[(&str, &str)]); 11] = [
+        (TICK_COMMITTED, &[("tx_id", "string"), ("frontier_revision", "string"), ("frontier_cursor", "int"), ("frontier_tick", "int")]),
+        (TICK_ABORTED, &[("tx_id", "string"), ("code", "string"), ("barrier", "int")]),
+        (TICK_INTERRUPTED, &[("tx_id", "string"), ("code", "string"), ("barrier", "int")]),
+        (RECEIPT_DELIVERED, &[("operation_id", "string"), ("status", "string"), ("code", "string")]),
+        (REQUEST_ROUTED, &[("request_id", "string"), ("operation_id", "string"), ("outcome", "string"), ("status", "string"), ("reason", "string"), ("message", "string"), ("index", "int")]),
+        (REQUEST_ANSWERED, &[("request_id", "string"), ("operation_id", "string"), ("status", "string")]),
+        (SCOPE_SUSPENDED, &[("scope", "string"), ("reason", "string")]),
+        (SCOPE_RESUMED, &[("scope", "string"), ("reason", "string")]),
+        (PART_WOKEN, &[("part", "string"), ("reasons", "list")]),
+        (
+            HISTORY_GAP,
+            &[("code", "string"), ("message", "string"), ("cursor", "int"), ("frontier_cursor", "int"), ("frontier_tick", "int"), ("resynchronized", "bool"), ("error", "string"), ("waiting", "bool")],
+        ),
+        (
+            AUTHORITY_TRANSFERRED,
+            &[("actor_id", "entity"), ("operation_id", "string"), ("from_executor", "string"), ("to_executor", "string"), ("revoked_epoch", "int"), ("granted_epoch", "int")],
+        ),
+    ];
+}
+
 fn invalid(message: impl Into<String>) -> NexusError {
     NexusError::new(ErrorCode::InvalidSchema, message)
 }
@@ -208,6 +263,11 @@ impl Coordinator {
 
     pub fn is_scope_suspended(&self, scope: &str) -> bool {
         self.suspended_scopes.contains(scope)
+    }
+
+    /// Every scope held suspended, in name order.
+    pub fn suspended_scopes(&self) -> impl Iterator<Item = &str> {
+        self.suspended_scopes.iter().map(String::as_str)
     }
 
     /// The coordinator's state for a checkpoint (spec 18): the tick, the barrier it stopped at, the durable

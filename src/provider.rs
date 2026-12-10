@@ -14,6 +14,11 @@ pub const PUBLIC_POLICY: &str = "public";
 /// event leaves it; a consumer holding several actors' scopes applies the same rule per actor (I-06).
 pub const WITNESSED: &str = "witnessed";
 
+/// The observer policy of the privileged inspection channel (NEXUS §17: "Separate privileged inspection channels
+/// from player channels"; §20: diagnostics). The coordinator's journal is written under it: an observer reads it
+/// only when unrestricted or when it holds this policy.
+pub const INSPECTION: &str = "inspection";
+
 /// The journals NEXUS §10 keeps apart: world, decision, narrative, presentation and coordinator. A provider keeps
 /// one or more and refuses another with `UnknownReference` (the `scope` of `read_events`).
 pub mod journal {
@@ -23,9 +28,11 @@ pub mod journal {
     pub const DECISION: &str = "decision";
     /// The narrative's own record: the narrative's provider.
     pub const NARRATIVE: &str = "narrative";
-    /// What the audience was shown: the host's.
+    /// What the audience was shown: the host's to write (`Composition::record_presentation`); the composition keeps
+    /// it and serves it (`Composition` is its `Provider`).
     pub const PRESENTATION: &str = "presentation";
-    /// The coordinator's records.
+    /// The coordinator's records (transaction decisions, routing, receipts delivered, suspensions, hand-overs): the
+    /// composition keeps it and serves it (`Composition` is its `Provider`).
     pub const COORDINATOR: &str = "coordinator";
 }
 
@@ -288,6 +295,133 @@ pub struct EventPage {
     /// Cursor to resume from; advances past invisible events too.
     pub next_cursor: Cursor,
     pub frontier: Frontier,
+}
+
+/// An append-only journal kept by one authority (NEXUS §10): sequences are assigned at commitment, an event is never
+/// rewritten, and reads follow the cursor contract of [`Provider::read_events`]. It keeps a bounded history (NEXUS
+/// §20: "Configure maximum ... retained history"): the oldest events beyond the retention are dropped, and a reader
+/// whose cursor is behind what is kept is answered `HistoryGap`, never a page with a hole in it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Journal {
+    source: String,
+    scope: String,
+    /// The sequence of the last event committed: the journal's head cursor.
+    head: Cursor,
+    /// The tick of the last event committed.
+    tick: Tick,
+    events: std::collections::VecDeque<Event>,
+    retention: usize,
+}
+
+impl Journal {
+    /// The journal `scope` ([`journal`]) of the authority `source`, keeping every event until a retention is set.
+    pub fn new(source: &str, scope: &str) -> Self {
+        Journal { source: source.into(), scope: scope.into(), head: 0, tick: 0, events: Default::default(), retention: usize::MAX }
+    }
+
+    /// Keeps at most the last `events` events from now on. At least one is kept.
+    pub fn set_retention(&mut self, events: usize) -> Result<()> {
+        if events == 0 {
+            return Err(NexusError::new(ErrorCode::InvalidSchema, "a journal keeps at least one event"));
+        }
+        self.retention = events;
+        self.trim();
+        Ok(())
+    }
+
+    fn trim(&mut self) {
+        while self.events.len() > self.retention {
+            self.events.pop_front();
+        }
+    }
+
+    /// The cursor before the oldest event kept: a read from before it is `HistoryGap`.
+    pub fn retained_from(&self) -> Cursor {
+        self.head - self.events.len() as Cursor
+    }
+
+    /// Whether the journal still keeps the event `event_id`.
+    pub fn contains(&self, event_id: &str) -> bool {
+        self.events.iter().any(|e| e.event_id == event_id)
+    }
+
+    /// Commits `event`: its `source`, `sequence` and `event_id` (`<source>:<scope>:<sequence>`) are the journal's to
+    /// assign, whatever it came with. Returns the event as committed.
+    pub fn append(&mut self, mut event: Event) -> Event {
+        self.head += 1;
+        self.tick = event.tick;
+        event.source = self.source.clone();
+        event.sequence = self.head;
+        event.event_id = format!("{}:{}:{}", self.source, self.scope, self.head);
+        self.events.push_back(event.clone());
+        self.trim();
+        event
+    }
+
+    pub fn frontier(&self) -> Frontier {
+        Frontier { revision: crate::id::Revision(format!("{}:{}:{}", self.source, self.scope, self.head)), cursor: self.head, tick: self.tick }
+    }
+
+    /// A page of the journal, as [`Provider::read_events`] defines it: `StaleCursor` beyond the head, `HistoryGap`
+    /// from before what is kept; the range examined is bounded by `through` and `limit`, and `next_cursor` passes what
+    /// the filter and the observer leave out (I-16).
+    pub fn read(&self, after: Cursor, through: Option<Cursor>, filter: &EventFilter, observer: &Observer, limit: usize) -> Result<EventPage> {
+        let through = through.unwrap_or(self.head);
+        if after > self.head || through > self.head {
+            return Err(NexusError::new(ErrorCode::StaleCursor, format!("cursor beyond the head {} of the {} journal", self.head, self.scope)));
+        }
+        if after < self.retained_from() && after < through {
+            return Err(NexusError::new(
+                ErrorCode::HistoryGap,
+                format!("the {} journal is kept from cursor {}; {after} is before it", self.scope, self.retained_from()),
+            )
+            .with_details(Value::map([("retained_from", (self.retained_from() as i64).into()), ("head", (self.head as i64).into())])));
+        }
+        let mut events = Vec::new();
+        let mut next_cursor = after;
+        for e in self.events.iter().filter(|e| e.sequence > after && e.sequence <= through).take(limit) {
+            next_cursor = e.sequence;
+            if event_readable(e, observer) && filter.matches(e) {
+                events.push(e.clone());
+            }
+        }
+        Ok(EventPage { events, next_cursor, frontier: self.frontier() })
+    }
+
+    /// The journal's state for a checkpoint (NEXUS §18): its head, its tick and the events it keeps.
+    pub fn to_value(&self) -> Value {
+        Value::map([
+            ("head", (self.head as i64).into()),
+            ("tick", self.tick.into()),
+            ("events", Value::List(self.events.iter().map(Event::to_value).collect())),
+        ])
+    }
+
+    /// Restores what [`to_value`](Self::to_value) wrote into this journal, whose source, scope and retention stay.
+    /// Everything is read before anything is changed; events that are not this journal's own consecutive tail are
+    /// refused.
+    pub fn restore(&mut self, state: &Value) -> Result<()> {
+        let bad = |m: &str| NexusError::new(ErrorCode::InvalidSchema, format!("{} journal checkpoint: {m}", self.scope));
+        let head = u64::try_from(crate::message::req_int(state, "head")?).map_err(|_| bad("head must not be negative"))?;
+        let tick = crate::message::req_int(state, "tick")?;
+        let list = crate::message::req(state, "events")?.as_list().ok_or_else(|| bad("events must be a list"))?;
+        let events = list.iter().map(Event::from_value).collect::<Result<std::collections::VecDeque<_>>>()?;
+        if events.len() as u64 > head {
+            return Err(bad("more events than its head"));
+        }
+        let first = head - events.len() as u64;
+        for (i, e) in events.iter().enumerate() {
+            let sequence = first + i as u64 + 1;
+            if e.sequence != sequence || e.source != self.source || e.event_id != format!("{}:{}:{sequence}", self.source, self.scope) {
+                return Err(bad(&format!("event {} is not this journal's event {sequence}", e.event_id)));
+            }
+        }
+        self.head = head;
+        self.tick = tick;
+        self.events = events;
+        self.trim();
+        Ok(())
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
