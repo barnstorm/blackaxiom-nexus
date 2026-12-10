@@ -1883,3 +1883,44 @@ fn tx_counter_leaves_no_gap_for_a_refused_target_and_overshoot_is_detected() {
     assert_eq!(world.cancelled.len(), 2, "queued intents must be cancelled on overshoot");
 }
 
+
+/// The operations the coordinator's record holds in flight (NEXUS 18, 20).
+fn in_flight(comp: &Composition) -> Vec<String> {
+    comp.checkpoint()
+        .get("payload")
+        .and_then(|p| p.get("coordinator"))
+        .and_then(|c| c.get("in_flight"))
+        .and_then(Value::as_list)
+        .map(|l| l.iter().filter_map(|o| o.as_str().map(str::to_string)).collect())
+        .unwrap_or_default()
+}
+
+#[test]
+fn an_intent_the_world_keeps_after_a_refused_cancel_is_owed_its_final_receipt() {
+    // NEXUS 20: "Preserve mandatory receipts and committed outcomes." NEXUS 12.2: "Translate actual committed outcomes
+    // into A-Life outcomes." A tick aborts at B3 and the world does not cancel (`UNSUPPORTED`): it keeps the intent it
+    // queued and commits it at its next advance. That committed outcome is owed to the agency like any other: it is
+    // delivered at the B4 that follows the commit, once, and the operation then leaves the in-flight set (I-20: an
+    // operation that never leaves it would close the limit for good).
+    let slots = Slots { clock: "host:clock".into(), world: Some("ext:world".into()), agency: Some("agency:1".into()), ..Slots::default() };
+    let obs = Observer::unrestricted("coord");
+    let mut world = ExternalWorld::new("ext:world");
+    world.queue_then_complete = true;
+    world.supports_cancel = false;
+    world.fail_submit_at = Some(2);
+    let mut comp = Composition::new("sess:kept", &slots, &[&world]).unwrap();
+    let mut agency = FailingAgency::new(None);
+    comp.step_tick(&mut world, Some(&mut agency), None, &obs, 1, 100).unwrap_err();
+    assert_eq!(world.status("op:1:0").unwrap().status, Status::Queued, "the world kept the intent");
+    assert_eq!(in_flight(&comp), vec!["op:1:0".to_string()], "and it is in flight");
+
+    // Tick 2: the world's advance commits the kept intent; its final receipt reaches the agency at this B4.
+    let rep = comp.step_tick(&mut world, Some(&mut agency), None, &obs, 2, 100).unwrap();
+    assert_eq!(world.status("op:1:0").unwrap().status, Status::Completed);
+    assert!(rep.final_receipts.iter().any(|r| r.operation_id == "op:1:0" && r.status == Status::Completed), "the committed outcome is delivered: {:?}", rep.final_receipts);
+    assert_eq!(agency.outcomes.iter().filter(|(op, st)| op == "op:1:0" && *st == Status::Completed).count(), 1, "once: {:?}", agency.outcomes);
+    assert!(!in_flight(&comp).contains(&"op:1:0".to_string()), "and the operation left the in-flight set: {:?}", in_flight(&comp));
+    // Tick 3: nothing of it is delivered again.
+    comp.step_tick(&mut world, Some(&mut agency), None, &obs, 3, 100).unwrap();
+    assert_eq!(agency.outcomes.iter().filter(|(op, _)| op == "op:1:0").count(), 1, "{:?}", agency.outcomes);
+}
