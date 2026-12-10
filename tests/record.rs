@@ -161,6 +161,9 @@ struct HostAgency {
     calls: usize,
     observed: Vec<String>,
     outcomes: Vec<String>,
+    /// Declare a scoped observer (`DecisionCollector::observer`) reading for these individuals, one more policy for
+    /// every call taken so far: an agency whose scope grows as it runs.
+    declares_for: Option<Vec<String>>,
 }
 
 impl HostAgency {
@@ -171,6 +174,7 @@ impl HostAgency {
             calls: 0,
             observed: Vec::new(),
             outcomes: Vec::new(),
+            declares_for: None,
         }
     }
 }
@@ -222,6 +226,13 @@ impl DecisionCollector for HostAgency {
         } else {
             Ok(InterventionDecision::Accept)
         }
+    }
+
+    fn observer(&self) -> Option<Observer> {
+        let subjects = self.declares_for.clone()?;
+        let policies: Vec<String> = (0..self.calls).map(|n| format!("example:policy:{n}")).collect();
+        let held: Vec<&str> = policies.iter().map(String::as_str).collect();
+        Some(Observer::scoped("agency:1", &held).reading_for(subjects))
     }
 }
 
@@ -633,6 +644,32 @@ fn i18_a_recording_begun_in_the_middle_of_a_run_replays_from_where_it_began() {
     // From the world's beginning instead, the replay does not start.
     let d = Composition::replay(&record, &slots(), &mut BranchableWorld::new("world:1"), None, &versions(), &Value::Null).unwrap().expect_err("not where the record began");
     assert_eq!((d.report.tick, d.report.component.as_str()), (3, "world"));
+}
+
+#[test]
+fn sys01_the_observer_an_agency_declares_is_kept_with_each_step_and_a_replay_from_the_record_reads_under_it() {
+    // NEXUS 8, I-06; NEXUS 19: "Record accepted inputs, provider observations ...". The observer an agency declares
+    // (`DecisionCollector::observer`) changes as it runs; it is kept with each recorded step, so a replay whose
+    // agency answers from the record reads under the same observer at every step and gives the run again.
+    let obs = Observer::unrestricted("coord");
+    let mut world = BranchableWorld::new("world:1");
+    let start = world.branch();
+    let mut comp = Composition::new("sess:decl", &slots(), &[&world]).unwrap();
+    let mut agency = HostAgency::new(&[], &[]);
+    agency.declares_for = Some(vec!["individual:dee".into()]);
+    let mut record = comp.begin_run(&world, versions(), Value::Null).unwrap();
+    let mut reports = Vec::new();
+    for tick in 1..=4 {
+        reports.push(comp.step_tick_recorded(None, &mut world, Some(&mut agency), None, &obs, tick, 100, &mut record).unwrap());
+    }
+    let kept: Vec<Observer> = steps(&record).iter().map(|s| Observer::from_value(s.scheduling.get("agency_observer").expect("kept with the step")).unwrap()).collect();
+    assert_eq!(kept.len(), 4);
+    assert!(kept.iter().all(|o| o.subjects.contains("individual:dee") && !o.unrestricted), "{kept:?}");
+    assert!(kept[0].policies.len() < kept[3].policies.len(), "the declared observer follows the agency: {kept:?}");
+    let mut branch = start.branch();
+    let replayed = Composition::replay(&record, &slots(), &mut branch, None, &versions(), &Value::Null).unwrap();
+    assert_eq!(replayed.map_err(|d| d.report), Ok(reports));
+    assert_eq!(branch, world);
 }
 
 /// An agency that decides by asking a decision provider (ORACLE, a game's planner) through

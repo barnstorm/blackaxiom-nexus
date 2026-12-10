@@ -2995,6 +2995,8 @@ struct WatchingAgency {
     observers: Vec<Observer>,
     read_at_b2: Vec<String>,
     shown: Vec<String>,
+    /// The observer the agency says it reads under (`DecisionCollector::observer`), if any.
+    declares: Option<Observer>,
 }
 
 impl DecisionCollector for WatchingAgency {
@@ -3016,6 +3018,9 @@ impl DecisionCollector for WatchingAgency {
     }
     fn apply_outcome(&mut self, _receipt: &Receipt) -> Result<()> {
         Ok(())
+    }
+    fn observer(&self) -> Option<Observer> {
+        self.declares.clone()
     }
 }
 
@@ -3086,4 +3091,59 @@ fn sys01_the_agency_reads_under_a_scoped_observer_and_an_event_no_agency_actor_m
     // The subjects travel with the observer as data; an observer reading for no one is written as before.
     assert_eq!(Observer::from_value(&given.to_value()).unwrap(), *given);
     assert!(Observer::scoped("p", &["public"]).to_value().get("subjects").is_none());
+}
+
+#[test]
+fn sys01_an_agency_reads_under_the_scoped_observer_it_declares_and_one_that_declares_an_unrestricted_one_is_refused() {
+    // NEXUS 8: "The coordinator shall not pass an unrestricted provider projection to a decision module"; I-06. An
+    // agency knows whom it reads for better than the coordinator does: the individuals it simulates and may promote,
+    // which no decision grant names yet, and the policies its actors were granted. It declares that observer
+    // (`DecisionCollector::observer`); the coordinator reads for it under it, adds the actors it decides for, and
+    // refuses one that is unrestricted: the step fails at B2 before anything is collected, sent or committed. A host
+    // that registers a decision observer (`set_decision_observer`) decides instead of the agency.
+    let slots = Slots { clock: "host:clock".into(), world: Some("ext:world".into()), agency: Some("agency:1".into()), ..Slots::default() };
+    let host = Observer::unrestricted("host");
+    let mut world = ExternalWorld::new("ext:world");
+    let mut comp = Composition::new("sess:decl", &slots, &[&world]).unwrap();
+    comp.register_decision_controller("actor:1", "agency:1").unwrap();
+    comp.register_decision_controller("actor:9", "host:1").unwrap();
+    seen_by(&mut world, "example:market_open", nexus::provider::PUBLIC_POLICY, &[]);
+    seen_by(&mut world, "example:alert", nexus::provider::WITNESSED, &["actor:1"]);
+    seen_by(&mut world, "example:brawl", nexus::provider::WITNESSED, &["individual:dee"]);
+    seen_by(&mut world, "example:whisper", nexus::provider::WITNESSED, &["actor:9"]);
+    seen_by(&mut world, "example:ledger", "example:treasury", &[]);
+    seen_by(&mut world, "example:secret", "example:council", &[]);
+    comp.set_world_cursor(0).unwrap();
+    let mut agency = WatchingAgency {
+        declares: Some(Observer::scoped("agency:1", &["example:treasury"]).reading_for(["individual:dee".to_string()])),
+        ..WatchingAgency::default()
+    };
+    comp.step_tick(&mut world, Some(&mut agency), None, &host, 1, 100).unwrap();
+    let given = &agency.observers[0];
+    assert!(!given.unrestricted && given.policies.contains("example:treasury"), "{given:?}");
+    assert!(given.subjects.contains("individual:dee") && given.subjects.contains("actor:1") && !given.subjects.contains("actor:9"), "the declared subjects and the agency's actors: {given:?}");
+    let seen = vec!["example:market_open", "example:alert", "example:brawl", "example:ledger"];
+    assert_eq!(agency.read_at_b2, seen, "at B2 the world answers the declared observer");
+    assert_eq!(agency.shown, seen, "at B4 the agency is shown what its declared observer may read: not the whisper, not the council's secret");
+
+    // An agency that declares an unrestricted observer is refused at B2: it is asked for nothing, the world is sent
+    // nothing and does not advance, the tick is not committed.
+    let tick = world.tick;
+    let sent = world.intents.len();
+    let asked = agency.observers.len();
+    agency.declares = Some(Observer::unrestricted("agency:1"));
+    let e = comp.step_tick(&mut world, Some(&mut agency), None, &host, 2, 100).unwrap_err();
+    assert_eq!(e.code, ErrorCode::NotAuthorised, "{e:?}");
+    assert_eq!((world.tick, world.intents.len(), agency.observers.len()), (tick, sent, asked), "nothing collected, sent or advanced");
+    assert_eq!(comp.coordinator.tx_decision("sess:decl:tx:2"), Some(TxDecision::Aborted), "the tick is not committed");
+    assert!(!comp.coordinator.tick_in_progress());
+
+    // The host's registration decides instead of the agency's declaration.
+    comp.set_decision_observer(Observer::scoped("agency:1", &["example:council"])).unwrap();
+    seen_by(&mut world, "example:secret", "example:council", &[]);
+    seen_by(&mut world, "example:ledger", "example:treasury", &[]);
+    comp.step_tick(&mut world, Some(&mut agency), None, &host, 2, 100).unwrap();
+    let given = agency.observers.last().unwrap();
+    assert!(given.policies.contains("example:council") && !given.policies.contains("example:treasury") && !given.unrestricted, "{given:?}");
+    assert_eq!(&agency.shown[4..], ["example:secret"], "the host's policies, not the agency's declared ones");
 }

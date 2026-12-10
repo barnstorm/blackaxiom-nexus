@@ -58,6 +58,16 @@ pub trait DecisionCollector {
     fn state_hash(&self) -> Option<String> {
         None
     }
+    /// The scoped observer the agency reads the world under (NEXUS 8: "Use an observer capability token for all scoped
+    /// reads"; I-06), where it knows better than the coordinator whom it reads for: the individuals it simulates and may
+    /// promote, which no decision grant names yet, and the policies its actors hold. The coordinator adds the actors
+    /// whose decision controller the agency is, uses it at B2, B4 and resynchronisation unless the host registered a
+    /// decision observer (`Composition::set_decision_observer`), and refuses an unrestricted one: the step fails at B2
+    /// with `NOT_AUTHORISED`. It is asked each tick, so it follows promotions and grants. The default declares none,
+    /// and the agency reads under its own id with no policy, for its actors.
+    fn observer(&self) -> Option<Observer> {
+        None
+    }
 }
 
 /// A collector borrowed mutably is a collector: what wraps one (a recorder, NEXUS §19) can wrap the `&mut dyn
@@ -86,6 +96,9 @@ impl<T: DecisionCollector + ?Sized> DecisionCollector for &mut T {
     }
     fn state_hash(&self) -> Option<String> {
         (**self).state_hash()
+    }
+    fn observer(&self) -> Option<Observer> {
+        (**self).observer()
     }
 }
 

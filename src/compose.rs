@@ -23,6 +23,10 @@ use std::collections::{BTreeMap, BTreeSet};
 /// did not commit, and the operation is withdrawn (NEXUS §8 `action.cancel`; [`WITHDRAW_REASON`]).
 const TICK_ABORTED: &str = WITHDRAW_REASON;
 
+/// The key under which a recorded step's scheduling keeps the observer the agency declared for it
+/// (`DecisionCollector::observer`), where it declared one.
+const AGENCY_OBSERVER: &str = "agency_observer";
+
 /// How many events each of the composition's own journals keeps unless the host sets another retention
 /// ([`Composition::set_journal_retention`]; NEXUS §20: "Configure maximum ... retained history").
 pub const JOURNAL_RETENTION: usize = 256;
@@ -561,19 +565,31 @@ impl Composition {
         Ok(())
     }
 
-    /// The observer the agency reads through this tick (NEXUS 8, I-06): the one the host registered, or the agency's
-    /// own id with no policy; reading for the actors whose decision controller is the agency (AUTH-005), so that what
-    /// one of them witnessed reaches it. Never unrestricted, whatever observer the host steps with.
-    fn agency_observer(&self) -> Observer {
+    /// The observer the agency reads through this tick (NEXUS 8, I-06): the one the host registered, else the one the
+    /// agency declares (`DecisionCollector::observer`, `declared`), else the agency's own id with no policy; reading
+    /// for the actors whose decision controller is the agency (AUTH-005), so that what one of them witnessed reaches
+    /// it. Never unrestricted, whatever observer the host steps with: an agency that declares an unrestricted one is
+    /// refused `NOT_AUTHORISED`.
+    fn agency_observer(&self, declared: Option<Observer>) -> Result<Observer> {
         let agency = self.agency_scope.as_deref().unwrap_or("agency");
-        let base = self.decision_observer.clone().unwrap_or_else(|| Observer::scoped(agency, &[]));
+        let base = match (&self.decision_observer, declared) {
+            (Some(registered), _) => registered.clone(),
+            (None, Some(d)) if d.unrestricted => {
+                return Err(NexusError::new(
+                    ErrorCode::NotAuthorised,
+                    format!("the agency declared an unrestricted observer ({}): a decision module reads through a scoped one (NEXUS 8, I-06)", d.id),
+                ))
+            }
+            (None, Some(d)) => d,
+            (None, None) => Observer::scoped(agency, &[]),
+        };
         let actors: Vec<String> = self
             .ownership
             .grants()
             .filter(|g| g.family == family::DECISIONS && g.authority == Authority::Decision && Some(g.owner.as_str()) == self.agency_scope.as_deref())
             .filter_map(|g| g.partition.clone())
             .collect();
-        base.reading_for(actors)
+        Ok(base.reading_for(actors))
     }
 
     /// Names an executor that carries out the agency's own actions (NEXUS 13: an abstract executor of the agency's),
@@ -1308,7 +1324,12 @@ impl Composition {
     where
         W: Provider + Advance + Checkpoint,
     {
-        let scheduling = self.scheduling();
+        let mut scheduling = self.scheduling();
+        // The observer the agency declares is kept with the step, so that a replay whose agency answers from the record
+        // declares the same one (and reads, and is shown, what the run's agency was).
+        if let (Some(declared), Value::Map(m)) = (agency.as_deref().and_then(|a| a.observer()), &mut scheduling) {
+            m.insert(AGENCY_OBSERVER.into(), declared.to_value());
+        }
         let (with_agency, with_narrative) = (agency.is_some(), narrative.is_some());
         let mut agency = agency.map(RecordedCollector::new);
         let mut narrative = narrative.map(RecordedNarrative::new);
@@ -1489,6 +1510,7 @@ impl Composition {
                 }
                 RunEntry::Step(step) => {
                     comp.apply_scheduling(&step.scheduling)?;
+                    agency.declared = step.scheduling.get(AGENCY_OBSERVER).map(Observer::from_value).transpose()?;
                     let mut trace = StepTrace::default();
                     let result = {
                         let ag: Option<&mut dyn DecisionCollector> = match (step.with_agency, parts.agency.as_mut()) {
@@ -1823,7 +1845,14 @@ impl Composition {
         // B2: collect decisions against immutable world view, read through the agency's own scoped observer, never the
         // host's (NEXUS 8: "The coordinator shall not pass an unrestricted provider projection to a decision module").
         self.coordinator.advance_barrier(Barrier::B2DecisionCollect)?;
-        let agency_observer = self.agency_observer();
+        let declared = agency.as_deref().filter(|_| agency_active).and_then(|a| a.observer());
+        let agency_observer = match self.agency_observer(declared) {
+            Ok(o) => o,
+            Err(e) => {
+                self.abort_tx(&tx_id, agency.as_deref_mut().filter(|_| agency_active));
+                return Err(e);
+            }
+        };
         let collected = match agency.as_deref_mut().filter(|_| agency_active) {
             Some(ag) => ag.collect_decisions(&tx_id, target_tick, world, &agency_observer, budget),
             None => Ok(Vec::new()),

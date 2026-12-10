@@ -554,6 +554,10 @@ impl<C: DecisionCollector> DecisionCollector for RecordedCollector<C> {
     fn state_hash(&self) -> Option<String> {
         self.inner.state_hash()
     }
+
+    fn observer(&self) -> Option<Observer> {
+        self.inner.observer()
+    }
 }
 
 /// Answers from outside the composition's parts that a part's decision depends on (NEXUS 19: "Record ... external
@@ -759,11 +763,14 @@ fn wrong_kind(call: &str) -> NexusError {
 /// it is asked, and is given the recorded answer or the recorded failure. Nothing live is called.
 pub struct ReplayCollector {
     log: AnswerLog,
+    /// The observer the run's agency declared for the step being replayed (`DecisionCollector::observer`), which the
+    /// replay sets from the recorded step's scheduling, so the agency reads under the same one.
+    pub declared: Option<Observer>,
 }
 
 impl ReplayCollector {
     pub fn new(decisions: Vec<RecordedDecision>) -> Self {
-        ReplayCollector { log: AnswerLog::new(decisions) }
+        ReplayCollector { log: AnswerLog::new(decisions), declared: None }
     }
 
     pub fn from_recording(recording: &Recording) -> Self {
@@ -790,6 +797,10 @@ impl ReplayCollector {
 }
 
 impl DecisionCollector for ReplayCollector {
+    fn observer(&self) -> Option<Observer> {
+        self.declared.clone()
+    }
+
     fn collect_decisions(&mut self, _tx_id: &str, tick: Tick, world: &dyn Provider, observer: &Observer, budget: usize) -> Result<Vec<Intent>> {
         match self.log.next(call::COLLECT_DECISIONS, collect_request_hash(tick, world, observer, budget)?)? {
             RecordedAnswer::CollectDecisions(intents) => Ok(intents),
