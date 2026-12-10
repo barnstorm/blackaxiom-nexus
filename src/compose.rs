@@ -7,7 +7,7 @@ use crate::contract::{request_target, ActivityHandoff, Advance, Checkpoint, Deci
 use crate::contract::{INPUT_RECORD_TASK_RESULT, WITHDRAW_REASON};
 use crate::record::{
     composite_hash, error_from_value, input, result_value, Divergence, DivergenceReport, RecordedCollector, RecordedInput, RecordedIntent, RecordedNarrative,
-    RecordedNarrativeInput, RecordedStep, Recording, ReplayCollector, ReplayMismatch, ReplayNarrative, RunEntry, RunRecord, RunStart, StepOutcome, TickRecord,
+    RecordedNarrativeInput, RecordedStep, Recording, ReplayCollector, ReplayMismatch, ReplayNarrative, ReplayParts, RunEntry, RunRecord, RunStart, StepOutcome, TickRecord,
 };
 use crate::coordinator::{event, Barrier, ComponentCheckpoint, Coordinator, CoordinatorLimits, TxDecision, ENGINE_TYPE};
 use crate::error::{ErrorCode, NexusError, Result};
@@ -1217,6 +1217,17 @@ impl Composition {
     where
         W: Provider + Checkpoint + ?Sized,
     {
+        self.begin_run_with(world, None, content_versions, random_state)
+    }
+
+    /// [`begin_run`](Self::begin_run), with the agency's decision state where the record begins
+    /// ([`DecisionCollector::state_hash`], kept in [`RunStart::agency_hash`]): a record begun at a coordinated
+    /// checkpoint of a running session (NEXUS 18), which a replay runs the real agency again from
+    /// ([`replay_with`](Self::replay_with)).
+    pub fn begin_run_with<W>(&self, world: &W, agency: Option<&dyn DecisionCollector>, content_versions: BTreeMap<String, String>, random_state: Value) -> Result<RunRecord>
+    where
+        W: Provider + Checkpoint + ?Sized,
+    {
         let world_descriptor = world.describe();
         let own = self.describe();
         let mut recording = Recording::new(self.coordinator.session_id.clone());
@@ -1226,17 +1237,23 @@ impl Composition {
             recording,
             components: BTreeMap::from([(world_descriptor.instance_id.clone(), world_descriptor), (own.instance_id.clone(), own)]),
             random_state,
-            start: RunStart { coordinator: self.checkpoint(), world_frontier: world.get_frontier(journal::WORLD)?, world_hash: world.state_hash() },
+            start: RunStart {
+                coordinator: self.checkpoint(),
+                world_frontier: world.get_frontier(journal::WORLD)?,
+                world_hash: world.state_hash(),
+                agency_hash: agency.and_then(|a| a.state_hash()),
+            },
             entries: Vec::new(),
             narrative_answers: Vec::new(),
+            external_answers: Vec::new(),
         })
     }
 
     /// [`submit_as`](Self::submit_as), with the host's intent and what came of it, a refusal included, added to
-    /// `record` as an accepted input (NEXUS §19).
+    /// `record` as an accepted input (NEXUS §19), with the world's state hash after it.
     pub fn submit_recorded<W>(&self, issuer: &str, state_family: &str, partition: Option<&str>, world: &mut W, intent: &Intent, record: &mut RunRecord) -> Result<Receipt>
     where
-        W: Provider + ?Sized,
+        W: Provider + Checkpoint + ?Sized,
     {
         let r = self.submit_as(issuer, state_family, partition, world, intent);
         let mut args = BTreeMap::from([
@@ -1247,7 +1264,7 @@ impl Composition {
         if let Some(p) = partition {
             args.insert("partition".into(), p.into());
         }
-        record.entries.push(RunEntry::Input(RecordedInput { call: input::SUBMIT.into(), args: Value::Map(args), result: result_value(&r, Receipt::to_value) }));
+        record.entries.push(RunEntry::Input(RecordedInput { call: input::SUBMIT.into(), args: Value::Map(args), result: result_value(&r, Receipt::to_value), world_hash: Some(world.state_hash()) }));
         r
     }
 
@@ -1256,7 +1273,7 @@ impl Composition {
     pub fn hand_off_recorded(&mut self, executors: &mut dyn ActivityHandoff, req: HandoffRequest, record: &mut RunRecord) -> Result<Receipt> {
         let args = req.to_value();
         let r = self.hand_off(executors, req);
-        record.entries.push(RunEntry::Input(RecordedInput { call: input::HAND_OFF.into(), args, result: result_value(&r, Receipt::to_value) }));
+        record.entries.push(RunEntry::Input(RecordedInput { call: input::HAND_OFF.into(), args, result: result_value(&r, Receipt::to_value), world_hash: None }));
         r
     }
 
@@ -1265,7 +1282,7 @@ impl Composition {
     pub fn present_recorded(&mut self, issuer: &str, shown: Presentation, record: &mut RunRecord) -> Result<Event> {
         let args = Value::map([("issuer", issuer.into()), ("shown", shown.to_value())]);
         let r = self.record_presentation(issuer, shown);
-        record.entries.push(RunEntry::Input(RecordedInput { call: input::PRESENTATION.into(), args, result: result_value(&r, Event::to_value) }));
+        record.entries.push(RunEntry::Input(RecordedInput { call: input::PRESENTATION.into(), args, result: result_value(&r, Event::to_value), world_hash: None }));
         r
     }
 
@@ -1301,13 +1318,17 @@ impl Composition {
             let nar: Option<&mut dyn NarrativeRunner> = narrative.as_mut().map(|n| n as &mut dyn NarrativeRunner);
             self.step_tick_inner(caller, world, ag, nar, observer, target_tick, budget, &mut trace)
         };
+        let agency_hash = agency.as_ref().and_then(|a| a.state_hash());
         if let Some(a) = agency {
             record.recording.decisions.extend(a.into_decisions());
         }
         if let Some(n) = narrative {
             record.narrative_answers.extend(n.into_answers());
         }
-        let component_hashes = BTreeMap::from([("world".to_string(), world.state_hash()), ("coordinator".to_string(), self.coordinator_hash())]);
+        let mut component_hashes = BTreeMap::from([("world".to_string(), world.state_hash()), ("coordinator".to_string(), self.coordinator_hash())]);
+        if let Some(h) = agency_hash {
+            component_hashes.insert("agency".into(), h);
+        }
         let outcome = match &result {
             Ok(report) => {
                 record.recording.ticks.push(TickRecord {
@@ -1353,23 +1374,48 @@ impl Composition {
     /// as it was where the record began (`branch.clone`, or a restored checkpoint), with a fresh composition of
     /// `slots` restored from the record's coordinator checkpoint. The agency's answers are the record's
     /// ([`ReplayCollector`]), the executors' too, and the narrative's ([`ReplayNarrative`]) unless `narrative` is a
-    /// branch of the narrative to run again. Each host input is given again in order, and each step is taken in the
-    /// recorded caller's name with the recorded target, budget, observer and scheduling.
+    /// branch of the narrative to run again. [`replay_with`](Self::replay_with) runs the agency again instead.
+    pub fn replay<W>(
+        record: &RunRecord,
+        slots: &Slots,
+        world: &mut W,
+        narrative: Option<&mut dyn NarrativeRunner>,
+        content_versions: &BTreeMap<String, String>,
+        random_state: &Value,
+    ) -> Result<std::result::Result<Vec<TickReport>, Divergence>>
+    where
+        W: Provider + Advance + Checkpoint,
+    {
+        Self::replay_with(record, slots, world, ReplayParts { agency: None, narrative, answers: None }, content_versions, random_state)
+    }
+
+    /// Replays a [`RunRecord`] with live dispatch disabled (NEXUS §19, I-18, I-19), running again the parts `parts`
+    /// holds: into `world`, a branch of the world as it was where the record began, with a fresh composition of `slots`
+    /// restored from the record's coordinator checkpoint (NEXUS 18: a record may begin at a coordinated checkpoint of a
+    /// running session). The agency is `parts.agency`, a branch of the agency as it was where the record began, which
+    /// decides again, its decision providers answered from the record through `parts.answers` (an
+    /// [`ExternalAnswers`](crate::record::ExternalAnswers) replaying [`RunRecord::external_answers`]); with none, its
+    /// answers are the record's ([`ReplayCollector`]). The narrative is `parts.narrative`, or the record's
+    /// ([`ReplayNarrative`]). The executors' answers are the record's. Each host input is given again in order, and each
+    /// step is taken in the recorded caller's name with the recorded target, budget, observer and scheduling.
     ///
     /// Refused before anything runs (`IncompatibleVersion`, NEXUS §6, §15; I-22): a world or a coordinator of another
     /// engine type or version than the record's, other components, and content versions other than the record's
     /// (`content_versions` as the host pins them now; the coordinator's own is the authority map `slots` give).
     ///
     /// Returns the reports of the steps that committed, or the first [`Divergence`]: at the start, the world's frontier
-    /// and state hash, then the random state; a host input whose result differs; and at each step, in this order, the
-    /// intents the agency submitted, the world (state hash and frontier, with the first differing event), a call the
-    /// record does not answer, how the step ended, which parts took part, the events delivered, the receipts, the
-    /// narrative's epoch, requests and inputs, the routed requests, a gap, and the component hashes.
-    pub fn replay<W>(
+    /// and state hash, the agency's state hash (when the agency runs again and the record kept one), then the random
+    /// state; a host input whose result, or the world's state after it, differs; at each step, a provider question the
+    /// record does not answer, then in this order the intents the agency submitted, the world (state hash and
+    /// frontier, with the first differing event), a call the record does not answer, how the step ended, which parts
+    /// took part, the events delivered, the receipts, the narrative's epoch, requests and inputs, the routed requests,
+    /// a gap, and the component hashes (the agency's among them when it runs again); and at the end, a recorded
+    /// provider answer nobody asked for.
+    pub fn replay_with<W>(
         record: &RunRecord,
         slots: &Slots,
         world: &mut W,
-        mut narrative: Option<&mut dyn NarrativeRunner>,
+        mut parts: ReplayParts<'_>,
         content_versions: &BTreeMap<String, String>,
         random_state: &Value,
     ) -> Result<std::result::Result<Vec<TickReport>, Divergence>>
@@ -1405,6 +1451,14 @@ impl Composition {
             let report = DivergenceReport { tick: start_tick, component: "world".into(), expected: record.start.world_hash.clone(), actual: hash, first_differing_event: None, first_differing_receipt: None };
             return Ok(Err(Divergence { report, entry: None, expected_frontier: Some(record.start.world_frontier.clone()), actual_frontier: Some(frontier), input: None }));
         }
+        // The agency that decides again starts where the record began (NEXUS 18: restore every component, then replay).
+        if let (Some(live), Some(expected)) = (parts.agency.as_deref(), &record.start.agency_hash) {
+            let actual = live.state_hash().unwrap_or_default();
+            if &actual != expected {
+                let report = DivergenceReport { tick: start_tick, component: "agency".into(), expected: expected.clone(), actual, first_differing_event: None, first_differing_receipt: None };
+                return Ok(Err(Divergence { report, entry: None, expected_frontier: None, actual_frontier: Some(frontier), input: None }));
+            }
+        }
         if *random_state != record.random_state {
             let report = DivergenceReport {
                 tick: start_tick,
@@ -1417,6 +1471,12 @@ impl Composition {
             return Ok(Err(Divergence { report, entry: None, expected_frontier: None, actual_frontier: None, input: Some("random_state".into()) }));
         }
 
+        // A provider's question the record does not answer, as a divergence of that provider.
+        let external = |m: ReplayMismatch, tick: Tick, entry: Option<usize>| -> Divergence {
+            let report = DivergenceReport { tick, component: m.actual_call.clone(), expected: m.expected, actual: m.actual, first_differing_event: None, first_differing_receipt: None };
+            Divergence { report, entry, expected_frontier: None, actual_frontier: None, input: Some(m.actual_call) }
+        };
+        let live_agency = parts.agency.is_some();
         let mut agency = ReplayCollector::from_recording(&record.recording);
         let mut recorded_narrative = ReplayNarrative::new(record.narrative_answers.clone());
         let mut reports = Vec::new();
@@ -1431,16 +1491,26 @@ impl Composition {
                     comp.apply_scheduling(&step.scheduling)?;
                     let mut trace = StepTrace::default();
                     let result = {
-                        let ag: Option<&mut dyn DecisionCollector> = if step.with_agency { Some(&mut agency) } else { None };
-                        let nar: Option<&mut dyn NarrativeRunner> = match (step.with_narrative, narrative.as_mut()) {
+                        let ag: Option<&mut dyn DecisionCollector> = match (step.with_agency, parts.agency.as_mut()) {
+                            (false, _) => None,
+                            (true, Some(a)) => Some(&mut **a),
+                            (true, None) => Some(&mut agency),
+                        };
+                        let nar: Option<&mut dyn NarrativeRunner> = match (step.with_narrative, parts.narrative.as_mut()) {
                             (false, _) => None,
                             (true, Some(n)) => Some(&mut **n),
                             (true, None) => Some(&mut recorded_narrative),
                         };
                         comp.step_tick_inner(step.caller.as_deref(), world, ag, nar, &step.observer, step.target_tick, step.budget, &mut trace)
                     };
-                    let narrative_mismatch = if narrative.is_some() { None } else { recorded_narrative.last_mismatch() };
-                    if let Some(d) = comp.compare_step(record, index, step, &result, &trace, world, agency.last_mismatch(), narrative_mismatch)? {
+                    // A provider asked a question the record does not answer: the replay has left the record there.
+                    if let Some(m) = parts.answers.and_then(|a| a.last_mismatch()) {
+                        return Ok(Err(external(m, step.target_tick, Some(index))));
+                    }
+                    let narrative_mismatch = if parts.narrative.is_some() { None } else { recorded_narrative.last_mismatch() };
+                    let agency_mismatch = if live_agency { None } else { agency.last_mismatch() };
+                    let agency_hash = parts.agency.as_deref().and_then(|a| a.state_hash());
+                    if let Some(d) = comp.compare_step(record, index, step, &result, &trace, world, agency_mismatch, narrative_mismatch, agency_hash)? {
                         return Ok(Err(d));
                     }
                     if let Ok(report) = result {
@@ -1448,6 +1518,11 @@ impl Composition {
                     }
                 }
             }
+        }
+        // A recorded provider answer nobody asked for: the replay decided with fewer questions than the run.
+        if let Some(left) = parts.answers.and_then(|a| a.unasked()) {
+            let m = ReplayMismatch { index: 0, expected_call: left.call.clone(), actual_call: left.call.clone(), expected: left.request_hash.clone(), actual: "<not asked>".into() };
+            return Ok(Err(external(m, comp.coordinator.tick(), None)));
         }
         Ok(Ok(reports))
     }
@@ -1484,7 +1559,22 @@ impl Composition {
             other => return Err(NexusError::new(ErrorCode::InvalidSchema, format!("a run record has no input {other:?}"))),
         };
         if actual == given.result {
-            return Ok(None);
+            // The same answer, and the world as it was after the input (a host intent the world took otherwise, with
+            // the same receipt, shows here).
+            match &given.world_hash {
+                Some(expected) if *expected != world.state_hash() => {
+                    let report = DivergenceReport {
+                        tick: self.coordinator.tick(),
+                        component: "world".into(),
+                        expected: expected.clone(),
+                        actual: world.state_hash(),
+                        first_differing_event: None,
+                        first_differing_receipt: None,
+                    };
+                    return Ok(Some(Divergence { report, entry: Some(index), expected_frontier: None, actual_frontier: Some(world.get_frontier(journal::WORLD)?), input: Some(label) }));
+                }
+                _ => return Ok(None),
+            }
         }
         let report = DivergenceReport {
             tick: self.coordinator.tick(),
@@ -1509,6 +1599,7 @@ impl Composition {
         world: &W,
         agency_mismatch: Option<ReplayMismatch>,
         narrative_mismatch: Option<ReplayMismatch>,
+        agency_hash: Option<String>,
     ) -> Result<Option<Divergence>>
     where
         W: Provider + Checkpoint,
@@ -1613,8 +1704,16 @@ impl Composition {
             }
         }
         // The canonical hash of each component after the step.
-        let actual_hashes = BTreeMap::from([("world".to_string(), world_hash), ("coordinator".to_string(), self.coordinator_hash())]);
+        let mut actual_hashes = BTreeMap::from([("world".to_string(), world_hash), ("coordinator".to_string(), self.coordinator_hash())]);
+        // The agency's hash where it decided again; where its answers are the record's, it has none to compare.
+        let agency_runs_again = agency_hash.is_some();
+        if let Some(h) = agency_hash {
+            actual_hashes.insert("agency".into(), h);
+        }
         for (component, expected) in &step.component_hashes {
+            if component == "agency" && !agency_runs_again {
+                continue;
+            }
             let actual = actual_hashes.get(component).cloned().unwrap_or_default();
             if &actual != expected {
                 return Ok(diverge(component, expected.clone(), actual, None, None, label));

@@ -52,6 +52,12 @@ pub trait DecisionCollector {
     fn narrative_request(&mut self, _req: &NarrativeRequest) -> Result<InterventionDecision> {
         Ok(InterventionDecision::Refuse { reason: "NO_DECISION_HANDLER".into() })
     }
+    /// The canonical hash of the agency's decision state, where it has one (NEXUS 19: "Use canonical per-engine
+    /// hashes"). A recorded step keeps it beside the world's and the coordinator's, and a replay that runs the agency
+    /// again compares it. The default has none: a collector whose state is its record's is compared by its answers.
+    fn state_hash(&self) -> Option<String> {
+        None
+    }
 }
 
 /// A collector borrowed mutably is a collector: what wraps one (a recorder, NEXUS §19) can wrap the `&mut dyn
@@ -77,6 +83,9 @@ impl<T: DecisionCollector + ?Sized> DecisionCollector for &mut T {
     }
     fn narrative_request(&mut self, req: &NarrativeRequest) -> Result<InterventionDecision> {
         (**self).narrative_request(req)
+    }
+    fn state_hash(&self) -> Option<String> {
+        (**self).state_hash()
     }
 }
 

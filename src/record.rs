@@ -24,6 +24,13 @@
 //! agency's answers come from the record ([`ReplayCollector`]), and so do the narrative's ([`ReplayNarrative`]) unless
 //! the caller supplies a branch of the narrative to run again. An answer is given only to the request it was
 //! recorded for. The first thing that differs is reported as a [`Divergence`].
+//!
+//! [`Composition::replay_with`](crate::Composition::replay_with) runs the real agency again instead ([`ReplayParts`]),
+//! from a record begun at a coordinated checkpoint of a running session
+//! ([`Composition::begin_run_with`](crate::Composition::begin_run_with) keeps the agency's state hash where it began):
+//! only what came from outside the parts is taken from the record, the host's inputs between ticks (each compared with
+//! the world's state after it) and the answers of the agency's decision providers ([`ExternalAnswers`], kept in
+//! [`RunRecord::external_answers`]), so one replay serves a host session and a test composition alike.
 
 use crate::contract::{DecisionCollector, InterventionDecision, NarrativeRequest, NarrativeRunner};
 use crate::error::{ErrorCode, NexusError, Result};
@@ -543,6 +550,97 @@ impl<C: DecisionCollector> DecisionCollector for RecordedCollector<C> {
         self.record(call::NARRATIVE_REQUEST, narrative_request_hash(req), &r, |d| RecordedAnswer::NarrativeRequest(d.clone()));
         r
     }
+
+    fn state_hash(&self) -> Option<String> {
+        self.inner.state_hash()
+    }
+}
+
+/// Answers from outside the composition's parts that a part's decision depends on (NEXUS 19: "Record ... external
+/// outcomes"): a decision provider's answer to an agency (ORACLE, a game's planner), a host's answer to a question it
+/// is put. A part asks through it with [`ask`](Self::ask). Recording, the live answer is taken and kept under the
+/// source's name and the canonical hash of the question; replaying, the recorded answer is given back, in order and
+/// only to the question it was recorded for, and nothing live is called (live dispatch disabled). The recorded answers
+/// go in [`RunRecord::external_answers`], so that a replay runs the real agency again with only these answers taken
+/// from the record ([`ReplayParts`]). A clone is the same log: the part and the caller each hold one.
+#[derive(Clone)]
+pub struct ExternalAnswers {
+    state: std::rc::Rc<RefCell<ExternalState>>,
+}
+
+enum ExternalState {
+    Recording(Vec<RecordedDecision>),
+    Replaying(AnswerLog),
+}
+
+impl ExternalAnswers {
+    /// A log that takes each answer live and keeps it.
+    pub fn recording() -> Self {
+        ExternalAnswers { state: std::rc::Rc::new(RefCell::new(ExternalState::Recording(Vec::new()))) }
+    }
+
+    /// A log that gives `answers` back and calls nothing live.
+    pub fn replaying(answers: &[RecordedDecision]) -> Self {
+        ExternalAnswers { state: std::rc::Rc::new(RefCell::new(ExternalState::Replaying(AnswerLog::new(answers.to_vec())))) }
+    }
+
+    /// Asks `source` the question `request`. Recording: `live` answers, and the answer (or its failure) is kept.
+    /// Replaying: the recorded answer for this source and question, or `PreconditionFailed` where the record holds
+    /// another question or none (the replay has left the record: [`last_mismatch`](Self::last_mismatch)); `live` is not
+    /// called.
+    pub fn ask(&self, source: &str, request: &Value, live: impl FnOnce() -> Result<Value>) -> Result<Value> {
+        let request_hash = call_hash(source, request.clone());
+        let recording = matches!(*self.state.borrow(), ExternalState::Recording(_));
+        if recording {
+            let r = live();
+            if let ExternalState::Recording(list) = &mut *self.state.borrow_mut() {
+                list.push(RecordedDecision { call: source.into(), request_hash, answer: RecordedAnswer::of(&r, |v| RecordedAnswer::Value(v.clone())) });
+            }
+            return r;
+        }
+        let state = self.state.borrow();
+        let ExternalState::Replaying(log) = &*state else { unreachable!("not recording") };
+        match log.next(source, request_hash)? {
+            RecordedAnswer::Value(v) => Ok(v),
+            RecordedAnswer::Failed(e) => Err(e),
+            _ => Err(wrong_kind(source)),
+        }
+    }
+
+    /// The answers kept, in order (none while replaying).
+    pub fn recorded(&self) -> Vec<RecordedDecision> {
+        match &*self.state.borrow() {
+            ExternalState::Recording(list) => list.clone(),
+            ExternalState::Replaying(_) => Vec::new(),
+        }
+    }
+
+    /// Where a replay left the record, if it has.
+    pub fn last_mismatch(&self) -> Option<ReplayMismatch> {
+        match &*self.state.borrow() {
+            ExternalState::Replaying(log) => log.mismatch(),
+            ExternalState::Recording(_) => None,
+        }
+    }
+
+    /// The first recorded answer a replay has not asked for, if any is left.
+    pub fn unasked(&self) -> Option<RecordedDecision> {
+        match &*self.state.borrow() {
+            ExternalState::Replaying(log) => log.unasked().cloned(),
+            ExternalState::Recording(_) => None,
+        }
+    }
+}
+
+/// What a replay runs again and what it answers from the record ([`Composition::replay_with`](crate::Composition::replay_with)):
+/// a branch of the agency to decide again (none: its answers are the record's, [`ReplayCollector`]), a branch of the
+/// narrative (none: [`ReplayNarrative`]), and the [`ExternalAnswers`] that agency asks its providers through, set to
+/// replay [`RunRecord::external_answers`], so that the replay checks every answer was asked as recorded.
+#[derive(Default)]
+pub struct ReplayParts<'a> {
+    pub agency: Option<&'a mut dyn DecisionCollector>,
+    pub narrative: Option<&'a mut dyn NarrativeRunner>,
+    pub answers: Option<&'a ExternalAnswers>,
 }
 
 /// Wraps any [`NarrativeRunner`] and records every call it receives with its answer (NEXUS §19): each epoch's
@@ -786,6 +884,9 @@ pub struct RunStart {
     pub coordinator: Value,
     pub world_frontier: Frontier,
     pub world_hash: String,
+    /// The canonical hash of the agency's decision state where the record began, where the agency has one
+    /// ([`DecisionCollector::state_hash`]): a replay that runs the agency again starts only from that state.
+    pub agency_hash: Option<String>,
 }
 
 /// An input the host gave between ticks (NEXUS §19: accepted inputs), with its result. `call` is `submit` (an
@@ -796,6 +897,9 @@ pub struct RecordedInput {
     pub call: String,
     pub args: Value,
     pub result: Value,
+    /// The world's canonical state hash after the input, where it was taken (a host's intent): a replay that gives the
+    /// input again compares it, so a changed input is the divergence where it happened.
+    pub world_hash: Option<String>,
 }
 
 /// The inputs a record keeps, by name.
@@ -851,7 +955,18 @@ pub enum RunEntry {
 impl RunEntry {
     pub fn to_value(&self) -> Value {
         match self {
-            RunEntry::Input(i) => Value::map([("kind", "input".into()), ("call", i.call.as_str().into()), ("args", i.args.clone()), ("result", i.result.clone())]),
+            RunEntry::Input(i) => {
+                let mut m = BTreeMap::from([
+                    ("kind".to_string(), Value::from("input")),
+                    ("call".to_string(), i.call.as_str().into()),
+                    ("args".to_string(), i.args.clone()),
+                    ("result".to_string(), i.result.clone()),
+                ]);
+                if let Some(h) = &i.world_hash {
+                    m.insert("world_hash".into(), h.as_str().into());
+                }
+                Value::Map(m)
+            }
             RunEntry::Step(s) => {
                 let mut m = BTreeMap::from([
                     ("kind".to_string(), Value::from("step")),
@@ -895,7 +1010,12 @@ impl RunEntry {
 
     pub fn from_value(v: &Value) -> Result<Self> {
         match req_str(v, "kind")?.as_str() {
-            "input" => Ok(RunEntry::Input(RecordedInput { call: req_str(v, "call")?, args: req(v, "args")?.clone(), result: req(v, "result")?.clone() })),
+            "input" => Ok(RunEntry::Input(RecordedInput {
+                call: req_str(v, "call")?,
+                args: req(v, "args")?.clone(),
+                result: req(v, "result")?.clone(),
+                world_hash: v.get("world_hash").and_then(Value::as_str).map(str::to_string),
+            })),
             "step" => {
                 let flag = |v: &Value, key: &str| v.get(key).and_then(Value::as_bool).ok_or_else(|| invalid(format!("{key} must be true or false")));
                 let o = req(v, "outcome")?;
@@ -947,27 +1067,36 @@ pub struct RunRecord {
     pub entries: Vec<RunEntry>,
     /// Every answer the narrative gave, in order.
     pub narrative_answers: Vec<RecordedDecision>,
+    /// Every answer from outside the parts that a part asked for, in order ([`ExternalAnswers`]): a decision
+    /// provider's, a host's. Filled by the caller from the log its parts asked through.
+    pub external_answers: Vec<RecordedDecision>,
 }
 
 impl RunRecord {
     pub fn to_value(&self) -> Value {
-        Value::map([
-            ("format", RUN_RECORD_FORMAT.into()),
-            ("version", 1.into()),
-            ("recording", self.recording.to_value()),
-            ("components", Value::Map(self.components.iter().map(|(id, d)| (id.clone(), d.to_value())).collect())),
-            ("random_state", self.random_state.clone()),
-            (
-                "start",
-                Value::map([
-                    ("coordinator", self.start.coordinator.clone()),
-                    ("world_frontier", self.start.world_frontier.to_value()),
-                    ("world_hash", self.start.world_hash.as_str().into()),
-                ]),
-            ),
-            ("entries", Value::List(self.entries.iter().map(RunEntry::to_value).collect())),
-            ("narrative_answers", Value::List(self.narrative_answers.iter().map(RecordedDecision::to_value).collect())),
-        ])
+        let mut start = BTreeMap::from([
+            ("coordinator".to_string(), self.start.coordinator.clone()),
+            ("world_frontier".to_string(), self.start.world_frontier.to_value()),
+            ("world_hash".to_string(), self.start.world_hash.as_str().into()),
+        ]);
+        if let Some(h) = &self.start.agency_hash {
+            start.insert("agency_hash".into(), h.as_str().into());
+        }
+        let mut m = BTreeMap::from([
+            ("format".to_string(), Value::from(RUN_RECORD_FORMAT)),
+            ("version".to_string(), 1.into()),
+            ("recording".to_string(), self.recording.to_value()),
+            ("components".to_string(), Value::Map(self.components.iter().map(|(id, d)| (id.clone(), d.to_value())).collect())),
+            ("random_state".to_string(), self.random_state.clone()),
+            ("start".to_string(), Value::Map(start)),
+            ("entries".to_string(), Value::List(self.entries.iter().map(RunEntry::to_value).collect())),
+            ("narrative_answers".to_string(), Value::List(self.narrative_answers.iter().map(RecordedDecision::to_value).collect())),
+        ]);
+        // A record with no external answer is written as it was before they were kept.
+        if !self.external_answers.is_empty() {
+            m.insert("external_answers".into(), Value::List(self.external_answers.iter().map(RecordedDecision::to_value).collect()));
+        }
+        Value::Map(m)
     }
 
     /// Reads a record. One of another format or version is refused (`InvalidSchema`).
@@ -987,9 +1116,18 @@ impl RunRecord {
             recording: Recording::from_value(req(v, "recording")?)?,
             components,
             random_state: req(v, "random_state")?.clone(),
-            start: RunStart { coordinator: req(start, "coordinator")?.clone(), world_frontier: Frontier::from_value(req(start, "world_frontier")?)?, world_hash: req_str(start, "world_hash")? },
+            start: RunStart {
+                coordinator: req(start, "coordinator")?.clone(),
+                world_frontier: Frontier::from_value(req(start, "world_frontier")?)?,
+                world_hash: req_str(start, "world_hash")?,
+                agency_hash: start.get("agency_hash").and_then(Value::as_str).map(str::to_string),
+            },
             entries: list_of(v, "entries")?.iter().map(RunEntry::from_value).collect::<Result<Vec<_>>>()?,
             narrative_answers: list_of(v, "narrative_answers")?.iter().map(RecordedDecision::from_value).collect::<Result<Vec<_>>>()?,
+            external_answers: match v.get("external_answers") {
+                None => Vec::new(),
+                Some(_) => list_of(v, "external_answers")?.iter().map(RecordedDecision::from_value).collect::<Result<Vec<_>>>()?,
+            },
         })
     }
 

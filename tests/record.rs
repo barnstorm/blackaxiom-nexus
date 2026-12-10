@@ -634,3 +634,155 @@ fn i18_a_recording_begun_in_the_middle_of_a_run_replays_from_where_it_began() {
     let d = Composition::replay(&record, &slots(), &mut BranchableWorld::new("world:1"), None, &versions(), &Value::Null).unwrap().expect_err("not where the record began");
     assert_eq!((d.report.tick, d.report.component.as_str()), (3, "world"));
 }
+
+/// An agency that decides by asking a decision provider (ORACLE, a game's planner) through
+/// `nexus::record::ExternalAnswers`, so that a replay gives the provider's answers from the record and the agency
+/// itself decides again. Its state (what it has chosen and seen) has a canonical hash.
+#[derive(Clone)]
+struct ProviderAgency {
+    answers: nexus::record::ExternalAnswers,
+    live_calls: std::rc::Rc<std::cell::Cell<usize>>,
+    seen: Vec<String>,
+    chosen: Vec<String>,
+    provisional: BTreeMap<String, String>,
+}
+
+impl ProviderAgency {
+    fn new() -> Self {
+        ProviderAgency { answers: nexus::record::ExternalAnswers::recording(), live_calls: Default::default(), seen: Vec::new(), chosen: Vec::new(), provisional: BTreeMap::new() }
+    }
+}
+
+impl DecisionCollector for ProviderAgency {
+    fn collect_decisions(&mut self, tx_id: &str, tick: Tick, _world: &dyn Provider, _observer: &Observer, _budget: usize) -> Result<Vec<Intent>> {
+        let request = Value::map([("tick", tick.into()), ("seen", (self.seen.len() as i64).into())]);
+        let live = self.live_calls.clone();
+        let seen = self.seen.len();
+        let answer = self.answers.ask("provider:planner", &request, || {
+            live.set(live.get() + 1);
+            Ok(Value::from(format!("example:plan:{}", (tick as usize * 7 + seen) % 5)))
+        })?;
+        let action = answer.as_str().unwrap_or_default().to_string();
+        self.provisional.insert(tx_id.into(), action.clone());
+        Ok(vec![Intent {
+            operation_id: format!("op:{}", tx_id.rsplit(':').next().unwrap_or(tx_id)),
+            issuer_id: "agency:1".into(),
+            actor_ref: Some("actor:1".into()),
+            action_type: action,
+            schema_version: 1,
+            effective_tick: Some(tick),
+            expected_revisions: BTreeMap::new(),
+            execution_epoch: None,
+            parameters: Value::map([("seen", (seen as i64).into())]),
+        }])
+    }
+    fn commit_decisions(&mut self, tx_id: &str) -> Result<()> {
+        if let Some(a) = self.provisional.remove(tx_id) {
+            self.chosen.push(a);
+        }
+        Ok(())
+    }
+    fn abort_decisions(&mut self, tx_id: &str) -> Result<()> {
+        self.provisional.remove(tx_id);
+        Ok(())
+    }
+    fn observe_events(&mut self, events: &[Event]) -> Result<()> {
+        self.seen.extend(events.iter().map(|e| e.event_id.clone()));
+        Ok(())
+    }
+    fn apply_outcome(&mut self, _receipt: &Receipt) -> Result<()> {
+        Ok(())
+    }
+    fn state_hash(&self) -> Option<String> {
+        Some(nexus::json::hash(&Value::map([
+            ("seen", Value::List(self.seen.iter().map(|s| s.as_str().into()).collect())),
+            ("chosen", Value::List(self.chosen.iter().map(|s| s.as_str().into()).collect())),
+        ])))
+    }
+}
+
+#[test]
+fn nx03_a_replay_from_a_mid_run_checkpoint_runs_the_real_agency_again_with_the_providers_answers_from_the_record() {
+    // NX-03 correction: "Record nondeterministic inputs that affect replay"; NEXUS 19: "Record accepted inputs,
+    // provider observations, external outcomes ... Replay with live dispatch disabled. Report the first divergent
+    // component, frontier, event, and input"; NEXUS 18: a run restarts from a coordinated checkpoint. One replay serves
+    // a host session as well as the settlement composition: it starts from where the record began (the coordinator's
+    // checkpoint, the world's and the agency's state), gives the host's inputs between ticks again, and runs the real
+    // agency again, whose decision provider is answered from the record (`ExternalAnswers`) and never called live.
+    let obs = Observer::unrestricted("coord");
+    let mut world = BranchableWorld::new("world:1");
+    let mut comp = Composition::new("sess:live", &slots(), &[&world]).unwrap();
+    comp.coordinator.register_clock("host:clock");
+    let mut agency = ProviderAgency::new();
+    let mut narrative = StoryNarrative::default();
+    for tick in 1..=3 {
+        comp.step_tick_as("host:clock", &mut world, Some(&mut agency), Some(&mut narrative), &obs, tick, 100).unwrap();
+    }
+    // The coordinated checkpoint the record starts from: the world's branch, the agency's state, the coordinator's.
+    agency.answers = nexus::record::ExternalAnswers::recording();
+    let (start_world, start_agency) = (world.branch(), agency.clone());
+    let mut record = comp.begin_run_with(&world, Some(&agency), versions(), Value::Null).unwrap();
+    assert_eq!(record.start.world_frontier.tick, 3);
+    assert_eq!(record.start.agency_hash, agency.state_hash(), "the agency's state where the record begins");
+    let mut reports = Vec::new();
+    for tick in 4..=7 {
+        if tick == 5 || tick == 6 {
+            comp.submit_recorded("host:1", family::POSITION, None, &mut world, &host_intent(&format!("host:cmd:{tick}"), "example:host_move"), &mut record).unwrap();
+        }
+        reports.push(comp.step_tick_recorded(Some("host:clock"), &mut world, Some(&mut agency), Some(&mut narrative), &obs, tick, 100, &mut record).unwrap());
+    }
+    record.external_answers = agency.answers.recorded();
+    assert_eq!(record.external_answers.len(), 4, "the provider's four answers are in the record");
+    assert!(steps(&record).iter().all(|s| s.component_hashes.contains_key("agency")), "each step records the agency's hash beside the world's and the coordinator's");
+    let live_in_run = agency.live_calls.get();
+    // The record is data, and reads back as itself.
+    assert_eq!(RunRecord::from_value(&record.to_value()).unwrap(), record);
+
+    let replay_live = |record: &RunRecord, world: &mut BranchableWorld, agency: &mut ProviderAgency| {
+        agency.answers = nexus::record::ExternalAnswers::replaying(&record.external_answers);
+        let answers = agency.answers.clone();
+        let parts = nexus::record::ReplayParts { agency: Some(agency as &mut dyn DecisionCollector), narrative: None, answers: Some(&answers) };
+        Composition::replay_with(record, &slots(), world, parts, &versions(), &Value::Null)
+    };
+
+    // The replay from the checkpoint: the same reports, the same world, the same agency, nothing live.
+    let (mut world_b, mut agency_b) = (start_world.branch(), start_agency.clone());
+    let replayed = replay_live(&record, &mut world_b, &mut agency_b).unwrap().unwrap();
+    assert_eq!(replayed, reports);
+    assert_eq!(world_b, world, "the same world");
+    assert_eq!(agency_b.state_hash(), agency.state_hash(), "the agency decided again to the same state");
+    assert_eq!(agency_b.chosen, agency.chosen);
+    assert_eq!(agency.live_calls.get(), live_in_run, "the decision provider was not called during the replay (live dispatch disabled)");
+
+    // One recorded host input changed: the first divergence is at that input, in the world.
+    let mut changed = record.clone();
+    let at = changed.entries.iter().position(|e| matches!(e, RunEntry::Input(i) if i.args.get("intent").and_then(|i| i.get("operation_id")).and_then(Value::as_str) == Some("host:cmd:6"))).unwrap();
+    if let RunEntry::Input(i) = &mut changed.entries[at] {
+        if let Value::Map(args) = &mut i.args {
+            let mut intent = Intent::from_value(&args["intent"]).unwrap();
+            intent.parameters = Value::map([("x", 4.into())]);
+            args.insert("intent".into(), intent.to_value());
+        }
+    }
+    let d = replay_live(&changed, &mut start_world.branch(), &mut start_agency.clone()).unwrap().expect_err("a changed host input diverges");
+    assert_eq!((d.entry, d.report.component.as_str(), d.input.as_deref()), (Some(at), "world", Some("submit host:cmd:6")), "{d:?}");
+    assert_eq!(d.report.tick, 5, "where the coordinator stood");
+
+    // One recorded provider answer changed: the agency decides otherwise at that tick, and that is the divergence.
+    let mut forged = record.clone();
+    forged.external_answers[2].answer = nexus::record::RecordedAnswer::Value("example:plan:forged".into());
+    let d = replay_live(&forged, &mut start_world.branch(), &mut start_agency.clone()).unwrap().expect_err("a forged provider answer diverges");
+    assert_eq!((d.report.tick, d.report.component.as_str(), d.input.as_deref()), (6, "agency", Some("collect_decisions")), "{d:?}");
+
+    // An agency that does not stand where the record began does not start.
+    let mut elsewhere = start_agency.clone();
+    elsewhere.seen.push("world:1:ev:999".into());
+    let d = replay_live(&record, &mut start_world.branch(), &mut elsewhere).unwrap().expect_err("another agency state");
+    assert_eq!((d.entry, d.report.component.as_str()), (None, "agency"));
+
+    // A replay asked differently from the record (a provider question the record does not hold) stops there.
+    let mut fewer = record.clone();
+    fewer.external_answers.pop();
+    let d = replay_live(&fewer, &mut start_world.branch(), &mut start_agency.clone()).unwrap().expect_err("an answer missing from the record");
+    assert_eq!((d.report.tick, d.report.component.as_str()), (7, "provider:planner"), "{d:?}");
+}
