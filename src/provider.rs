@@ -46,10 +46,19 @@ pub mod cap {
     pub const PRESENTATION_DISCLOSE: &str = "presentation.disclose";
 }
 
+/// How a service's logical time moves (NEXUS §6: a descriptor declares its clock mode; §3: each profile has one time
+/// owner; §11: "The clock owner shall authorize each target logical tick. Other services shall not advance it
+/// independently"). Read by [`Registry::register`] and by [`Composition::new`](crate::Composition::new).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ClockMode {
+    /// Advanced by whoever owns the clock, through `Advance::advance_to`. The default.
     HostDriven,
+    /// The service drives the clock itself (an external world on its own time). It is the clock, or it is refused:
+    /// a composition takes it only as the clock its slots name and registers it as the clock owner, and a registry
+    /// holds one such service.
     OwnClock,
+    /// The service's time is observed, not driven (the observation profile): a composition reads its frontier and
+    /// never asks it to advance, to take an intent or to cancel one.
     Observed,
 }
 
@@ -60,6 +69,9 @@ pub struct ServiceDescriptor {
     pub engine_version: String,
     pub protocol_min: ProtocolVersion,
     pub protocol_max: ProtocolVersion,
+    /// The schemas the service registers: for a world, the action types it takes. Read at activation
+    /// (`Registry::activate`, I-04) and by the composition at B6, which sends a narrative's request only under a
+    /// schema the world registers (NEXUS §12.3). Empty: the service declares none and nothing is checked against it.
     pub schemas: Vec<String>,
     /// Mutable field families / operation types this service may commit.
     pub authority_scopes: Vec<String>,
@@ -334,20 +346,29 @@ pub enum ProfileKind {
     Analysis,
 }
 
-/// A profile declares deployment mode and required capabilities per engine type.
+/// A profile declares deployment mode and, per engine type, the capabilities and the schemas it requires.
 #[derive(Clone, Debug, Default)]
 pub struct Profile {
     pub kind: ProfileKind,
     pub required: BTreeMap<String, BTreeSet<String>>,
+    /// The schemas a service of each engine type must declare in its descriptor (`ServiceDescriptor::schemas`) for
+    /// the profile to activate (I-04).
+    pub required_schemas: BTreeMap<String, BTreeSet<String>>,
 }
 
 impl Profile {
     pub fn of(kind: ProfileKind) -> Self {
-        Profile { kind, required: BTreeMap::new() }
+        Profile { kind, required: BTreeMap::new(), required_schemas: BTreeMap::new() }
     }
 
     pub fn require(mut self, engine_type: &str, caps: &[&str]) -> Self {
         self.required.entry(engine_type.into()).or_default().extend(caps.iter().map(|c| c.to_string()));
+        self
+    }
+
+    /// Requires that a service of `engine_type` declares each of `schemas` (I-04).
+    pub fn require_schemas(mut self, engine_type: &str, schemas: &[&str]) -> Self {
+        self.required_schemas.entry(engine_type.into()).or_default().extend(schemas.iter().map(|s| s.to_string()));
         self
     }
 }
@@ -451,6 +472,15 @@ impl Registry {
             return Err(NexusError::new(ErrorCode::DuplicateConflict, format!("instance {} already registered", d.instance_id)));
         }
         crate::message::negotiate((PROTOCOL, PROTOCOL), (d.protocol_min, d.protocol_max))?;
+        // One clock (NEXUS §7, §11): a second service that drives its own is a second clock.
+        if d.clock_mode == ClockMode::OwnClock {
+            if let Some(other) = self.services.values().find(|o| o.clock_mode == ClockMode::OwnClock) {
+                return Err(NexusError::new(
+                    ErrorCode::DuplicateConflict,
+                    format!("{} drives its own clock and so does {}: a session has one clock", d.instance_id, other.instance_id),
+                ));
+            }
+        }
         for s in &d.authority_scopes {
             if let Some(o) = self.scope_owner.get(s) {
                 return Err(NexusError::new(ErrorCode::DuplicateConflict, format!("scope {s} already owned by {o}")));
@@ -475,7 +505,8 @@ impl Registry {
         self.services.values().filter(|d| d.has(capability)).collect()
     }
 
-    /// Rejects activation when a required capability is absent; never substitutes a local result.
+    /// Rejects activation when a required capability is absent, or a required schema is one no service of that
+    /// engine type declares (`IncompatibleVersion`, I-04); never substitutes a local result.
     pub fn activate(&self, profile: &Profile) -> Result<()> {
         for (engine, caps) in &profile.required {
             for cap in caps {
@@ -483,6 +514,16 @@ impl Registry {
                     return Err(NexusError::new(
                         ErrorCode::MissingCapability,
                         format!("profile requires {engine} capability {cap}"),
+                    ));
+                }
+            }
+        }
+        for (engine, schemas) in &profile.required_schemas {
+            for schema in schemas {
+                if !self.services.values().any(|d| &d.engine_type == engine && d.schemas.iter().any(|s| s == schema)) {
+                    return Err(NexusError::new(
+                        ErrorCode::IncompatibleVersion,
+                        format!("profile requires schema {schema} of {engine}, which no registered {engine} service declares"),
                     ));
                 }
             }

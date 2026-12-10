@@ -53,6 +53,8 @@ struct ExternalWorld {
     /// The world keeps its journal only from this cursor on: a read from before it is `HISTORY_GAP` (the events
     /// between are gone; NEXUS 10, 20).
     retained_from: Cursor,
+    /// The action schemas the world registers in its descriptor (NEXUS 6). None: it declares none.
+    schemas: Vec<String>,
     /// A page that breaks the cursor contract, served once: see [`PageFault`].
     page_fault: std::cell::Cell<Option<PageFault>>,
 }
@@ -96,6 +98,7 @@ impl ExternalWorld {
             max_ticks_per_advance: None,
             overshoot_by: 0,
             retained_from: 0,
+            schemas: Vec::new(),
             page_fault: std::cell::Cell::new(None),
             scopes: vec![family::ENTITIES.into(), family::FACTS.into(), family::HISTORY.into()],
         }
@@ -138,6 +141,7 @@ impl ExternalWorld {
 impl Provider for ExternalWorld {
     fn describe(&self) -> ServiceDescriptor {
         let mut d = ServiceDescriptor::new(&self.id, "external_world", "0.1.0");
+        d.schemas = self.schemas.clone();
         d.authority_scopes = self.scopes.clone();
         d.capabilities = BTreeSet::from([cap::STATE_QUERY.into(), cap::HISTORY_READ.into(), cap::ACTION_SUBMIT.into(), cap::ACTION_STATUS.into()]);
         if self.supports_cancel {
@@ -2218,4 +2222,52 @@ fn a_pending_request_that_breaks_the_pinned_shape_has_a_defined_outcome_and_the_
         vec![("sess:shape:request:req:bad:result", Some("failed"), Some("INVALID_SCHEMA")), ("sess:shape:request:req:nowhere:result", Some("failed"), Some("INVALID_SCHEMA"))]
     );
     assert_eq!(outstanding(&comp), vec!["req:a", "req:b"], "nothing malformed is left outstanding");
+}
+
+#[test]
+fn a_narrative_request_for_an_action_the_world_does_not_register_is_refused_before_anyone_is_asked() {
+    // NEXUS 12.3: "Map graph requests to world operations through registered action schemas." NEXUS 14: "Opportunity
+    // requests shall use world action schemas ... Apply world constraints before accepting a request." The world's
+    // descriptor declares the schemas it registers (NEXUS 6). A request for an action that is not one of them is not
+    // put to the actor it names and is not sent: its outcome is defined (UNKNOWN_REFERENCE, failed) and the narrative
+    // is told. A world that declares no schemas is not checked (rule 1: as before).
+    let obs = Observer::unrestricted("coord");
+    let request = |id: &str, action: &str, actor: Option<&str>| {
+        let mut m = BTreeMap::from([
+            ("request_id".to_string(), Value::from(id)),
+            ("target_adapter".to_string(), "world".into()),
+            ("graph_id".to_string(), "graph:1".into()),
+            ("action_type".to_string(), action.into()),
+        ]);
+        if let Some(a) = actor {
+            m.insert("actor_id".into(), a.into());
+        }
+        Value::Map(m)
+    };
+    let requests = vec![request("req:known", "example:narrow", None), request("req:unknown", "example:unheard_of", None), request("req:actor", "example:unheard_of", Some("actor:1"))];
+    let mut world = ExternalWorld::new("ext:world");
+    world.schemas = vec!["example:narrow".into(), "example:act".into()];
+    let mut comp = Composition::new("sess:sch", &full_slots(), &[&world]).unwrap();
+    let mut agency = AnsweringAgency { answers: BTreeMap::from([("req:actor".to_string(), InterventionDecision::Accept)]), asked: Vec::new() };
+    let mut narrative = AskingNarrative { requests: requests.clone(), inputs: Vec::new() };
+    let rep = comp.step_tick(&mut world, Some(&mut agency), Some(&mut narrative), &obs, 1, 100).unwrap();
+    assert_eq!(world.submitted, vec!["example:narrow".to_string()], "only the registered action reaches the world");
+    assert!(agency.asked.is_empty(), "the actor is not asked about an action the world cannot take: {:?}", agency.asked);
+    assert_eq!(routing(&rep, "req:known"), "completed".into());
+    for id in ["req:unknown", "req:actor"] {
+        let e = rep.routed_requests.iter().find(|r| r.get("request_id").and_then(Value::as_str) == Some(id)).unwrap();
+        assert_eq!((e.get("outcome").and_then(Value::as_str), e.get("status").and_then(Value::as_str)), (Some("UNKNOWN_REFERENCE"), Some("failed")), "{e:?}");
+    }
+    let told: Vec<(&str, Option<&str>)> = narrative.inputs.iter().map(|(op, _, p)| (op.as_str(), p.get("result").and_then(|r| r.get("code")).and_then(Value::as_str))).collect();
+    assert_eq!(told, vec![("sess:sch:request:req:unknown:result", Some("UNKNOWN_REFERENCE")), ("sess:sch:request:req:actor:result", Some("UNKNOWN_REFERENCE"))]);
+    assert_eq!(outstanding(&comp), vec!["req:known"]);
+
+    // A world that declares no schemas: every request is sent, as before.
+    let mut world = ExternalWorld::new("ext:world");
+    let mut comp = Composition::new("sess:sch", &full_slots(), &[&world]).unwrap();
+    let mut agency = AnsweringAgency { answers: BTreeMap::from([("req:actor".to_string(), InterventionDecision::Accept)]), asked: Vec::new() };
+    let mut narrative = AskingNarrative { requests, inputs: Vec::new() };
+    comp.step_tick(&mut world, Some(&mut agency), Some(&mut narrative), &obs, 1, 100).unwrap();
+    assert_eq!(world.submitted, vec!["example:narrow".to_string(), "example:unheard_of".to_string(), "example:unheard_of".to_string()]);
+    assert_eq!(agency.asked, vec!["req:actor".to_string()]);
 }

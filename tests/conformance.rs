@@ -266,3 +266,26 @@ fn the_shape_of_pending_requests_is_pinned_in_the_contract_and_the_conformance_k
     let said = check_pending_requests(&Outbox(vec![with(&[("graph_id", None)])])).unwrap_err();
     assert!(said.contains("graph_id"), "an actor is asked in a graph's name: {said}");
 }
+
+/// I-04: "Activation rejects incompatible required schemas." NEXUS 6: "A service descriptor shall declare its ...
+/// schemas"; NEXUS 3: "A profile shall declare required and optional capabilities. Reject activation when a required
+/// capability is absent." A profile names the schemas it requires of an engine type; activation is refused, naming
+/// the schema, unless a registered service of that type declares it.
+#[test]
+fn i04_activation_rejects_a_required_schema_that_no_service_declares() {
+    let mut registry = nexus::Registry::new();
+    let mut world = ServiceDescriptor::new("world:1", "edict", "0.1.0");
+    world.schemas = vec!["core:emit".into(), "core:transfer".into()];
+    registry.register(world).unwrap();
+    registry.register(ServiceDescriptor::new("agency:1", "animus", "0.1.0")).unwrap();
+
+    registry.activate(&Profile::of(ProfileKind::InProcess).require_schemas("edict", &["core:emit", "core:transfer"])).unwrap();
+    let err = registry.activate(&Profile::of(ProfileKind::InProcess).require_schemas("edict", &["core:emit", "core:appoint"])).unwrap_err();
+    assert_eq!(err.code, ErrorCode::IncompatibleVersion);
+    assert!(err.message.contains("core:appoint") && err.message.contains("edict"), "{}", err.message);
+    // Another engine type's schemas do not count, and a type with no service has none.
+    assert_eq!(registry.activate(&Profile::of(ProfileKind::InProcess).require_schemas("animus", &["core:emit"])).unwrap_err().code, ErrorCode::IncompatibleVersion);
+    assert_eq!(registry.activate(&Profile::of(ProfileKind::InProcess).require_schemas("omen", &["core:emit"])).unwrap_err().code, ErrorCode::IncompatibleVersion);
+    // Capabilities are still checked beside them.
+    assert_eq!(registry.activate(&Profile::of(ProfileKind::InProcess).require("edict", &[cap::STATE_QUERY]).require_schemas("edict", &["core:emit"])).unwrap_err().code, ErrorCode::MissingCapability);
+}

@@ -12,7 +12,7 @@ use crate::id::{Cursor, Frontier, Revision, Tick};
 use crate::json;
 use crate::message::{req, req_int, req_str, str_list, Event, Intent, Receipt, Status};
 use crate::ownership::{family, Authority, OwnershipMap, Slots};
-use crate::provider::{journal, EventFilter, Observer, Provider};
+use crate::provider::{journal, ClockMode, EventFilter, Observer, Provider};
 use crate::value::Value;
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -155,19 +155,40 @@ pub struct Composition {
     agency_tick_unit: u64,
     narrative_tick_unit: u64,
     pending_wakes: BTreeMap<ScheduledPart, Vec<String>>,
+    /// The clock mode the world's descriptor declares (NEXUS §6): an observed world is read and never advanced or
+    /// written.
+    world_clock_mode: ClockMode,
 }
 
 impl Composition {
     /// Builds a composition from the filled slots and the participating providers' descriptors.
     /// Registers each provider's declared `authority_scopes` as `Write` grants on top of the
     /// reference profile; overlapping writers without disjoint partitions are refused (I-05).
+    ///
+    /// Each descriptor's `clock_mode` is read (NEXUS §6, §11): a provider that drives its own clock is the clock the
+    /// slots name, and is registered as the clock owner, or it is refused (`NotAuthorised`: "Other services shall not
+    /// advance it independently"); a world whose clock is observed is read and never advanced or written.
     pub fn new(session_id: &str, slots: &Slots, providers: &[&dyn Provider]) -> Result<Self> {
         let mut ownership = OwnershipMap::reference(slots)?;
+        let mut coordinator = Coordinator::new(session_id, CoordinatorLimits::default());
+        let mut world_clock_mode = ClockMode::HostDriven;
         let mut world_tick_unit = 1_u64;
         let mut agency_tick_unit = 1_u64;
         let mut narrative_tick_unit = 1_u64;
         for p in providers {
             let desc = p.describe();
+            if desc.clock_mode == ClockMode::OwnClock {
+                if desc.instance_id != slots.clock {
+                    return Err(NexusError::new(
+                        ErrorCode::NotAuthorised,
+                        format!("{} drives its own clock, and the composition's clock is {}: one clock authorizes each tick", desc.instance_id, slots.clock),
+                    ));
+                }
+                coordinator.register_clock(desc.instance_id.clone());
+            }
+            if slots.world.as_deref() == Some(desc.instance_id.as_str()) {
+                world_clock_mode = desc.clock_mode;
+            }
             if let Some(u) = desc.tick_unit {
                 if u == 0 {
                     return Err(NexusError::new(ErrorCode::InvalidSchema, "tick_unit must be positive"));
@@ -193,7 +214,7 @@ impl Composition {
         // The reference profile and the declared scopes, before anything is registered at run time (AUTH-005).
         let content_hash = json::hash(&ownership.to_value());
         Ok(Composition {
-            coordinator: Coordinator::new(session_id, CoordinatorLimits::default()),
+            coordinator,
             ownership,
             content_hash,
             world_cursor: 0,
@@ -208,6 +229,7 @@ impl Composition {
             agency_tick_unit,
             narrative_tick_unit,
             pending_wakes: BTreeMap::new(),
+            world_clock_mode,
         })
     }
 
@@ -477,6 +499,39 @@ impl Composition {
     /// `code` `HISTORY_GAP` (OMEN 22.2 names it either way).
     fn history_gap(epoch: &Value) -> bool {
         epoch.get("history_gap").and_then(Value::as_bool) == Some(true) || epoch.get("code").and_then(Value::as_str) == Some(ErrorCode::HistoryGap.as_str())
+    }
+
+    /// The refusal of a write to a world whose clock is observed.
+    fn observed_world() -> NexusError {
+        NexusError::new(ErrorCode::NotAuthorised, "the world's clock is observed: it is read, and takes no intent (NEXUS §3)")
+    }
+
+    /// Tells the narrative that its request is over and failed, as a task result (NEXUS §12.3), and gives the routed
+    /// entry that says so.
+    fn fail_request(
+        narrative: Option<&mut (dyn NarrativeRunner + '_)>,
+        narrative_inputs: &mut Vec<RecordedNarrativeInput>,
+        request_id: &str,
+        operation_id: &str,
+        e: &NexusError,
+    ) -> Result<Value> {
+        let payload = Value::map([
+            ("request_id", request_id.into()),
+            ("status", "failed".into()),
+            ("result", Value::map([("code", e.code.as_str().into()), ("message", e.message.as_str().into())])),
+        ]);
+        if let Some(nar) = narrative {
+            let input_op_id = format!("{operation_id}:result");
+            nar.submit_narrative_input(&input_op_id, INPUT_RECORD_TASK_RESULT, payload.clone())?;
+            narrative_inputs.push(RecordedNarrativeInput { operation_id: input_op_id, input_type: INPUT_RECORD_TASK_RESULT.into(), payload });
+        }
+        Ok(Value::map([
+            ("request_id", request_id.into()),
+            ("operation_id", operation_id.into()),
+            ("outcome", e.code.as_str().into()),
+            ("status", "failed".into()),
+            ("message", e.message.as_str().into()),
+        ]))
     }
 
     /// Whether a page read from `after` continues from it (NEXUS §10: the provider cursor contract): `next_cursor` is
@@ -793,8 +848,15 @@ impl Composition {
         // subject to the in-flight limit (I-20): an intent beyond it is not sent, and its receipt is the
         // coordinator's refusal, which reaches the agency with the others' once the world commits.
         self.coordinator.advance_barrier(Barrier::B3WorldCommit)?;
+        // A world whose clock is observed is followed, not driven (NEXUS §3: the observation profile "shall not issue
+        // world-changing requests"): it is asked to take no intent and not to advance; the tick is its own frontier.
+        let observed = self.world_clock_mode == ClockMode::Observed;
         let mut submitted_receipts = Vec::with_capacity(collected.len());
         for intent in &collected {
+            if observed {
+                submitted_receipts.push(Receipt::rejected(&intent.operation_id, &Self::observed_world()));
+                continue;
+            }
             let receipt = match self.coordinator.track_in_flight(&intent.operation_id) {
                 Ok(()) => match world.submit(intent) {
                     Ok(r) => r,
@@ -814,7 +876,8 @@ impl Composition {
             }
             submitted_receipts.push(receipt);
         }
-        let world_frontier = match world.advance_to(target_tick, budget) {
+        let advanced = if observed { world.get_frontier(journal::WORLD) } else { world.advance_to(target_tick, budget) };
+        let world_frontier = match advanced {
             Ok(f) if f.tick < target_tick => {
                 // The world stopped short of the authorized tick (its budget): the tick did not happen, and the frontier it
                 // reached is not this tick's (NEXUS §11: no partially committed tick is a public frontier).
@@ -1044,6 +1107,9 @@ impl Composition {
         // Requests for the world go to the world through the contract, as intents under the registered action
         // schema (NEXUS §12.3, §14): the narrative never changes world state itself.
         let mut routed: Vec<Value> = Vec::new();
+        // The action schemas the world registers (NEXUS §6, §12.3): a world that declares some takes a request only
+        // under one of them.
+        let registered: Vec<String> = if narrative_requests.is_empty() { Vec::new() } else { world.describe().schemas };
         for (index, entry) in narrative_requests.iter().enumerate() {
             // A request for another target (the host, a disclosure) is the host's to route.
             if entry.get("target_adapter").and_then(Value::as_str).is_some_and(|t| t != request_target::WORLD) {
@@ -1082,6 +1148,21 @@ impl Composition {
             let request_id = r.request_id.clone();
             let operation_id = format!("{}:request:{}", self.coordinator.session_id, request_id);
             let actor = r.actor_id.clone();
+            // NEXUS §14: "Apply world constraints before accepting a request." A world that is only observed takes
+            // none, and a world takes a request only under an action schema it registers (NEXUS §12.3: "Map graph
+            // requests to world operations through registered action schemas"). Such a request is over before any
+            // actor is asked: the narrative is told, and nothing is sent.
+            let unroutable = if observed {
+                Some(Self::observed_world())
+            } else if !registered.is_empty() && !registered.iter().any(|s| s == &r.action_type) {
+                Some(NexusError::new(ErrorCode::UnknownReference, format!("the world registers no action schema {:?}", r.action_type)))
+            } else {
+                None
+            };
+            if let Some(e) = unroutable {
+                routed.push(Self::fail_request(narrative.as_deref_mut(), &mut narrative_inputs, &request_id, &operation_id, &e)?);
+                continue;
+            }
             // NEXUS §11: reject lossy tick_unit mappings for deadlines that require exact time.
             if let Some(deadline) = r.deadline_tick {
                 Self::map_deadline(deadline, self.world_tick_unit)?;

@@ -21,6 +21,10 @@ struct ClockWorld {
     scheduled_inputs: BTreeMap<Tick, Vec<String>>,
     events: Vec<Event>,
     receipts: BTreeMap<String, Receipt>,
+    clock_mode: nexus::provider::ClockMode,
+    /// How often the composition asked it to advance, to submit and to cancel.
+    advance_calls: usize,
+    submit_calls: usize,
 }
 
 impl ClockWorld {
@@ -33,6 +37,9 @@ impl ClockWorld {
             scheduled_inputs: BTreeMap::new(),
             events: Vec::new(),
             receipts: BTreeMap::new(),
+            clock_mode: nexus::provider::ClockMode::HostDriven,
+            advance_calls: 0,
+            submit_calls: 0,
         }
     }
 
@@ -75,6 +82,7 @@ impl Provider for ClockWorld {
             cap::ACTION_STATUS.into(),
         ]);
         d.tick_unit = self.tick_unit;
+        d.clock_mode = self.clock_mode;
         d
     }
 
@@ -107,6 +115,7 @@ impl Provider for ClockWorld {
     }
 
     fn submit(&mut self, intent: &Intent) -> Result<Receipt> {
+        self.submit_calls += 1;
         self.emit(self.tick, &intent.action_type, Some(intent.operation_id.clone()));
         let r = Receipt::new(&intent.operation_id, Status::Completed);
         self.receipts.insert(intent.operation_id.clone(), r.clone());
@@ -123,6 +132,7 @@ impl Provider for ClockWorld {
 
 impl Advance for ClockWorld {
     fn advance_to(&mut self, target: Tick, _budget: usize) -> Result<Frontier> {
+        self.advance_calls += 1;
         while self.tick < target {
             self.tick += 1;
             let t = self.tick;
@@ -402,4 +412,123 @@ fn a_lossy_tick_unit_mapping_for_a_deadline_is_refused() {
     ])];
     let rep = comp.step_tick(&mut world, None, Some(&mut narrative), &obs, 10, 100).unwrap();
     assert_eq!(rep.tick, 10);
+}
+
+/// An agency that asks the world for one action at every tick it is asked, and keeps what it was told.
+struct ActingAgency {
+    outcomes: Vec<(String, Status, Option<ErrorCode>)>,
+    shown: Vec<u64>,
+}
+
+impl DecisionCollector for ActingAgency {
+    fn collect_decisions(&mut self, _tx_id: &str, tick: Tick, _world: &dyn Provider, _observer: &Observer, _budget: usize) -> Result<Vec<Intent>> {
+        Ok(vec![Intent {
+            operation_id: format!("op:{tick}"),
+            issuer_id: "agency:1".into(),
+            actor_ref: None,
+            action_type: "example:act".into(),
+            schema_version: 1,
+            effective_tick: Some(tick),
+            expected_revisions: BTreeMap::new(),
+            execution_epoch: None,
+            parameters: Value::map([]),
+        }])
+    }
+    fn commit_decisions(&mut self, _tx_id: &str) -> Result<()> {
+        Ok(())
+    }
+    fn abort_decisions(&mut self, _tx_id: &str) -> Result<()> {
+        Ok(())
+    }
+    fn observe_events(&mut self, events: &[Event]) -> Result<()> {
+        self.shown.extend(events.iter().map(|e| e.sequence));
+        Ok(())
+    }
+    fn apply_outcome(&mut self, receipt: &Receipt) -> Result<()> {
+        self.outcomes.push((receipt.operation_id.clone(), receipt.status, receipt.code));
+        Ok(())
+    }
+}
+
+#[test]
+fn a_provider_that_drives_its_own_clock_is_the_composition_s_clock_owner_or_is_refused() {
+    // NEXUS 6: "A service descriptor shall declare its ... clock mode". NEXUS 11: "The clock owner shall authorize
+    // each target logical tick. Other services shall not advance it independently. Support ... externally driven
+    // clocks." NEXUS 7: logical time has one designated clock authority. A provider whose descriptor says it drives
+    // its own clock (`ClockMode::OwnClock`) is a second clock unless it is the one the slots name: a composition
+    // whose clock is another's refuses it; one whose clock it is registers it as the clock owner, so a tick is
+    // authorized in its name and in no other.
+    let obs = Observer::unrestricted("coord");
+    let mut world = ClockWorld::new("world:1");
+    world.clock_mode = nexus::provider::ClockMode::OwnClock;
+
+    let host_clock = Slots { clock: "host:clock".into(), world: Some("world:1".into()), ..Slots::default() };
+    let err = Composition::new("sess:own", &host_clock, &[&world]).err().expect("a second clock is refused");
+    assert_eq!(err.code, ErrorCode::NotAuthorised);
+    assert!(err.message.contains("world:1") && err.message.contains("host:clock"), "{}", err.message);
+
+    let own_clock = Slots { clock: "world:1".into(), world: Some("world:1".into()), ..Slots::default() };
+    let mut comp = Composition::new("sess:own", &own_clock, &[&world]).unwrap();
+    assert_eq!(comp.coordinator.clock_owner(), Some("world:1"), "the provider that drives the clock is its registered owner");
+    assert_eq!(comp.step_tick(&mut world, None, None, &obs, 1, 100).unwrap_err().code, ErrorCode::NotAuthorised, "a tick in no one's name is refused");
+    assert_eq!(comp.step_tick_as("host:clock", &mut world, None, None, &obs, 1, 100).unwrap_err().code, ErrorCode::NotAuthorised);
+    assert_eq!(world.tick, 0, "nothing advanced it");
+    let rep = comp.step_tick_as("world:1", &mut world, None, None, &obs, 1, 100).unwrap();
+    assert_eq!((rep.tick, world.tick), (1, 1));
+
+    // A host-driven provider (the default) leaves the clock to whoever the host registers, as before.
+    let mut world = ClockWorld::new("world:1");
+    let mut comp = Composition::new("sess:host", &host_clock, &[&world]).unwrap();
+    assert_eq!(comp.coordinator.clock_owner(), None);
+    comp.step_tick(&mut world, None, None, &obs, 1, 100).unwrap();
+
+    // The registry holds one clock too: a second service that drives its own is refused.
+    let mut registry = nexus::Registry::new();
+    let own = |id: &str| {
+        let mut d = ServiceDescriptor::new(id, "clock_world", "0.1.0");
+        d.clock_mode = nexus::provider::ClockMode::OwnClock;
+        d
+    };
+    registry.register(own("clock:a")).unwrap();
+    let err = registry.register(own("clock:b")).unwrap_err();
+    assert_eq!(err.code, ErrorCode::DuplicateConflict);
+    assert!(err.message.contains("clock:a"), "{}", err.message);
+    registry.register(ServiceDescriptor::new("world:2", "clock_world", "0.1.0")).unwrap();
+}
+
+#[test]
+fn an_observed_world_is_read_and_never_advanced_or_written() {
+    // NEXUS 3: the observation profile has "read-only providers and observers" on an "observed clock", and "shall not
+    // issue world-changing requests". A world whose descriptor says its clock is observed (`ClockMode::Observed`) is
+    // followed, not driven: the composition never asks it to advance, to take an intent or to cancel one. A tick is
+    // the world's own frontier, read at B3; an agency's intent and a narrative's request for it have a defined
+    // outcome (rejected, NOT_AUTHORISED); its committed events are delivered as from any world.
+    let slots = Slots { clock: "host:clock".into(), world: Some("world:1".into()), agency: Some("agency:1".into()), narrative: Some("narrative:1".into()), ..Slots::default() };
+    let obs = Observer::unrestricted("coord");
+    let mut world = ClockWorld::new("world:1");
+    world.clock_mode = nexus::provider::ClockMode::Observed;
+    let mut comp = Composition::new("sess:obs", &slots, &[&world]).unwrap();
+    let mut agency = ActingAgency { outcomes: Vec::new(), shown: Vec::new() };
+    let mut narrative = TrackingNarrative::new();
+    narrative.requests = vec![Value::map([("request_id", "req:1".into()), ("target_adapter", "world".into()), ("action_type", "example:act".into())])];
+
+    // The observed world moves by itself to tick 2 (two events); the host steps the composition to where it is.
+    world.tick = 2;
+    world.emit(1, "world:tick", None);
+    world.emit(2, "world:tick", None);
+    let rep = comp.step_tick(&mut world, Some(&mut agency), Some(&mut narrative), &obs, 2, 100).unwrap();
+    assert_eq!((world.advance_calls, world.submit_calls), (0, 0), "never advanced, never written");
+    assert_eq!((rep.tick, rep.world_frontier.as_ref().map(|f| f.tick)), (2, Some(2)), "the tick is the world's own frontier");
+    assert_eq!(agency.outcomes, vec![("op:2".to_string(), Status::Rejected, Some(ErrorCode::NotAuthorised))], "the agency's intent has a defined outcome");
+    assert_eq!(agency.shown, vec![1, 2], "what the world committed is delivered");
+    assert_eq!(narrative.ran_ticks, vec![2]);
+    let routed = rep.routed_requests.iter().find(|r| r.get("request_id").and_then(Value::as_str) == Some("req:1")).expect("the request has an entry");
+    assert_eq!((routed.get("outcome").and_then(Value::as_str), routed.get("status").and_then(Value::as_str)), (Some("NOT_AUTHORISED"), Some("failed")), "{routed:?}");
+    assert_eq!(world.events.len(), 2, "the journal is the world's alone");
+
+    // A target the observed world has not reached did not happen: nobody may advance it there.
+    let err = comp.step_tick(&mut world, Some(&mut agency), Some(&mut narrative), &obs, 5, 100).unwrap_err();
+    assert_eq!(err.code, ErrorCode::WorkLimitReached);
+    assert_eq!((err.details.get("target_tick").and_then(Value::as_int), err.details.get("frontier_tick").and_then(Value::as_int)), (Some(5), Some(2)));
+    assert_eq!((world.advance_calls, world.submit_calls, world.tick), (0, 0, 2));
 }
