@@ -2513,3 +2513,61 @@ fn the_presentation_journal_is_the_host_s_to_write_and_is_kept_apart_from_what_a
     let mut comp = Composition::new("sess:p0", &full_slots(), &[&world]).unwrap();
     assert_eq!(comp.record_presentation("host:1", shown("unowned")).unwrap_err().code, ErrorCode::NotAuthorised);
 }
+
+/// A narrative that keeps a request in its outbox until it is told how the request ended, as OMEN's
+/// `read_pending_requests` lists every request whose status is not terminal.
+struct OutboxNarrative {
+    open: Vec<Value>,
+    results: Vec<(String, Value)>,
+}
+
+impl NarrativeRunner for OutboxNarrative {
+    fn run_epoch(&mut self, _world: &dyn Provider, _observer: &Observer, _budget: usize) -> Result<Value> {
+        Ok(Value::Null)
+    }
+    fn pending_requests(&self) -> Vec<Value> {
+        self.open.clone()
+    }
+    fn submit_narrative_input(&mut self, operation_id: &str, _input_type: &str, payload: Value) -> Result<Receipt> {
+        let id = payload.get("request_id").and_then(Value::as_str).unwrap_or_default().to_string();
+        self.open.retain(|r| r.get("request_id").and_then(Value::as_str) != Some(id.as_str()));
+        self.results.push((operation_id.into(), payload));
+        Ok(Receipt::new(operation_id, Status::Completed))
+    }
+}
+
+#[test]
+fn i12_a_request_outstanding_at_the_world_is_not_routed_again_while_the_narrative_still_lists_it() {
+    // NEXUS 22, I-12: "Duplicate messages cannot duplicate effects." NEXUS 12.3: "Map `read_pending_requests` to the
+    // coordinator outbox ... Deliver terminal outcomes only after the authoritative owner commits them." A narrative
+    // lists a request until it is told how it ended; a world that takes three ticks to commit it leaves it listed at
+    // the narrative's next runs. The composition sent it once: it is sent once, its effect is committed once, and the
+    // narrative is told once.
+    let mut world = ExternalWorld::new("ext:world");
+    world.queue_then_complete = true;
+    world.completes_after = 3;
+    let mut comp = Composition::new("sess:dup", &full_slots(), &[&world]).unwrap();
+    let mut narrative = OutboxNarrative {
+        open: vec![Value::map([
+            ("request_id", "req:slow".into()),
+            ("target_adapter", "world".into()),
+            ("action_type", "example:slow".into()),
+            ("parameters", Value::Map(BTreeMap::new())),
+        ])],
+        results: Vec::new(),
+    };
+    let obs = Observer::unrestricted("coord");
+    let mut routed_at = Vec::new();
+    for t in 1..=6 {
+        let rep = comp.step_tick(&mut world, None, Some(&mut narrative), &obs, t, 100).unwrap();
+        if rep.routed_requests.iter().any(|r| r.get("request_id").and_then(Value::as_str) == Some("req:slow") && r.get("outcome").and_then(Value::as_str) == Some("queued")) {
+            routed_at.push(t);
+        }
+    }
+    assert_eq!(routed_at, vec![1], "routed once, at the tick it was first listed");
+    assert_eq!(world.submitted, vec!["example:slow".to_string()], "the world was sent it once");
+    assert_eq!(world.events.iter().filter(|e| e.event_type == "example:slow").count(), 1, "its effect is committed once");
+    assert_eq!(narrative.results.len(), 1, "the narrative is told once: {:?}", narrative.results);
+    assert_eq!(narrative.results[0].1.get("status").and_then(Value::as_str), Some("completed"));
+    assert!(narrative.open.is_empty() && outstanding(&comp).is_empty());
+}

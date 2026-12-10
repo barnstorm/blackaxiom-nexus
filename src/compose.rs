@@ -879,7 +879,8 @@ impl Composition {
     /// - B5: run `narrative` epoch (if present) against the committed world frontier (I-10: does not advance world time).
     ///   An epoch that reports a gap in the world's event stream suspends the narrative's scope (I-15); the narrative is
     ///   still asked at each B5, and the first epoch without a gap resumes it (NEXUS §10: recover and resynchronize).
-    /// - B6: collect outgoing narrative requests. Skipped while the narrative's scope is suspended.
+    /// - B6: collect outgoing narrative requests. Skipped while the narrative's scope is suspended. A request still
+    ///   outstanding at the world is not sent again (I-12).
     /// - B7: publish tick report.
     pub fn step_tick<W>(
         &mut self,
@@ -1834,6 +1835,13 @@ impl Composition {
                 }
             };
             let request_id = r.request_id.clone();
+            // A request already sent and outstanding at the world is not sent again (I-12: "Duplicate messages cannot
+            // duplicate effects"). A narrative lists a request until it is told how it ended (NEXUS 12.3), so one the
+            // world has not finished is still listed at the narrative's next runs; its result is delivered at the B4
+            // after the world commits it.
+            if self.outstanding_requests.iter().any(|(id, _, _)| id == &request_id) {
+                continue;
+            }
             let operation_id = format!("{}:request:{}", self.coordinator.session_id, request_id);
             let actor = r.actor_id.clone();
             // NEXUS §14: "Apply world constraints before accepting a request." A world that is only observed takes
