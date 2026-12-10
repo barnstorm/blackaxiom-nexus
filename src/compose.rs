@@ -620,8 +620,8 @@ impl Composition {
     /// The payload is the composition's coordination state: the world cursor (the events delivered at B4 so far),
     /// the narrative requests outstanding at the world with their operation ids, the final receipts owed to the
     /// agency, the transaction counter with the coordinator's record (tick, barrier, transaction decisions), and
-    /// the authority map as registered (decision controllers included, AUTH-005), and the coordinator's and the
-    /// presentation journal as kept (NEXUS §10). Its engine version is this crate's. A host adds it to its
+    /// the authority map as registered (decision controllers included, AUTH-005), the coordinator's and the
+    /// presentation journal as kept (NEXUS §10), and the parts' intervals with the wakes owed (NX-02). Its engine version is this crate's. A host adds it to its
     /// [`CoordinatedCheckpoint`](crate::CoordinatedCheckpoint) beside the engines' components.
     pub fn checkpoint(&self) -> Value {
         let payload = Value::map([
@@ -646,6 +646,8 @@ impl Composition {
                 Value::map([(journal::COORDINATOR, self.coordinator_journal.to_value()), (journal::PRESENTATION, self.presentation_journal.to_value())]),
             ),
             ("journaled_suspended", Value::List(self.journaled_suspended.iter().map(|s| s.as_str().into()).collect())),
+            ("schedules", self.schedules_value()),
+            ("wakes", self.wakes_value()),
         ]);
         ComponentCheckpoint {
             instance_id: self.coordinator.session_id.clone(),
@@ -718,6 +720,16 @@ impl Composition {
             coordinator_journal.restore(req(journals, journal::COORDINATOR)?)?;
             presentation_journal.restore(req(journals, journal::PRESENTATION)?)?;
         }
+        // The parts' intervals and the wakes owed (NEXUS 18: the clock and the phase continuation). A checkpoint
+        // written before they were kept has neither: the composition keeps what the host configured.
+        let schedules = match p.get("schedules") {
+            Some(v) if *v != Value::Null => Some(Self::schedules_from(v)?),
+            _ => None,
+        };
+        let wakes = match p.get("wakes") {
+            Some(v) if *v != Value::Null => Some(Self::wakes_from(v)?),
+            _ => None,
+        };
         let journaled_suspended: BTreeSet<String> = match p.get("journaled_suspended") {
             Some(Value::List(_)) => str_list(p, "journaled_suspended")?.into_iter().collect(),
             _ => coordinator.suspended_scopes().map(str::to_string).collect(),
@@ -725,6 +737,13 @@ impl Composition {
         self.coordinator_journal = coordinator_journal;
         self.presentation_journal = presentation_journal;
         self.journaled_suspended = journaled_suspended;
+        if let Some((agency_schedule, narrative_schedule)) = schedules {
+            self.agency_schedule = agency_schedule;
+            self.narrative_schedule = narrative_schedule;
+        }
+        if let Some(wakes) = wakes {
+            self.pending_wakes = wakes;
+        }
         self.world_cursor = world_cursor;
         self.tx_counter = tx_counter;
         self.outstanding_requests = outstanding_requests;
@@ -938,23 +957,49 @@ impl Composition {
     /// owner, the intervals, the wakes owed, the scopes suspended, the coordinator's limits, the authority map and the
     /// journals' retention. All of it is the host's to set between steps; a replay sets it again from the record.
     fn scheduling(&self) -> Value {
+        let count = |n: usize| Value::from(n.min(i64::MAX as usize) as i64);
+        Value::map([
+            ("clock_owner", self.coordinator.clock_owner().map(Value::from).unwrap_or(Value::Null)),
+            ("schedules", self.schedules_value()),
+            ("wakes", self.wakes_value()),
+            ("suspended_scopes", Value::List(self.coordinator.suspended_scopes().map(Value::from).collect())),
+            ("limits", Value::map([("max_in_flight", count(self.coordinator.limits.max_in_flight)), ("max_queue_depth", count(self.coordinator.limits.max_queue_depth))])),
+            ("ownership", self.ownership.to_value()),
+            ("journal_retention", count(self.coordinator_journal.retention())),
+        ])
+    }
+
+    /// The parts' intervals, by part name.
+    fn schedules_value(&self) -> Value {
         let mut schedules = BTreeMap::new();
         for (part, schedule) in [(ScheduledPart::Agency, &self.agency_schedule), (ScheduledPart::Narrative, &self.narrative_schedule)] {
             if let Some(s) = schedule {
                 schedules.insert(part.as_str().to_string(), s.to_value());
             }
         }
-        let wakes = self.pending_wakes.iter().map(|(part, reasons)| (part.as_str().to_string(), Value::List(reasons.iter().map(|r| r.as_str().into()).collect()))).collect();
-        let count = |n: usize| Value::from(n.min(i64::MAX as usize) as i64);
-        Value::map([
-            ("clock_owner", self.coordinator.clock_owner().map(Value::from).unwrap_or(Value::Null)),
-            ("schedules", Value::Map(schedules)),
-            ("wakes", Value::Map(wakes)),
-            ("suspended_scopes", Value::List(self.coordinator.suspended_scopes().map(Value::from).collect())),
-            ("limits", Value::map([("max_in_flight", count(self.coordinator.limits.max_in_flight)), ("max_queue_depth", count(self.coordinator.limits.max_queue_depth))])),
-            ("ownership", self.ownership.to_value()),
-            ("journal_retention", count(self.coordinator_journal.retention())),
-        ])
+        Value::Map(schedules)
+    }
+
+    /// The wakes owed, by part name, each with its reasons in the order asked.
+    fn wakes_value(&self) -> Value {
+        Value::Map(self.pending_wakes.iter().map(|(part, reasons)| (part.as_str().to_string(), Value::List(reasons.iter().map(|r| r.as_str().into()).collect()))).collect())
+    }
+
+    /// Reads what [`schedules_value`](Self::schedules_value) wrote: the agency's and the narrative's interval.
+    fn schedules_from(v: &Value) -> Result<(Option<PartSchedule>, Option<PartSchedule>)> {
+        let schedule = |part: ScheduledPart| v.get(part.as_str()).map(PartSchedule::from_value).transpose();
+        Ok((schedule(ScheduledPart::Agency)?, schedule(ScheduledPart::Narrative)?))
+    }
+
+    /// Reads what [`wakes_value`](Self::wakes_value) wrote.
+    fn wakes_from(v: &Value) -> Result<BTreeMap<ScheduledPart, Vec<String>>> {
+        let invalid = |m: &str| NexusError::new(ErrorCode::InvalidSchema, format!("wakes: {m}"));
+        let mut pending_wakes = BTreeMap::new();
+        for part in v.as_map().ok_or_else(|| invalid("an object by part"))?.keys() {
+            let scheduled = ScheduledPart::parse(part).ok_or_else(|| invalid("a wake is the agency's or the narrative's"))?;
+            pending_wakes.insert(scheduled, str_list(v, part)?);
+        }
+        Ok(pending_wakes)
     }
 
     /// Sets what [`scheduling`](Self::scheduling) wrote (a replay, NEXUS §19).
@@ -964,15 +1009,8 @@ impl Composition {
             None | Some(Value::Null) => None,
             Some(o) => Some(o.as_str().ok_or_else(|| invalid("clock_owner is text or null"))?.to_string()),
         };
-        let schedules = req(v, "schedules")?;
-        let schedule = |part: ScheduledPart| schedules.get(part.as_str()).map(PartSchedule::from_value).transpose();
-        let (agency_schedule, narrative_schedule) = (schedule(ScheduledPart::Agency)?, schedule(ScheduledPart::Narrative)?);
-        let mut pending_wakes = BTreeMap::new();
-        let wakes = req(v, "wakes")?;
-        for part in wakes.as_map().ok_or_else(|| invalid("wakes is an object"))?.keys() {
-            let scheduled = ScheduledPart::parse(part).ok_or_else(|| invalid("a wake is the agency's or the narrative's"))?;
-            pending_wakes.insert(scheduled, str_list(wakes, part)?);
-        }
+        let (agency_schedule, narrative_schedule) = Self::schedules_from(req(v, "schedules")?)?;
+        let pending_wakes = Self::wakes_from(req(v, "wakes")?)?;
         let suspended: BTreeSet<String> = str_list(v, "suspended_scopes")?.into_iter().collect();
         let limits = req(v, "limits")?;
         let count = |key: &str| usize::try_from(req_int(limits, key)?).map_err(|_| invalid("a limit is not negative"));

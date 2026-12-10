@@ -558,3 +558,37 @@ fn an_observed_world_is_read_and_never_advanced_or_written() {
     assert_eq!((err.details.get("target_tick").and_then(Value::as_int), err.details.get("frontier_tick").and_then(Value::as_int)), (Some(5), Some(2)));
     assert_eq!((world.advance_calls, world.submit_calls, world.tick), (0, 0, 2));
 }
+
+#[test]
+fn a_wake_owed_and_the_intervals_survive_the_coordinator_checkpoint() {
+    // NEXUS 18: "Record component version, content hash, state hash, frontier, cursors, outbox, receipt index, clock,
+    // lease epochs, transaction decisions, and phase continuation." A wake the host asked for and the parts' intervals
+    // are the composition's scheduling: a composition restored from the checkpoint runs the woken part at the next tick
+    // and the others on their intervals, as the original would have.
+    let slots = Slots {
+        clock: "host:clock".into(),
+        world: Some("world:1".into()),
+        agency: Some("agency:1".into()),
+        narrative: Some("narrative:1".into()),
+        ..Slots::default()
+    };
+    let obs = Observer::unrestricted("coord");
+    let mut world = ClockWorld::new("world:1");
+    let mut comp = Composition::new("sess:wcp", &slots, &[&world]).unwrap();
+    comp.set_schedule(ScheduledPart::Agency, PartSchedule::every(5).unwrap());
+    comp.set_schedule(ScheduledPart::Narrative, PartSchedule::every(2).unwrap());
+    let (mut agency, mut narrative) = (TrackingAgency::new(), TrackingNarrative::new());
+    comp.step_tick(&mut world, Some(&mut agency), Some(&mut narrative), &obs, 1, 100).unwrap();
+    comp.wake(ScheduledPart::Agency, "threat");
+    let saved = comp.checkpoint();
+
+    let mut restored = Composition::new("sess:wcp", &slots, &[&world]).unwrap();
+    restored.restore(&saved).unwrap();
+    assert_eq!(restored.checkpoint(), saved, "the restored coordinator is the saved one");
+    let (mut agency, mut narrative) = (TrackingAgency::new(), TrackingNarrative::new());
+    for t in 2..=5 {
+        restored.step_tick(&mut world, Some(&mut agency), Some(&mut narrative), &obs, t, 100).unwrap();
+    }
+    assert_eq!(agency.ran_ticks, vec![2, 5], "the wake owed runs the agency at tick 2, then its interval of 5");
+    assert_eq!(narrative.ran_ticks, vec![2, 4], "the narrative keeps its interval of 2");
+}
