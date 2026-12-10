@@ -628,7 +628,8 @@ impl Composition {
     /// the narrative requests outstanding at the world with their operation ids, the final receipts owed to the
     /// agency, the transaction counter with the coordinator's record (tick, barrier, transaction decisions), and
     /// the authority map as registered (decision controllers included, AUTH-005), the coordinator's and the
-    /// presentation journal as kept (NEXUS §10), and the parts' intervals with the wakes owed (NX-02). Its engine version is this crate's. A host adds it to its
+    /// presentation journal as kept (NEXUS §10), and the wakes owed (NX-02). The parts' intervals are the host's
+    /// configuration, set again by the host after a restore, as the slots are. Its engine version is this crate's. A host adds it to its
     /// [`CoordinatedCheckpoint`](crate::CoordinatedCheckpoint) beside the engines' components.
     pub fn checkpoint(&self) -> Value {
         let payload = Value::map([
@@ -653,7 +654,6 @@ impl Composition {
                 Value::map([(journal::COORDINATOR, self.coordinator_journal.to_value()), (journal::PRESENTATION, self.presentation_journal.to_value())]),
             ),
             ("journaled_suspended", Value::List(self.journaled_suspended.iter().map(|s| s.as_str().into()).collect())),
-            ("schedules", self.schedules_value()),
             ("wakes", self.wakes_value()),
         ]);
         ComponentCheckpoint {
@@ -727,12 +727,9 @@ impl Composition {
             coordinator_journal.restore(req(journals, journal::COORDINATOR)?)?;
             presentation_journal.restore(req(journals, journal::PRESENTATION)?)?;
         }
-        // The parts' intervals and the wakes owed (NEXUS 18: the clock and the phase continuation). A checkpoint
-        // written before they were kept has neither: the composition keeps what the host configured.
-        let schedules = match p.get("schedules") {
-            Some(v) if *v != Value::Null => Some(Self::schedules_from(v)?),
-            _ => None,
-        };
+        // The wakes owed (NEXUS 18: the phase continuation). A checkpoint written before they were kept has none. The
+        // parts' intervals are not in it: they are the host's configuration (it sets them, and sets them again on a
+        // restore, as it fills the slots), not a second copy here.
         let wakes = match p.get("wakes") {
             Some(v) if *v != Value::Null => Some(Self::wakes_from(v)?),
             _ => None,
@@ -744,10 +741,6 @@ impl Composition {
         self.coordinator_journal = coordinator_journal;
         self.presentation_journal = presentation_journal;
         self.journaled_suspended = journaled_suspended;
-        if let Some((agency_schedule, narrative_schedule)) = schedules {
-            self.agency_schedule = agency_schedule;
-            self.narrative_schedule = narrative_schedule;
-        }
         if let Some(wakes) = wakes {
             self.pending_wakes = wakes;
         }

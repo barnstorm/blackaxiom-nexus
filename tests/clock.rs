@@ -587,11 +587,12 @@ fn an_observed_world_is_read_and_never_advanced_or_written() {
 }
 
 #[test]
-fn a_wake_owed_and_the_intervals_survive_the_coordinator_checkpoint() {
+fn a_wake_owed_survives_the_coordinator_checkpoint() {
     // NEXUS 18: "Record component version, content hash, state hash, frontier, cursors, outbox, receipt index, clock,
-    // lease epochs, transaction decisions, and phase continuation." A wake the host asked for and the parts' intervals
-    // are the composition's scheduling: a composition restored from the checkpoint runs the woken part at the next tick
-    // and the others on their intervals, as the original would have.
+    // lease epochs, transaction decisions, and phase continuation." A wake the host asked for and the tick has not yet
+    // spent is the composition's phase continuation: a composition restored from the checkpoint runs the woken part at
+    // the next tick. The intervals are the host's configuration, set again by the host on the restored composition
+    // (as the host session does on a load), so the checkpoint holds no second copy of them.
     let slots = Slots {
         clock: "host:clock".into(),
         world: Some("world:1".into()),
@@ -610,6 +611,8 @@ fn a_wake_owed_and_the_intervals_survive_the_coordinator_checkpoint() {
     let saved = comp.checkpoint();
 
     let mut restored = Composition::new("sess:wcp", &slots, &[&world]).unwrap();
+    restored.set_schedule(ScheduledPart::Agency, PartSchedule::every(5).unwrap());
+    restored.set_schedule(ScheduledPart::Narrative, PartSchedule::every(2).unwrap());
     restored.restore(&saved).unwrap();
     assert_eq!(restored.checkpoint(), saved, "the restored coordinator is the saved one");
     let (mut agency, mut narrative) = (TrackingAgency::new(), TrackingNarrative::new());
