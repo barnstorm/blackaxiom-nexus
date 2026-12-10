@@ -2170,3 +2170,52 @@ fn b4_checks_that_a_page_continues_from_the_cursor() {
     let rep = comp.step_tick(&mut world, Some(&mut agency), None, &Observer::scoped("coord", &[]), 1, 100).unwrap();
     assert_eq!((agency.shown.clone(), world_cursor(&comp), rep.history_gap.clone()), (vec![2], 2, None));
 }
+
+#[test]
+fn a_pending_request_that_breaks_the_pinned_shape_has_a_defined_outcome_and_the_others_are_routed() {
+    // NEXUS 12.3, 14: the composition reads each request for the world by the contract's shape
+    // (`nexus::contract::PendingRequest`). One that breaks it is not sent and does not fail the tick: its routed entry
+    // says `status: failed` with `INVALID_SCHEMA` and what was wrong, the narrative is told when the request can be
+    // named, and the requests beside it are routed as usual.
+    let obs = Observer::unrestricted("coord");
+    let slots = Slots { clock: "host:clock".into(), world: Some("ext:world".into()), narrative: Some("narrative:1".into()), ..Slots::default() };
+    let mut world = ExternalWorld::new("ext:world");
+    let mut comp = Composition::new("sess:shape", &slots, &[&world]).unwrap();
+    let good = |id: &str| Value::map([("request_id", id.into()), ("target_adapter", "world".into()), ("action_type", "example:narrow".into()), ("parameters", Value::Map(BTreeMap::new()))]);
+    let requests = vec![
+        good("req:a"),
+        // The actor is not a name.
+        Value::map([("request_id", "req:bad".into()), ("target_adapter", "world".into()), ("action_type", "example:narrow".into()), ("actor_id", 17.into())]),
+        // It cannot be named: no request id.
+        Value::map([("target_adapter", "world".into()), ("action_type", "example:narrow".into())]),
+        // No target: nobody could route it.
+        Value::map([("request_id", "req:nowhere".into()), ("action_type", "example:narrow".into())]),
+        // A request for the host is the host's: the composition leaves it alone.
+        Value::map([("request_id", "req:host".into()), ("target_adapter", "host".into()), ("action_type", "example:show".into())]),
+        good("req:b"),
+    ];
+    let mut narrative = AskingNarrative { requests, inputs: Vec::new() };
+    let rep = comp.step_tick(&mut world, None, Some(&mut narrative), &obs, 1, 100).unwrap();
+    assert_eq!(rep.tick, 1, "the tick does not fail");
+    assert_eq!(world.submitted, vec!["example:narrow".to_string(), "example:narrow".to_string()], "only the two well-formed requests reach the world");
+    assert_eq!((routing(&rep, "req:a"), routing(&rep, "req:b")), ("completed".into(), "completed".into()));
+    let entry = |id: &str| rep.routed_requests.iter().find(|r| r.get("request_id").and_then(Value::as_str) == Some(id)).unwrap_or_else(|| panic!("an entry for {id}: {:?}", rep.routed_requests));
+    for (id, field) in [("req:bad", "actor_id"), ("", "request_id"), ("req:nowhere", "target_adapter")] {
+        let e = entry(id);
+        assert_eq!((e.get("outcome").and_then(Value::as_str), e.get("status").and_then(Value::as_str)), (Some("INVALID_SCHEMA"), Some("failed")), "{id:?}: {e:?}");
+        assert!(e.get("message").and_then(Value::as_str).is_some_and(|m| m.contains(field)), "{id:?} names {field}: {e:?}");
+    }
+    assert_eq!(entry("").get("index").and_then(Value::as_int), Some(2), "one that cannot be named is found by its place in the list");
+    assert!(!rep.routed_requests.iter().any(|r| r.get("request_id").and_then(Value::as_str) == Some("req:host")), "the host's request is not the composition's to route");
+    // The narrative is told of each it can be told of, as a failed task result.
+    let told: Vec<(&str, Option<&str>, Option<&str>)> = narrative
+        .inputs
+        .iter()
+        .map(|(op, _, payload)| (op.as_str(), payload.get("status").and_then(Value::as_str), payload.get("result").and_then(|r| r.get("code")).and_then(Value::as_str)))
+        .collect();
+    assert_eq!(
+        told,
+        vec![("sess:shape:request:req:bad:result", Some("failed"), Some("INVALID_SCHEMA")), ("sess:shape:request:req:nowhere:result", Some("failed"), Some("INVALID_SCHEMA"))]
+    );
+    assert_eq!(outstanding(&comp), vec!["req:a", "req:b"], "nothing malformed is left outstanding");
+}

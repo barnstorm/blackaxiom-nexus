@@ -61,8 +61,100 @@ pub const INPUT_RECORD_TASK_RESULT: &str = "core:record_task_result";
 /// Narrative epoch evaluation and request routing (`narrative.epoch`, NEXUS §11, §12.3).
 pub trait NarrativeRunner {
     fn run_epoch(&mut self, world: &dyn Provider, observer: &Observer, budget: usize) -> Result<Value>;
+    /// The narrative's open requests (NEXUS §12.3: "Map `read_pending_requests` to the coordinator outbox"), each in
+    /// the shape of [`PendingRequest`]: `request_id` and `target_adapter` always; `action_type` and `parameters`; and
+    /// at the top level `actor_id` (the actor the request asks to act, if any) and `graph_id` (the graph that asks).
+    /// A narrative may add fields of its own. The composition routes the entries whose target is
+    /// [`request_target::WORLD`] at B6 and leaves the others to the host; one that breaks the shape is not sent and
+    /// is answered as failed with `INVALID_SCHEMA`. [`check_pending_requests`](crate::conformance::check_pending_requests)
+    /// holds a narrative to the shape.
     fn pending_requests(&self) -> Vec<Value>;
     fn submit_narrative_input(&mut self, operation_id: &str, input_type: &str, payload: Value) -> Result<Receipt>;
+}
+
+/// Where a pending request is to go (`target_adapter`).
+pub mod request_target {
+    /// The world: the composition routes it at B6 as an intent under the registered action schema (NEXUS §12.3).
+    pub const WORLD: &str = "world";
+}
+
+/// One entry of [`NarrativeRunner::pending_requests`]: the shape the contract pins (NEXUS §12.3, §14; OM-04.T2).
+///
+/// As data: `request_id` (text, not empty) and `target_adapter` (text, not empty) are required. `action_type` is
+/// text and `parameters` an object; either may be absent (empty). `actor_id`, `graph_id`, `occurrence_id`, `role_id`
+/// and `correlation_id` are text, and `deadline_tick` an integer, each absent or null when there is none.
+/// `actor_id` and `graph_id` are read at the top level and nowhere else: a request that names an actor is the
+/// narrative asking that actor (NEXUS §14: "A CNG request shall not override agent decisions implicitly"; AUTH-003,
+/// AUTH-004), and the composition puts it to the actor's decision authority in the graph's name before the world
+/// sees it. Fields beyond these are the narrative's own and are ignored.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PendingRequest {
+    pub request_id: String,
+    pub target_adapter: String,
+    pub action_type: String,
+    pub parameters: Value,
+    pub actor_id: Option<String>,
+    pub graph_id: Option<String>,
+    pub occurrence_id: Option<String>,
+    pub role_id: Option<String>,
+    pub deadline_tick: Option<Tick>,
+    pub correlation_id: Option<String>,
+}
+
+impl PendingRequest {
+    pub fn to_value(&self) -> Value {
+        let mut m = BTreeMap::new();
+        m.insert("request_id".into(), self.request_id.as_str().into());
+        m.insert("target_adapter".into(), self.target_adapter.as_str().into());
+        m.insert("action_type".into(), self.action_type.as_str().into());
+        m.insert("parameters".into(), self.parameters.clone());
+        for (key, text) in [("actor_id", &self.actor_id), ("graph_id", &self.graph_id), ("occurrence_id", &self.occurrence_id), ("role_id", &self.role_id), ("correlation_id", &self.correlation_id)] {
+            if let Some(t) = text {
+                m.insert(key.into(), t.as_str().into());
+            }
+        }
+        if let Some(t) = self.deadline_tick {
+            m.insert("deadline_tick".into(), t.into());
+        }
+        Value::Map(m)
+    }
+
+    /// Reads an entry, refusing with `InvalidSchema` (naming the field) one that breaks the shape.
+    pub fn from_value(v: &Value) -> Result<Self> {
+        let bad = |field: &str, what: &str| NexusError::new(ErrorCode::InvalidSchema, format!("a pending request's {field} {what}"));
+        if v.as_map().is_none() {
+            return Err(NexusError::new(ErrorCode::InvalidSchema, "a pending request is an object with a request_id"));
+        }
+        let required = |field: &str| match v.get(field) {
+            Some(Value::Str(s)) if !s.is_empty() => Ok(s.clone()),
+            _ => Err(bad(field, "is required and is text")),
+        };
+        let optional = |field: &str| match v.get(field) {
+            None | Some(Value::Null) => Ok(None),
+            Some(Value::Str(s)) => Ok(Some(s.clone())),
+            Some(_) => Err(bad(field, "is text, or absent")),
+        };
+        Ok(PendingRequest {
+            request_id: required("request_id")?,
+            target_adapter: required("target_adapter")?,
+            action_type: optional("action_type")?.unwrap_or_default(),
+            parameters: match v.get("parameters") {
+                None | Some(Value::Null) => Value::Map(BTreeMap::new()),
+                Some(p @ Value::Map(_)) => p.clone(),
+                Some(_) => return Err(bad("parameters", "is an object, or absent")),
+            },
+            actor_id: optional("actor_id")?,
+            graph_id: optional("graph_id")?,
+            occurrence_id: optional("occurrence_id")?,
+            role_id: optional("role_id")?,
+            deadline_tick: match v.get("deadline_tick") {
+                None | Some(Value::Null) => None,
+                Some(Value::Int(t)) => Some(*t),
+                Some(_) => return Err(bad("deadline_tick", "is an integer tick, or absent")),
+            },
+            correlation_id: optional("correlation_id")?,
+        })
+    }
 }
 
 // ------------------------------------------------------------------------------------------- NEXUS §13: Activity hand-over

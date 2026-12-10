@@ -156,3 +156,113 @@ fn i05_i19_bus_profiles_and_capabilities() {
     // Provider registered without ACTION_SUBMIT rejected with MissingCapability
     assert_eq!(bus.submit("world:1", &intent).unwrap_err().code, ErrorCode::MissingCapability);
 }
+
+/// A narrative whose outbox is the list given, for the kit's check of the pinned shape.
+struct Outbox(Vec<Value>);
+
+impl nexus::NarrativeRunner for Outbox {
+    fn run_epoch(&mut self, _world: &dyn nexus::Provider, _observer: &nexus::Observer, _budget: usize) -> nexus::Result<Value> {
+        Ok(Value::Null)
+    }
+    fn pending_requests(&self) -> Vec<Value> {
+        self.0.clone()
+    }
+    fn submit_narrative_input(&mut self, operation_id: &str, _input_type: &str, _payload: Value) -> nexus::Result<nexus::Receipt> {
+        Ok(nexus::Receipt::new(operation_id, nexus::Status::Completed))
+    }
+}
+
+/// NEXUS 12.3, 14; OM-04.T2: the shape of an entry of `NarrativeRunner::pending_requests` is the contract's
+/// (`nexus::contract::PendingRequest`), and the conformance kit holds a narrative to it. `actor_id` and `graph_id` are
+/// at the top level: the composition reads them there to put a request that names an actor to that actor's decision
+/// authority (AUTH-003, AUTH-004); a request that names its actor only inside its parameters would go to the world
+/// unasked.
+#[test]
+fn the_shape_of_pending_requests_is_pinned_in_the_contract_and_the_conformance_kit() {
+    use nexus::conformance::check_pending_requests;
+    use nexus::contract::{request_target, PendingRequest};
+    let params = || Value::map([("actor_id", "actor:1".into()), ("place", "market:1".into())]);
+    // An entry as a narrative with an outbox gives it: its own extra fields are allowed, and an optional field is
+    // absent or null.
+    let full = Value::map([
+        ("request_id", "req:1".into()),
+        ("instance_id", "inst:1".into()),
+        ("graph_id", "graph:feud".into()),
+        ("occurrence_id", "occ:7".into()),
+        ("role_id", "role:rival".into()),
+        ("actor_id", "actor:1".into()),
+        ("target_adapter", "world".into()),
+        ("action_type", "example:attend".into()),
+        ("parameters", params()),
+        ("created_tick", 4.into()),
+        ("deadline_tick", 9.into()),
+        ("correlation_id", "corr:1".into()),
+        ("status", "pending".into()),
+    ]);
+    let r = PendingRequest::from_value(&full).unwrap();
+    assert_eq!(
+        r,
+        PendingRequest {
+            request_id: "req:1".into(),
+            target_adapter: request_target::WORLD.into(),
+            action_type: "example:attend".into(),
+            parameters: params(),
+            actor_id: Some("actor:1".into()),
+            graph_id: Some("graph:feud".into()),
+            occurrence_id: Some("occ:7".into()),
+            role_id: Some("role:rival".into()),
+            deadline_tick: Some(9),
+            correlation_id: Some("corr:1".into()),
+        }
+    );
+    assert_eq!(PendingRequest::from_value(&r.to_value()).unwrap(), r, "the pinned fields round-trip");
+    let with = |changes: &[(&str, Option<Value>)]| {
+        let mut m = full.as_map().unwrap().clone();
+        for (k, v) in changes {
+            match v {
+                Some(v) => m.insert(k.to_string(), v.clone()),
+                None => m.remove(*k),
+            };
+        }
+        Value::Map(m)
+    };
+    // No actor: the optional fields absent or null, parameters absent.
+    let plain = with(&[("actor_id", Some(Value::Null)), ("graph_id", None), ("deadline_tick", Some(Value::Null)), ("role_id", None), ("parameters", None), ("request_id", Some("req:2".into()))]);
+    let p = PendingRequest::from_value(&plain).unwrap();
+    assert_eq!((p.actor_id, p.graph_id, p.deadline_tick, p.role_id, p.parameters), (None, None, None, None, Value::map([])));
+    // A request for the host, not the world: the same shape.
+    let host = with(&[("target_adapter", Some("host".into())), ("request_id", Some("req:3".into()))]);
+    assert_eq!(PendingRequest::from_value(&host).unwrap().target_adapter, "host");
+
+    check_pending_requests(&Outbox(vec![full.clone(), plain.clone(), host.clone()])).unwrap();
+    check_pending_requests(&Outbox(Vec::new())).unwrap();
+
+    // What the contract refuses, each with INVALID_SCHEMA from `from_value` and named by the kit.
+    let broken: [(&str, Value); 9] = [
+        ("request_id", with(&[("request_id", None)])),
+        ("request_id", with(&[("request_id", Some("".into()))])),
+        ("target_adapter", with(&[("target_adapter", None)])),
+        ("action_type", with(&[("action_type", Some(7.into()))])),
+        ("parameters", with(&[("parameters", Some("actor:1".into()))])),
+        ("actor_id", with(&[("actor_id", Some(Value::map([("id", "actor:1".into())])))])),
+        ("graph_id", with(&[("graph_id", Some(3.into()))])),
+        ("deadline_tick", with(&[("deadline_tick", Some("soon".into()))])),
+        ("correlation_id", with(&[("correlation_id", Some(Value::List(Vec::new())))])),
+    ];
+    for (field, entry) in broken {
+        let e = PendingRequest::from_value(&entry).unwrap_err();
+        assert_eq!(e.code, ErrorCode::InvalidSchema, "{field}");
+        assert!(e.message.contains(field), "{field}: {}", e.message);
+        let said = check_pending_requests(&Outbox(vec![entry])).unwrap_err();
+        assert!(said.contains(field), "the kit names {field}: {said}");
+    }
+    // What only the kit refuses: the list as a whole, and the two ways an actor goes unnamed.
+    let said = check_pending_requests(&Outbox(vec![full.clone(), full.clone()])).unwrap_err();
+    assert!(said.contains("req:1") && said.contains("more than once"), "{said}");
+    let said = check_pending_requests(&Outbox(vec![with(&[("actor_id", None)])])).unwrap_err();
+    assert!(said.contains("actor_id") && said.contains("top level"), "an actor named only inside the parameters: {said}");
+    let said = check_pending_requests(&Outbox(vec![with(&[("actor_id", Some("actor:2".into()))])])).unwrap_err();
+    assert!(said.contains("actor:1") && said.contains("actor:2"), "two different actors: {said}");
+    let said = check_pending_requests(&Outbox(vec![with(&[("graph_id", None)])])).unwrap_err();
+    assert!(said.contains("graph_id"), "an actor is asked in a graph's name: {said}");
+}

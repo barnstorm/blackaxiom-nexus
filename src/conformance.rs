@@ -1,5 +1,6 @@
 //! Reusable conformance checks any writable provider must pass.
 
+use crate::contract::{NarrativeRunner, PendingRequest};
 use crate::error::ErrorCode;
 use crate::message::{Intent, Status};
 use crate::provider::{EventFilter, Observer, Provider};
@@ -90,6 +91,33 @@ pub fn check_scope_and_through(p: &dyn Provider, scope: &str) -> Result<(), Stri
     let page = p.read_events(scope, 0, Some(head), &EventFilter::any(), &obs, usize::MAX).map_err(|e| e.to_string())?;
     if page.next_cursor != head {
         return Err(format!("a page read through the head ends at the head {head}, got {}", page.next_cursor));
+    }
+    Ok(())
+}
+
+/// Checks a narrative's open requests against the shape the contract pins (NEXUS §12.3, §14;
+/// [`PendingRequest`]): every entry reads; no request id appears more than once; an entry whose parameters name an
+/// `actor_id` names the same actor at the top level, where the composition reads it (one that names its actor only
+/// inside its parameters would reach the world without the actor having been asked: AUTH-003, AUTH-004); and an
+/// entry that names an actor names the graph that asks (`graph_id`), in whose name the actor is asked. Run it on a
+/// narrative that has requests pending.
+pub fn check_pending_requests(narrative: &dyn NarrativeRunner) -> Result<(), String> {
+    let mut seen = std::collections::BTreeSet::new();
+    for (index, entry) in narrative.pending_requests().iter().enumerate() {
+        let r = PendingRequest::from_value(entry).map_err(|e| format!("pending request #{index}: {}", e.message))?;
+        if !seen.insert(r.request_id.clone()) {
+            return Err(format!("pending request {} is listed more than once", r.request_id));
+        }
+        if let Some(inner) = r.parameters.get("actor_id").and_then(Value::as_str) {
+            match r.actor_id.as_deref() {
+                Some(top) if top == inner => {}
+                Some(top) => return Err(format!("pending request {} names actor {top} at the top level and {inner} in its parameters", r.request_id)),
+                None => return Err(format!("pending request {} names actor_id {inner} only inside its parameters: actor_id belongs at the top level", r.request_id)),
+            }
+        }
+        if r.actor_id.is_some() && r.graph_id.as_deref().map_or(true, str::is_empty) {
+            return Err(format!("pending request {} names an actor and no graph_id: the actor is asked in a graph's name", r.request_id));
+        }
     }
     Ok(())
 }

@@ -3,7 +3,7 @@
 //! This module links NO engine crate. Any slot (world, agency, narrative, host) can be filled by a
 //! BlackAxiom engine or by external/host code implementing `Provider` and the optional contract traits.
 
-use crate::contract::{ActivityHandoff, Advance, Checkpoint, DecisionCollector, HandoffRequest, InterventionClass, InterventionDecision, NarrativeRequest, NarrativeRunner};
+use crate::contract::{request_target, ActivityHandoff, Advance, Checkpoint, DecisionCollector, HandoffRequest, InterventionClass, InterventionDecision, NarrativeRequest, NarrativeRunner, PendingRequest};
 use crate::contract::INPUT_RECORD_TASK_RESULT;
 use crate::record::{DivergenceReport, RecordedIntent, RecordedNarrativeInput, Recording, ReplayCollector, TickRecord};
 use crate::coordinator::{Barrier, ComponentCheckpoint, Coordinator, CoordinatorLimits, TxDecision, ENGINE_TYPE};
@@ -1044,18 +1044,49 @@ impl Composition {
         // Requests for the world go to the world through the contract, as intents under the registered action
         // schema (NEXUS §12.3, §14): the narrative never changes world state itself.
         let mut routed: Vec<Value> = Vec::new();
-        for r in &narrative_requests {
-            if r.get("target_adapter").and_then(Value::as_str) != Some("world") {
+        for (index, entry) in narrative_requests.iter().enumerate() {
+            // A request for another target (the host, a disclosure) is the host's to route.
+            if entry.get("target_adapter").and_then(Value::as_str).is_some_and(|t| t != request_target::WORLD) {
                 continue;
             }
-            let request_id = r.get("request_id").and_then(Value::as_str).unwrap_or_default().to_string();
+            // The contract's shape (`PendingRequest`). One that breaks it is not sent: its outcome is defined
+            // (`INVALID_SCHEMA`, failed), the narrative is told when the request can be named, and the tick goes on.
+            let r = match PendingRequest::from_value(entry) {
+                Ok(r) => r,
+                Err(e) => {
+                    let request_id = entry.get("request_id").and_then(Value::as_str).unwrap_or_default().to_string();
+                    let operation_id = format!("{}:request:{}", self.coordinator.session_id, request_id);
+                    if !request_id.is_empty() {
+                        let payload = Value::map([
+                            ("request_id", request_id.as_str().into()),
+                            ("status", "failed".into()),
+                            ("result", Value::map([("code", e.code.as_str().into()), ("message", e.message.as_str().into())])),
+                        ]);
+                        if let Some(nar) = narrative.as_deref_mut() {
+                            let input_op_id = format!("{operation_id}:result");
+                            nar.submit_narrative_input(&input_op_id, INPUT_RECORD_TASK_RESULT, payload.clone())?;
+                            narrative_inputs.push(RecordedNarrativeInput { operation_id: input_op_id, input_type: INPUT_RECORD_TASK_RESULT.into(), payload });
+                        }
+                    }
+                    routed.push(Value::map([
+                        ("request_id", request_id.as_str().into()),
+                        ("operation_id", operation_id.as_str().into()),
+                        ("index", (index as i64).into()),
+                        ("outcome", e.code.as_str().into()),
+                        ("status", "failed".into()),
+                        ("message", e.message.as_str().into()),
+                    ]));
+                    continue;
+                }
+            };
+            let request_id = r.request_id.clone();
             let operation_id = format!("{}:request:{}", self.coordinator.session_id, request_id);
-            let actor = r.get("actor_id").and_then(Value::as_str).map(str::to_string);
+            let actor = r.actor_id.clone();
             // NEXUS §11: reject lossy tick_unit mappings for deadlines that require exact time.
-            if let Some(deadline) = r.get("deadline_tick").and_then(Value::as_int) {
+            if let Some(deadline) = r.deadline_tick {
                 Self::map_deadline(deadline, self.world_tick_unit)?;
             }
-            let graph_id = r.get("graph_id").and_then(Value::as_str).unwrap_or_default().to_string();
+            let graph_id = r.graph_id.clone().unwrap_or_default();
             // NEXUS §14 (AUTH-003, AUTH-004): a request that names an actor is the narrative asking, not deciding.
             // It is a motivation request put to the actor's decision authority, which accepts, refuses or defers
             // (rule 3: a message with a fixed default, refusal); the world sees it only on acceptance. Only a graph
@@ -1067,18 +1098,17 @@ impl Composition {
                 None => InterventionClass::EstablishOpportunity,
             };
             if class == InterventionClass::RequestMotivation {
-                let text = |k: &str| r.get(k).and_then(Value::as_str).map(str::to_string);
                 let req = NarrativeRequest {
                     request_id: request_id.clone(),
                     class,
                     graph_id: graph_id.clone(),
-                    occurrence_id: text("occurrence_id").unwrap_or_default(),
-                    role_id: text("role_id"),
+                    occurrence_id: r.occurrence_id.clone().unwrap_or_default(),
+                    role_id: r.role_id.clone(),
                     actor_id: actor.clone(),
-                    action_type: r.get("action_type").and_then(Value::as_str).unwrap_or_default().to_string(),
-                    parameters: r.get("parameters").cloned().unwrap_or_else(|| Value::Map(std::collections::BTreeMap::new())),
-                    expiry_tick: r.get("deadline_tick").and_then(Value::as_int),
-                    correlation_id: text("correlation_id").unwrap_or_default(),
+                    action_type: r.action_type.clone(),
+                    parameters: r.parameters.clone(),
+                    expiry_tick: r.deadline_tick,
+                    correlation_id: r.correlation_id.clone().unwrap_or_default(),
                 };
                 let agency_present = agency.is_some();
                 let decision = match agency.as_deref_mut().filter(|_| agency_active) {
@@ -1116,13 +1146,13 @@ impl Composition {
             let intent = Intent {
                 operation_id: operation_id.clone(),
                 issuer_id: format!("{}:narrative", self.coordinator.session_id),
-                actor_ref: r.get("actor_id").and_then(Value::as_str).map(str::to_string),
-                action_type: r.get("action_type").and_then(Value::as_str).unwrap_or_default().to_string(),
+                actor_ref: actor.clone(),
+                action_type: r.action_type.clone(),
                 schema_version: 1,
                 effective_tick: Some(target_tick + 1),
                 expected_revisions: BTreeMap::new(),
                 execution_epoch: None,
-                parameters: r.get("parameters").cloned().unwrap_or_else(|| Value::Map(std::collections::BTreeMap::new())),
+                parameters: r.parameters.clone(),
             };
             let routed_entry = |outcome: &str| {
                 Value::map([
