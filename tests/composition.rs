@@ -2593,3 +2593,125 @@ fn a_wake_owed_to_a_tick_that_fails_is_still_owed_at_the_next() {
     comp.step_tick(&mut world, Some(&mut agency), None, &obs, 2, 100).unwrap();
     assert_eq!(agency.committed.len(), 1, "spent once committed: at tick 2 its interval governs");
 }
+
+/// An agency that returns the intents it is given at B2, each as it is (an actor named, an execution epoch or none),
+/// and keeps every receipt it is told.
+#[derive(Default)]
+struct ScriptedAgency {
+    script: BTreeMap<Tick, Vec<Intent>>,
+    committed: Vec<String>,
+    aborted: Vec<String>,
+    outcomes: Vec<Receipt>,
+}
+
+impl DecisionCollector for ScriptedAgency {
+    fn collect_decisions(&mut self, _tx_id: &str, tick: Tick, _world: &dyn Provider, _observer: &Observer, _budget: usize) -> Result<Vec<Intent>> {
+        Ok(self.script.remove(&tick).unwrap_or_default())
+    }
+    fn commit_decisions(&mut self, tx_id: &str) -> Result<()> {
+        self.committed.push(tx_id.into());
+        Ok(())
+    }
+    fn abort_decisions(&mut self, tx_id: &str) -> Result<()> {
+        self.aborted.push(tx_id.into());
+        Ok(())
+    }
+    fn observe_events(&mut self, _events: &[Event]) -> Result<()> {
+        Ok(())
+    }
+    fn apply_outcome(&mut self, receipt: &Receipt) -> Result<()> {
+        self.outcomes.push(receipt.clone());
+        Ok(())
+    }
+}
+
+fn act(op: &str, actor: &str, epoch: Option<u64>) -> Intent {
+    Intent {
+        operation_id: op.into(),
+        issuer_id: "agency:1".into(),
+        actor_ref: Some(actor.into()),
+        action_type: "example:act".into(),
+        schema_version: 1,
+        effective_tick: None,
+        expected_revisions: Default::default(),
+        execution_epoch: epoch,
+        parameters: Value::map([("by", actor.into())]),
+    }
+}
+
+#[test]
+fn nx01_t2_an_intent_for_an_actor_another_controller_holds_is_refused_at_b3_and_never_reaches_the_world() {
+    // NX-01.T2: "An unauthorized or rejected intent does not mutate the world. The caller receives a defined outcome."
+    // AUTH-005: "Decision authority shall have one active controller per agent and scope"; AUTH-001: "Only the owner
+    // shall commit a mutation"; NEXUS 9: "Validate an execution epoch at the actual commit boundary, not only at
+    // dispatch". A world that keeps no lease of its own (this one) commits whatever it is sent, so the composition
+    // is the fence: an agency intent naming an actor whose decision controller is another part, or an action (an
+    // intent carried out under an execution epoch) for an actor whose execution authority was handed to an executor
+    // that is not the agency's, is rejected NOT_AUTHORISED at B3 without `world.submit`, and the agency is told.
+    let slots = Slots { clock: "host:clock".into(), world: Some("ext:world".into()), agency: Some("agency:1".into()), ..Slots::default() };
+    let obs = Observer::unrestricted("coord");
+
+    // Case 1: actor:1's decision controller is host:1; actor:2's is the agency.
+    let mut world = ExternalWorld::new("ext:world");
+    let mut comp = Composition::new("sess:auth", &slots, &[&world]).unwrap();
+    comp.register_decision_controller("actor:1", "host:1").unwrap();
+    comp.register_decision_controller("actor:2", "agency:1").unwrap();
+    let mut agency = ScriptedAgency::default();
+    agency.script.insert(1, vec![act("op:1", "actor:1", None), act("op:2", "actor:2", None)]);
+    let before = (world.events.clone(), world.receipts.clone(), world.rev);
+    let rep = comp.step_tick(&mut world, Some(&mut agency), None, &obs, 1, 100).unwrap();
+    let refused = rep.submitted_receipts.iter().find(|r| r.operation_id == "op:1").expect("op:1 has a receipt");
+    assert_eq!((refused.status, refused.code), (Status::Rejected, Some(ErrorCode::NotAuthorised)), "{refused:?}");
+    assert!(refused.message.contains("host:1"), "the receipt says who holds the authority: {}", refused.message);
+    assert_eq!(world.intents.iter().map(|i| i.operation_id.as_str()).collect::<Vec<_>>(), vec!["op:2"], "world.submit is never called for op:1");
+    assert!(world.status("op:1").is_err(), "the world holds no record of op:1");
+    assert_eq!(world.events.len(), before.0.len() + 1, "only op:2's event is committed");
+    assert!(world.events.iter().all(|e| e.correlation_id.as_deref() != Some("op:1")), "nothing of op:1 is in the world's journal");
+    let told: Vec<(&str, Status)> = agency.outcomes.iter().map(|r| (r.operation_id.as_str(), r.status)).collect();
+    assert_eq!(told, vec![("op:1", Status::Rejected), ("op:2", Status::Completed)], "the agency is told of the refusal with the tick's receipts");
+    assert_eq!(agency.committed, vec!["sess:auth:tx:1"], "the tick commits; the refusal is a defined outcome, not a failure");
+    assert!(!in_flight(&comp).iter().any(|op| op == "op:1"), "a refused intent is not in flight");
+
+    // Case 2: actor:1 is the agency's, and its activity is handed to an executor, host:view, between ticks.
+    let mut world = ExternalWorld::new("ext:world");
+    let mut comp = Composition::new("sess:auth2", &slots, &[&world]).unwrap();
+    comp.register_decision_controller("actor:1", "agency:1").unwrap();
+    let mut executors = HandoffAgency { leases: LeaseManager::new(), checkpoints: Vec::new(), supports: 1 };
+    executors.leases.grant("actor:1", "executor:default").unwrap();
+    let mut agency = ScriptedAgency::default();
+    // Before the hand-over an action of actor:1 under the agency's own executor's epoch commits.
+    agency.script.insert(1, vec![act("op:a", "actor:1", Some(1))]);
+    let rep = comp.step_tick(&mut world, Some(&mut agency), None, &obs, 1, 100).unwrap();
+    assert_eq!(rep.submitted_receipts[0].status, Status::Completed);
+    comp.hand_off(&mut executors, handoff("host:claim:1", "executor:default", "host:view", 1, 2, 1)).unwrap();
+    // After it the agency returns an action for actor:1 (at the old epoch and at the new one): neither is the agency's
+    // to have carried out. A write of the agency's own decision state for actor:1 (no execution epoch: carried out by
+    // no executor) still goes to the world, as decision authority over actor:1 is still the agency's.
+    agency.script.insert(2, vec![act("op:b", "actor:1", Some(1)), act("op:c", "actor:1", Some(2)), act("op:d", "actor:1", None)]);
+    let (events_before, intents_before) = (world.events.len(), world.intents.len());
+    let rep = comp.step_tick(&mut world, Some(&mut agency), None, &obs, 2, 100).unwrap();
+    let by_op: BTreeMap<&str, (Status, Option<ErrorCode>)> = rep.submitted_receipts.iter().map(|r| (r.operation_id.as_str(), (r.status, r.code))).collect();
+    assert_eq!(by_op["op:b"], (Status::Rejected, Some(ErrorCode::NotAuthorised)));
+    assert_eq!(by_op["op:c"], (Status::Rejected, Some(ErrorCode::NotAuthorised)));
+    assert_eq!(by_op["op:d"].0, Status::Completed);
+    assert_eq!(world.intents[intents_before..].iter().map(|i| i.operation_id.as_str()).collect::<Vec<_>>(), vec!["op:d"], "the actions never reach the world");
+    assert_eq!(world.events.len(), events_before + 1);
+    assert!(agency.outcomes.iter().any(|r| r.operation_id == "op:b" && r.code == Some(ErrorCode::NotAuthorised)), "the agency is told");
+    // Handed back to the agency's own executor at epoch 3, actor:1's actions are the agency's again.
+    comp.hand_off(&mut executors, handoff("host:release:1", "host:view", "executor:default", 2, 3, 1)).unwrap();
+    agency.script.insert(3, vec![act("op:e", "actor:1", Some(3))]);
+    let rep = comp.step_tick(&mut world, Some(&mut agency), None, &obs, 3, 100).unwrap();
+    assert_eq!(rep.submitted_receipts[0].status, Status::Completed, "{:?}", rep.submitted_receipts);
+    // The agency's own executors survive the coordinator's checkpoint: a restored composition fences the same way.
+    comp.hand_off(&mut executors, handoff("host:claim:2", "executor:default", "host:view", 3, 4, 1)).unwrap();
+    let saved = comp.checkpoint();
+    let mut restored = Composition::new("sess:auth2", &slots, &[&world]).unwrap();
+    restored.restore(&saved).unwrap();
+    agency.script.insert(4, vec![act("op:f", "actor:1", Some(4))]);
+    let rep = restored.step_tick(&mut world, Some(&mut agency), None, &obs, 4, 100).unwrap();
+    assert_eq!((rep.submitted_receipts[0].status, rep.submitted_receipts[0].code), (Status::Rejected, Some(ErrorCode::NotAuthorised)));
+    restored.hand_off(&mut executors, handoff("host:release:2", "host:view", "executor:default", 4, 5, 1)).unwrap();
+    agency.script.insert(5, vec![act("op:g", "actor:1", Some(5))]);
+    let rep = restored.step_tick(&mut world, Some(&mut agency), None, &obs, 5, 100).unwrap();
+    assert_eq!(rep.submitted_receipts[0].status, Status::Completed, "the restored composition knows the agency's own executor");
+}

@@ -264,6 +264,11 @@ pub struct Composition {
     /// The suspended scopes as the coordinator's journal last recorded them. A scope the host suspended or resumed on
     /// the coordinator directly differs from it, and is journaled when the next tick begins.
     journaled_suspended: BTreeSet<String>,
+    /// The executors that carry out the agency's own actions (NEXUS 13): registered by the host
+    /// ([`register_agency_executor`](Self::register_agency_executor)), or learnt at the first hand-over of an actor
+    /// whose execution authority nobody had taken over (it is handed from the agency's own executor). An actor whose
+    /// execution authority is held by any other executor is not the agency's to have carried out (B3).
+    agency_executors: BTreeSet<String>,
 }
 
 impl Composition {
@@ -344,6 +349,7 @@ impl Composition {
             narrative_tick_unit,
             pending_wakes: BTreeMap::new(),
             world_clock_mode,
+            agency_executors: BTreeSet::new(),
         })
     }
 
@@ -530,6 +536,43 @@ impl Composition {
         self.ownership.register(family::DECISIONS, Authority::Decision, controller, Some(actor_id))
     }
 
+    /// Names an executor that carries out the agency's own actions (NEXUS 13: an abstract executor of the agency's),
+    /// so that an actor handed to it is the agency's to act for at B3. The first hand-over of an actor nobody had taken
+    /// over teaches the composition the executor it was handed from in the same way; this names one before that.
+    pub fn register_agency_executor(&mut self, executor: &str) {
+        self.agency_executors.insert(executor.to_string());
+    }
+
+    /// Why an intent the agency returned at B2 is not the agency's to submit, or none (NEXUS 7, 9; AUTH-001, AUTH-005,
+    /// AUTH-006): it names an actor whose decision controller is registered and is not the agency; or it is an action
+    /// carried out under an execution epoch for an actor whose execution authority a hand-over gave to an executor
+    /// that is not the agency's own. An intent with no execution epoch is carried out by no executor (a write of the
+    /// agency's decision state to the world that owns it, such as a belief or a goal) and needs decision authority
+    /// only. An intent that names no actor is the world's to judge.
+    fn unauthorised(&self, intent: &Intent) -> Option<NexusError> {
+        let actor = intent.actor_ref.as_deref()?;
+        let agency = self.agency_scope.as_deref();
+        if let Some(controller) = self.ownership.owner(family::DECISIONS, Authority::Decision, Some(actor)) {
+            if Some(controller) != agency {
+                return Some(NexusError::new(
+                    ErrorCode::NotAuthorised,
+                    format!("decision authority over {actor} is {controller}'s, not the agency's: one controller per actor (AUTH-005)"),
+                ));
+            }
+        }
+        if intent.execution_epoch.is_some() {
+            if let Some(executor) = self.ownership.owner(family::DECISIONS, Authority::Execution, Some(actor)) {
+                if Some(executor) != agency && !self.agency_executors.contains(executor) {
+                    return Some(NexusError::new(
+                        ErrorCode::NotAuthorised,
+                        format!("execution authority over {actor} was handed to {executor}: the agency's action for it is not carried out (NEXUS 13, AUTH-006)"),
+                    ));
+                }
+            }
+        }
+        None
+    }
+
     /// Where the composition starts reading the world's journal at B4. A composition joining a running world resumes
     /// after the world's frontier (NEXUS §6.3: the stream is resumed strictly after the snapshot's cursor), so its
     /// first tick delivers what that tick commits and not the world's whole past; a host that wants the past perceived
@@ -565,6 +608,8 @@ impl Composition {
         }
         let actor = req.actor_id.as_str();
         let before = self.ownership.owner(family::DECISIONS, Authority::Execution, Some(actor)).map(str::to_string);
+        // An actor nobody has taken over is carried out by the agency's own executor: the one it is handed from now.
+        let learnt = before.is_none() && !req.from_executor.is_empty() && !self.agency_executors.contains(&req.from_executor);
         self.ownership.transfer(family::DECISIONS, Authority::Execution, Some(actor), &req.to_executor)?;
         match agency.hand_off(&req) {
             Ok(r) => {
@@ -577,6 +622,9 @@ impl Composition {
                     ("granted_epoch", (req.granted_epoch as i64).into()),
                 ]);
                 self.journal(self.coordinator.tick(), event::AUTHORITY_TRANSFERRED, &req.operation_id, Vec::new(), said);
+                if learnt {
+                    self.agency_executors.insert(req.from_executor.clone());
+                }
                 Ok(r)
             }
             Err(e) => {
@@ -655,6 +703,7 @@ impl Composition {
             ),
             ("journaled_suspended", Value::List(self.journaled_suspended.iter().map(|s| s.as_str().into()).collect())),
             ("wakes", self.wakes_value()),
+            ("agency_executors", Value::List(self.agency_executors.iter().map(|s| s.as_str().into()).collect())),
         ]);
         ComponentCheckpoint {
             instance_id: self.coordinator.session_id.clone(),
@@ -734,6 +783,11 @@ impl Composition {
             Some(v) if *v != Value::Null => Some(Self::wakes_from(v)?),
             _ => None,
         };
+        // The agency's own executors (NEXUS 13). A checkpoint written before they were kept has none.
+        let agency_executors: BTreeSet<String> = match p.get("agency_executors") {
+            Some(Value::List(_)) => str_list(p, "agency_executors")?.into_iter().collect(),
+            _ => BTreeSet::new(),
+        };
         let journaled_suspended: BTreeSet<String> = match p.get("journaled_suspended") {
             Some(Value::List(_)) => str_list(p, "journaled_suspended")?.into_iter().collect(),
             _ => coordinator.suspended_scopes().map(str::to_string).collect(),
@@ -741,6 +795,7 @@ impl Composition {
         self.coordinator_journal = coordinator_journal;
         self.presentation_journal = presentation_journal;
         self.journaled_suspended = journaled_suspended;
+        self.agency_executors = agency_executors;
         if let Some(wakes) = wakes {
             self.pending_wakes = wakes;
         }
@@ -898,7 +953,10 @@ impl Composition {
     /// - B1: world pre-decision boundary.
     /// - B2: collect decisions from `agency` (if present) against an immutable read-only world view. A failure
     ///   here, like one at B3 before the world commits, records the transaction aborted and aborts the agency.
-    /// - B3: submit collected intents and advance the world; if a submit or the advance fails, or the advance
+    /// - B3: refuse each collected intent that is not the agency's to submit (an actor another part decides for, or an
+    ///   action for an actor whose execution authority was handed to an executor not the agency's): its receipt is
+    ///   `rejected` with `NOT_AUTHORISED`, the world is not asked, and the agency is told with the tick's receipts
+    ///   (NX-01.T2; AUTH-001, AUTH-005, AUTH-006). Submit the others and advance the world; if a submit or the advance fails, or the advance
     ///   stops short of the target (a world under its budget answers the frontier it reached: `WorkLimitReached`,
     ///   with the target and the frontier's tick in the details), the world is asked to cancel the intents it
     ///   accepted, provisional agency decisions are aborted (I-08) and the error is returned with what the cancels
@@ -1620,6 +1678,13 @@ impl Composition {
         for intent in &collected {
             if observed {
                 submitted_receipts.push(Receipt::rejected(&intent.operation_id, &Self::observed_world()));
+                continue;
+            }
+            // NX-01.T2: an intent that is not the agency's to submit never reaches the world; its receipt is the
+            // refusal, given to the agency with the tick's receipts (AUTH-001, AUTH-005; NEXUS 9: "Validate an
+            // execution epoch at the actual commit boundary, not only at dispatch").
+            if let Some(e) = self.unauthorised(intent) {
+                submitted_receipts.push(Receipt::rejected(&intent.operation_id, &e));
                 continue;
             }
             let receipt = match self.coordinator.track_in_flight(&intent.operation_id) {
