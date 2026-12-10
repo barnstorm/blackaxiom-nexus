@@ -220,7 +220,8 @@ impl Provider for ExternalWorld {
         // The range examined is bounded by `through` and by `limit`; the cursor advances past what is not returned.
         for e in self.events.iter().filter(|e| e.sequence > after && e.sequence <= through).take(limit) {
             next = e.sequence;
-            if observer.may_read(&e.visibility) && filter.matches(e) {
+            // NEXUS's one rule for who reads an event (its policy, or having witnessed it).
+            if nexus::provider::event_readable(e, observer) && filter.matches(e) {
                 events.push(e.clone());
             }
         }
@@ -2985,4 +2986,104 @@ fn a_provider_that_withdraws_holds_to_the_contract() {
         parameters: Value::map([]),
     };
     nexus::conformance::check_withdrawal(&mut world, &intent).unwrap();
+}
+
+/// An agency that keeps the observer it is given at B2 and at B4, what it reads through the B2 observer, and every
+/// event it is shown.
+#[derive(Default)]
+struct WatchingAgency {
+    observers: Vec<Observer>,
+    read_at_b2: Vec<String>,
+    shown: Vec<String>,
+}
+
+impl DecisionCollector for WatchingAgency {
+    fn collect_decisions(&mut self, _tx_id: &str, _tick: Tick, world: &dyn Provider, observer: &Observer, _budget: usize) -> Result<Vec<Intent>> {
+        self.observers.push(observer.clone());
+        let page = world.read_events(nexus::journal::WORLD, 0, None, &nexus::EventFilter::any(), observer, 1000)?;
+        self.read_at_b2 = page.events.iter().map(|e| e.event_type.clone()).collect();
+        Ok(Vec::new())
+    }
+    fn commit_decisions(&mut self, _tx_id: &str) -> Result<()> {
+        Ok(())
+    }
+    fn abort_decisions(&mut self, _tx_id: &str) -> Result<()> {
+        Ok(())
+    }
+    fn observe_events(&mut self, events: &[Event]) -> Result<()> {
+        self.shown.extend(events.iter().map(|e| e.event_type.clone()));
+        Ok(())
+    }
+    fn apply_outcome(&mut self, _receipt: &Receipt) -> Result<()> {
+        Ok(())
+    }
+}
+
+/// An event the world committed under a visibility policy, witnessed by `witnesses` when that policy is `witnessed`.
+fn seen_by(world: &mut ExternalWorld, event_type: &str, visibility: &str, witnesses: &[&str]) {
+    let seq = (world.events.len() + 1) as u64;
+    world.events.push(Event {
+        event_id: format!("{}:ev:{seq}", world.id),
+        source: world.id.clone(),
+        sequence: seq,
+        tick: world.tick,
+        event_type: event_type.into(),
+        actor_id: None,
+        subject_ids: vec![],
+        payload: Value::map([("witnesses", Value::List(witnesses.iter().map(|w| Value::from(*w)).collect()))]),
+        cause_event_ids: vec![],
+        correlation_id: None,
+        visibility: visibility.into(),
+        schema_version: 1,
+    });
+}
+
+#[test]
+fn sys01_the_agency_reads_under_a_scoped_observer_and_an_event_no_agency_actor_may_see_never_reaches_it() {
+    // SYS-01: "A permitted observation changes a subject's decision. An unauthorized observer does not receive that
+    // observation." NEXUS 8: "Use an observer capability token for all scoped reads ... The coordinator shall not pass
+    // an unrestricted provider projection to a decision module"; I-06: "Hidden values do not reach unauthorized
+    // decision ... clients". The host steps with an unrestricted observer, as a host session does. The agency is given
+    // a scoped observer whatever the host steps with: its own id, the policies registered for it, and the actors it
+    // decides for as the subjects it reads for (an event one of them witnessed is readable). At B2 it reads the world
+    // through that observer; at B4 it is shown only what that observer may read. The host's report still has all.
+    let slots = Slots { clock: "host:clock".into(), world: Some("ext:world".into()), agency: Some("agency:1".into()), ..Slots::default() };
+    let host = Observer::unrestricted("host");
+    let mut world = ExternalWorld::new("ext:world");
+    let mut comp = Composition::new("sess:obs", &slots, &[&world]).unwrap();
+    comp.register_decision_controller("actor:1", "agency:1").unwrap();
+    comp.register_decision_controller("actor:9", "host:1").unwrap();
+    seen_by(&mut world, "example:market_open", nexus::provider::PUBLIC_POLICY, &[]);
+    seen_by(&mut world, "example:alert", nexus::provider::WITNESSED, &["actor:1"]);
+    seen_by(&mut world, "example:whisper", nexus::provider::WITNESSED, &["actor:9"]);
+    seen_by(&mut world, "example:ledger", "example:treasury", &[]);
+    comp.set_world_cursor(0).unwrap();
+    let mut agency = WatchingAgency::default();
+    let rep = comp.step_tick(&mut world, Some(&mut agency), None, &host, 1, 100).unwrap();
+
+    let given = &agency.observers[0];
+    assert!(!given.unrestricted, "a decision module is never given an unrestricted observer: {given:?}");
+    assert_eq!(given.id, "agency:1");
+    assert!(given.subjects.contains("actor:1") && !given.subjects.contains("actor:9"), "it reads for the actors the agency decides for: {given:?}");
+    assert_eq!(agency.read_at_b2, vec!["example:market_open", "example:alert"], "at B2 the world answers the agency's observer: no whisper, no ledger");
+    assert_eq!(agency.shown, vec!["example:market_open", "example:alert"], "at B4 the agency is shown what its actors may see, nothing else");
+    assert_eq!(rep.world_events.iter().map(|e| e.event_type.as_str()).collect::<Vec<_>>(), vec!["example:market_open", "example:alert", "example:whisper", "example:ledger"], "the host's report is the host's view");
+    assert_eq!(comp.checkpoint().get("payload").and_then(|p| p.get("world_cursor")).and_then(Value::as_int), Some(4), "the cursor moves past what the agency may not see (I-16)");
+
+    // An unrestricted observer for the agency is refused, and changes nothing.
+    let e = comp.set_decision_observer(Observer::unrestricted("agency:1")).unwrap_err();
+    assert_eq!(e.code, ErrorCode::NotAuthorised);
+    // The policies registered for the agency (NEXUS 15: observer policies) widen what it may read, and only by them.
+    comp.set_decision_observer(Observer::scoped("agency:1", &["example:treasury"])).unwrap();
+    seen_by(&mut world, "example:ledger", "example:treasury", &[]);
+    seen_by(&mut world, "example:whisper", nexus::provider::WITNESSED, &["actor:9"]);
+    seen_by(&mut world, "example:secret", "example:council", &[]);
+    comp.step_tick(&mut world, Some(&mut agency), None, &host, 2, 100).unwrap();
+    assert_eq!(agency.shown, vec!["example:market_open", "example:alert", "example:ledger"], "the treasury policy is the agency's; the whisper and the council's secret are not");
+    let given = agency.observers.last().unwrap();
+    assert!(given.policies.contains("example:treasury") && given.subjects.contains("actor:1") && !given.unrestricted, "{given:?}");
+    assert!(!agency.read_at_b2.iter().any(|t| t == "example:secret" || t == "example:whisper"), "{:?}", agency.read_at_b2);
+    // The subjects travel with the observer as data; an observer reading for no one is written as before.
+    assert_eq!(Observer::from_value(&given.to_value()).unwrap(), *given);
+    assert!(Observer::scoped("p", &["public"]).to_value().get("subjects").is_none());
 }

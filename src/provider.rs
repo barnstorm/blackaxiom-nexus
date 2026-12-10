@@ -193,15 +193,29 @@ pub struct Observer {
     pub unrestricted: bool,
     /// Visibility policies the observer may read.
     pub policies: BTreeSet<String>,
+    /// The subjects the observer reads for, besides its own id: an event witnessed by one of them is readable
+    /// ([`event_readable`]). A decision module that decides for several actors reads through one observer for all of
+    /// them (NEXUS 8: "Use an observer capability token for all scoped reads"); it holds no policy by being given them.
+    pub subjects: BTreeSet<String>,
 }
 
 impl Observer {
     pub fn unrestricted(id: &str) -> Observer {
-        Observer { id: id.into(), unrestricted: true, policies: BTreeSet::new() }
+        Observer { id: id.into(), unrestricted: true, policies: BTreeSet::new(), subjects: BTreeSet::new() }
     }
 
     pub fn scoped(id: &str, policies: &[&str]) -> Observer {
-        Observer { id: id.into(), unrestricted: false, policies: policies.iter().map(|s| s.to_string()).collect() }
+        Observer { id: id.into(), unrestricted: false, policies: policies.iter().map(|s| s.to_string()).collect(), subjects: BTreeSet::new() }
+    }
+
+    /// This observer reading for `subjects` too: what one of them witnessed is readable through it.
+    pub fn reading_for<I, S>(mut self, subjects: I) -> Observer
+    where
+        I: IntoIterator<Item = S>,
+        S: Into<String>,
+    {
+        self.subjects.extend(subjects.into_iter().map(Into::into));
+        self
     }
 
     pub fn may_read(&self, policy: &str) -> bool {
@@ -209,11 +223,16 @@ impl Observer {
     }
 
     pub fn to_value(&self) -> Value {
-        Value::map([
-            ("id", self.id.as_str().into()),
-            ("unrestricted", self.unrestricted.into()),
-            ("policies", Value::List(self.policies.iter().map(|s| s.as_str().into()).collect())),
-        ])
+        let mut m = BTreeMap::from([
+            ("id".to_string(), Value::from(self.id.as_str())),
+            ("unrestricted".to_string(), self.unrestricted.into()),
+            ("policies".to_string(), Value::List(self.policies.iter().map(|s| s.as_str().into()).collect())),
+        ]);
+        // An observer that reads for no one else is written as it was before subjects were kept.
+        if !self.subjects.is_empty() {
+            m.insert("subjects".into(), Value::List(self.subjects.iter().map(|s| s.as_str().into()).collect()));
+        }
+        Value::Map(m)
     }
 
     pub fn from_value(v: &Value) -> Result<Self> {
@@ -227,15 +246,24 @@ impl Observer {
                 .collect::<Result<BTreeSet<_>>>()?,
             Some(_) => return Err(NexusError::new(ErrorCode::InvalidSchema, "observer policies must be a list")),
         };
-        Ok(Observer { id, unrestricted, policies })
+        let subjects = match v.get("subjects") {
+            None => BTreeSet::new(),
+            Some(Value::List(l)) => l
+                .iter()
+                .map(|x| x.as_str().map(str::to_string).ok_or_else(|| NexusError::new(ErrorCode::InvalidSchema, "observer subjects must hold strings")))
+                .collect::<Result<BTreeSet<_>>>()?,
+            Some(_) => return Err(NexusError::new(ErrorCode::InvalidSchema, "observer subjects must be a list")),
+        };
+        Ok(Observer { id, unrestricted, policies, subjects })
     }
 }
 
 /// Whether `observer` may read `event`: by its visibility policy, or, for a witnessed event, by having been
-/// there. The one rule every provider and consumer applies (NEXUS §8: scoped reads through the observer token).
+/// there, itself or one of the subjects it reads for ([`Observer::subjects`]). The one rule every provider and
+/// consumer applies (NEXUS §8: scoped reads through the observer token).
 pub fn event_readable(event: &Event, observer: &Observer) -> bool {
     observer.may_read(&event.visibility)
-        || (event.visibility == WITNESSED && event.witnesses().iter().any(|w| w == &observer.id))
+        || (event.visibility == WITNESSED && event.witnesses().iter().any(|w| w == &observer.id || observer.subjects.contains(w)))
 }
 
 /// Which events a read returns (NEXUS §8 `filter`): a tick range, one entity the event is about (its actor or

@@ -273,6 +273,9 @@ pub struct Composition {
     /// before anything else at the next step that has the agency, so that no transaction is left neither committed
     /// nor aborted (NX-03.T4).
     owed_commits: Vec<String>,
+    /// The observer the agency reads through, as the host registered it (NEXUS 8, 15): never unrestricted. None: the
+    /// agency's own id and no policy. Configuration, like the intervals: set again by the host after a restore.
+    decision_observer: Option<Observer>,
 }
 
 impl Composition {
@@ -355,6 +358,7 @@ impl Composition {
             world_clock_mode,
             agency_executors: BTreeSet::new(),
             owed_commits: Vec::new(),
+            decision_observer: None,
         })
     }
 
@@ -539,6 +543,37 @@ impl Composition {
     /// Registers who holds decision authority for one actor (AUTH-005). Refuses a second active controller.
     pub fn register_decision_controller(&mut self, actor_id: &str, controller: &str) -> Result<()> {
         self.ownership.register(family::DECISIONS, Authority::Decision, controller, Some(actor_id))
+    }
+
+    /// Registers the observer the agency reads the world through at B2 and is shown events by at B4 (NEXUS 8: "Use an
+    /// observer capability token for all scoped reads"; NEXUS 15: observer policies): its id and the policies the
+    /// agency holds. The actors the agency decides for are added at each tick as the subjects it reads for. Refused,
+    /// with nothing changed, for an unrestricted observer (NEXUS 8: "The coordinator shall not pass an unrestricted
+    /// provider projection to a decision module"; I-06).
+    pub fn set_decision_observer(&mut self, observer: Observer) -> Result<()> {
+        if observer.unrestricted {
+            return Err(NexusError::new(
+                ErrorCode::NotAuthorised,
+                "a decision module reads through a scoped observer: the coordinator does not pass it an unrestricted one (NEXUS 8, I-06)",
+            ));
+        }
+        self.decision_observer = Some(observer);
+        Ok(())
+    }
+
+    /// The observer the agency reads through this tick (NEXUS 8, I-06): the one the host registered, or the agency's
+    /// own id with no policy; reading for the actors whose decision controller is the agency (AUTH-005), so that what
+    /// one of them witnessed reaches it. Never unrestricted, whatever observer the host steps with.
+    fn agency_observer(&self) -> Observer {
+        let agency = self.agency_scope.as_deref().unwrap_or("agency");
+        let base = self.decision_observer.clone().unwrap_or_else(|| Observer::scoped(agency, &[]));
+        let actors: Vec<String> = self
+            .ownership
+            .grants()
+            .filter(|g| g.family == family::DECISIONS && g.authority == Authority::Decision && Some(g.owner.as_str()) == self.agency_scope.as_deref())
+            .filter_map(|g| g.partition.clone())
+            .collect();
+        base.reading_for(actors)
     }
 
     /// Names an executor that carries out the agency's own actions (NEXUS 13: an abstract executor of the agency's),
@@ -1092,6 +1127,7 @@ impl Composition {
             ("limits", Value::map([("max_in_flight", count(self.coordinator.limits.max_in_flight)), ("max_queue_depth", count(self.coordinator.limits.max_queue_depth))])),
             ("ownership", self.ownership.to_value()),
             ("journal_retention", count(self.coordinator_journal.retention())),
+            ("decision_observer", self.decision_observer.as_ref().map(Observer::to_value).unwrap_or(Value::Null)),
         ])
     }
 
@@ -1143,6 +1179,11 @@ impl Composition {
         let (max_in_flight, max_queue_depth) = (count("max_in_flight")?, count("max_queue_depth")?);
         let ownership = OwnershipMap::from_value(req(v, "ownership")?)?;
         let retention = usize::try_from(req_int(v, "journal_retention")?).map_err(|_| invalid("journal_retention is positive"))?;
+        // A record made before the decision observer was kept has none: the agency's own id, no policy.
+        let decision_observer = match v.get("decision_observer") {
+            None | Some(Value::Null) => None,
+            Some(o) => Some(Observer::from_value(o)?),
+        };
         self.set_journal_retention(retention)?;
         self.coordinator.set_clock_owner(clock_owner);
         self.agency_schedule = agency_schedule;
@@ -1158,6 +1199,10 @@ impl Composition {
         self.coordinator.limits.max_in_flight = max_in_flight;
         self.coordinator.limits.max_queue_depth = max_queue_depth;
         self.ownership = ownership;
+        match decision_observer {
+            Some(o) => self.set_decision_observer(o)?,
+            None => self.decision_observer = None,
+        }
         Ok(())
     }
 
@@ -1676,10 +1721,12 @@ impl Composition {
         trace.agency_ran = agency.is_some() && agency_active;
         trace.narrative_ran = narrative.is_some() && narrative_due;
 
-        // B2: collect decisions against immutable world view
+        // B2: collect decisions against immutable world view, read through the agency's own scoped observer, never the
+        // host's (NEXUS 8: "The coordinator shall not pass an unrestricted provider projection to a decision module").
         self.coordinator.advance_barrier(Barrier::B2DecisionCollect)?;
+        let agency_observer = self.agency_observer();
         let collected = match agency.as_deref_mut().filter(|_| agency_active) {
-            Some(ag) => ag.collect_decisions(&tx_id, target_tick, world, observer, budget),
+            Some(ag) => ag.collect_decisions(&tx_id, target_tick, world, &agency_observer, budget),
             None => Ok(Vec::new()),
         };
         let collected = match collected {
@@ -1854,8 +1901,11 @@ impl Composition {
             Ok(page) => {
                 trace.world_events = Some(page.events.clone());
                 if let Some(ag) = agency.as_deref_mut().filter(|_| agency_active) {
-                    if !page.events.is_empty() {
-                        ag.observe_events(&page.events)?;
+                    // The agency is shown what its observer may read (NEXUS 8, I-06), by the one rule; the cursor still
+                    // moves past the rest (I-16).
+                    let shown: Vec<Event> = page.events.iter().filter(|e| crate::provider::event_readable(e, &agency_observer)).cloned().collect();
+                    if !shown.is_empty() {
+                        ag.observe_events(&shown)?;
                     }
                 }
                 if agency.is_none() || agency_active {
@@ -1875,7 +1925,7 @@ impl Composition {
                 let resolved = match agency.as_deref_mut() {
                     // No dependent consumer: the cursor follows the world.
                     None => Ok(true),
-                    Some(ag) if agency_active => ag.resynchronize(world, observer, &frontier).map(|()| true),
+                    Some(ag) if agency_active => ag.resynchronize(world, &agency_observer, &frontier).map(|()| true),
                     // The agency takes no part in this tick: the gap stands for its next run.
                     Some(_) => Ok(false),
                 };
