@@ -85,6 +85,9 @@ pub struct ServiceDescriptor {
     pub clock_mode: ClockMode,
     /// Optional logical ticks per single tick unit of this provider (NEXUS §11).
     /// When `None`, the provider uses 1 logical tick per unit.
+    /// A composition maps through it (`nexus::compose`): a world is advanced to its own tick (a logical tick that is
+    /// not one of its ticks is refused), is sent a narrative request for its own next tick, and refuses, that request
+    /// alone, a deadline that falls between two of its ticks; an agency's or a narrative's interval counts its units.
     pub tick_unit: Option<u64>,
     pub capabilities: BTreeSet<String>,
     pub required_capabilities: BTreeSet<String>,

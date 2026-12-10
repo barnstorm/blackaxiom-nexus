@@ -493,6 +493,19 @@ impl Composition {
         Ok(deadline / u)
     }
 
+    /// The world's own tick for logical tick `tick` under its `tick_unit` (NEXUS 11), or `InvalidSchema` where the
+    /// logical tick falls between two of the world's.
+    fn world_tick(tick: Tick, tick_unit: u64) -> Result<Tick> {
+        let u = tick_unit.max(1) as i64;
+        if tick % u != 0 {
+            return Err(NexusError::new(
+                ErrorCode::InvalidSchema,
+                format!("logical tick {tick} is not a tick of the world, whose tick unit is {tick_unit} logical ticks"),
+            ));
+        }
+        Ok(tick / u)
+    }
+
     /// Whether the agency's scope is suspended (I-23): a host suspends it after the agency failed; until the host
     /// resumes it, the agency takes no part in a tick.
     fn agency_suspended(&self) -> bool {
@@ -1452,6 +1465,10 @@ impl Composition {
         let prev_tick = self.coordinator.tick();
         let next_tx = self.tx_counter + 1;
         let tx_id = format!("{}:tx:{next_tx}", self.coordinator.session_id);
+        // The world is advanced in its own unit (NEXUS 11: "Use an explicit mapping if providers use different tick
+        // units"): a world whose descriptor declares a tick unit of `u` is at its tick `t / u` when the clock is at
+        // logical tick `t`. A logical tick that is not one of the world's ticks is refused before anything happens.
+        let world_target = Self::world_tick(target_tick, self.world_tick_unit)?;
 
         // B0: advance tx_counter only after the target tick is authorized so a refused target leaves no gap.
         match clock_caller {
@@ -1534,9 +1551,9 @@ impl Composition {
             }
             submitted_receipts.push(receipt);
         }
-        let advanced = if observed { world.get_frontier(journal::WORLD) } else { world.advance_to(target_tick, budget) };
+        let advanced = if observed { world.get_frontier(journal::WORLD) } else { world.advance_to(world_target, budget) };
         let world_frontier = match advanced {
-            Ok(f) if f.tick < target_tick => {
+            Ok(f) if f.tick < world_target => {
                 // The world stopped short of the authorized tick (its budget): the tick did not happen, and the frontier it
                 // reached is not this tick's (NEXUS §11: no partially committed tick is a public frontier).
                 let cancelled = Self::cancel_submitted(world, &submitted_receipts);
@@ -1544,17 +1561,18 @@ impl Composition {
                 self.abort_tx(&tx_id, agency.as_deref_mut().filter(|_| agency_active));
                 let e = NexusError::new(
                     ErrorCode::WorkLimitReached,
-                    format!("the world stopped at tick {} short of the target {target_tick}: the tick did not commit", f.tick),
+                    format!("the world stopped at tick {} short of the target {world_target}: the tick did not commit", f.tick),
                 )
                 .with_details(Value::map([
                     ("target_tick", target_tick.into()),
+                    ("world_target_tick", world_target.into()),
                     ("frontier_tick", f.tick.into()),
                     ("revision", f.revision.0.as_str().into()),
                     ("cursor", (f.cursor as i64).into()),
                 ]));
                 return Err(Self::tick_failed(e, cancelled));
             }
-            Ok(f) if f.tick > target_tick => {
+            Ok(f) if f.tick > world_target => {
                 // NEXUS §11: the clock owner authorizes each target logical tick; other services shall not advance
                 // it independently. A world that overshoots the target is rejected with a defined error.
                 let cancelled = Self::cancel_submitted(world, &submitted_receipts);
@@ -1562,10 +1580,11 @@ impl Composition {
                 self.abort_tx(&tx_id, agency.as_deref_mut().filter(|_| agency_active));
                 let e = NexusError::new(
                     ErrorCode::InvalidTransition,
-                    format!("the world overshot target tick {target_tick} to tick {}", f.tick),
+                    format!("the world overshot target tick {world_target} to tick {}", f.tick),
                 )
                 .with_details(Value::map([
                     ("target_tick", target_tick.into()),
+                    ("world_target_tick", world_target.into()),
                     ("frontier_tick", f.tick.into()),
                     ("revision", f.revision.0.as_str().into()),
                     ("cursor", (f.cursor as i64).into()),
@@ -1860,9 +1879,12 @@ impl Composition {
                 self.route(target_tick, &mut routed, entry);
                 continue;
             }
-            // NEXUS §11: reject lossy tick_unit mappings for deadlines that require exact time.
-            if let Some(deadline) = r.deadline_tick {
-                Self::map_deadline(deadline, self.world_tick_unit)?;
+            // NEXUS §11: reject lossy tick_unit mappings for deadlines that require exact time. The request alone is
+            // refused, with a defined outcome (`INVALID_SCHEMA`, failed) told to the narrative; the tick goes on.
+            if let Some(Err(e)) = r.deadline_tick.map(|deadline| Self::map_deadline(deadline, self.world_tick_unit)) {
+                let entry = Self::fail_request(narrative.as_deref_mut(), narrative_inputs, &request_id, &operation_id, &e)?;
+                self.route(target_tick, &mut routed, entry);
+                continue;
             }
             let graph_id = r.graph_id.clone().unwrap_or_default();
             // NEXUS §14 (AUTH-003, AUTH-004): a request that names an actor is the narrative asking, not deciding.
@@ -1927,7 +1949,8 @@ impl Composition {
                 actor_ref: actor.clone(),
                 action_type: r.action_type.clone(),
                 schema_version: 1,
-                effective_tick: Some(target_tick + 1),
+                // The world's next tick, in its own unit (NEXUS 11: the next permitted boundary).
+                effective_tick: Some(world_target + 1),
                 expected_revisions: BTreeMap::new(),
                 execution_epoch: None,
                 parameters: r.parameters.clone(),

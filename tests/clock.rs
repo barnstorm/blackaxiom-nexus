@@ -25,6 +25,8 @@ struct ClockWorld {
     /// How often the composition asked it to advance, to submit and to cancel.
     advance_calls: usize,
     submit_calls: usize,
+    /// Every intent it was sent, in order.
+    intents: Vec<Intent>,
 }
 
 impl ClockWorld {
@@ -40,6 +42,7 @@ impl ClockWorld {
             clock_mode: nexus::provider::ClockMode::HostDriven,
             advance_calls: 0,
             submit_calls: 0,
+            intents: Vec::new(),
         }
     }
 
@@ -116,6 +119,7 @@ impl Provider for ClockWorld {
 
     fn submit(&mut self, intent: &Intent) -> Result<Receipt> {
         self.submit_calls += 1;
+        self.intents.push(intent.clone());
         self.emit(self.tick, &intent.action_type, Some(intent.operation_id.clone()));
         let r = Receipt::new(&intent.operation_id, Status::Completed);
         self.receipts.insert(intent.operation_id.clone(), r.clone());
@@ -200,16 +204,19 @@ impl DecisionCollector for TrackingAgency {
     }
 }
 
+/// A narrative that lists its requests until it is told how each ended (as OMEN's outbox does), and keeps what it
+/// was told.
 struct TrackingNarrative {
     ran_ticks: Vec<Tick>,
     cursor: u64,
     observed_sequences: Vec<u64>,
     requests: Vec<Value>,
+    results: Vec<Value>,
 }
 
 impl TrackingNarrative {
     fn new() -> Self {
-        TrackingNarrative { ran_ticks: Vec::new(), cursor: 0, observed_sequences: Vec::new(), requests: Vec::new() }
+        TrackingNarrative { ran_ticks: Vec::new(), cursor: 0, observed_sequences: Vec::new(), requests: Vec::new(), results: Vec::new() }
     }
 }
 
@@ -227,7 +234,10 @@ impl NarrativeRunner for TrackingNarrative {
         self.requests.clone()
     }
 
-    fn submit_narrative_input(&mut self, op_id: &str, _input_type: &str, _payload: Value) -> Result<Receipt> {
+    fn submit_narrative_input(&mut self, op_id: &str, _input_type: &str, payload: Value) -> Result<Receipt> {
+        let id = payload.get("request_id").and_then(Value::as_str).unwrap_or_default().to_string();
+        self.requests.retain(|r| r.get("request_id").and_then(Value::as_str) != Some(id.as_str()));
+        self.results.push(payload);
         Ok(Receipt::new(op_id, Status::Completed))
     }
 }
@@ -372,14 +382,16 @@ fn a_caller_that_is_not_the_clock_owner_is_refused() {
 
 #[test]
 fn a_lossy_tick_unit_mapping_for_a_deadline_is_refused() {
-    // NEXUS §11: "Use an explicit mapping if providers use different tick units. Reject lossy mappings for
-    // deadlines that require exact time."
+    // NEXUS 11: "Use an explicit mapping if providers use different tick units. Reject lossy mappings for deadlines
+    // that require exact time." A world whose descriptor declares a tick unit of 5 (five logical ticks to one of its
+    // own) is advanced in its own unit and is sent a narrative request for its own next tick. A request whose deadline
+    // falls between two of its ticks is refused, that request alone: it has a defined outcome (INVALID_SCHEMA,
+    // failed), the narrative is told, the other request is routed and the tick commits. A logical target that is not
+    // one of the world's ticks is refused before anything happens.
     assert_eq!(Composition::map_deadline(10, 5).unwrap(), 2);
     let err = Composition::map_deadline(7, 5).unwrap_err();
     assert_eq!(err.code, ErrorCode::InvalidSchema);
 
-    // Through ServiceDescriptor::tick_unit and Composition::step_tick: a narrative request with a lossy deadline
-    // against a world with tick_unit = 5 is refused.
     let slots = Slots {
         clock: "host:clock".into(),
         world: Some("world:1".into()),
@@ -391,27 +403,41 @@ fn a_lossy_tick_unit_mapping_for_a_deadline_is_refused() {
     world.tick_unit = Some(5);
     let mut comp = Composition::new("sess:tu", &slots, &[&world]).unwrap();
     let mut narrative = TrackingNarrative::new();
-    narrative.requests = vec![Value::map([
-        ("request_id", "req:lossy".into()),
-        ("target_adapter", "world".into()),
-        ("action_type", "example:act".into()),
-        ("deadline_tick", 7_i64.into()),
-        ("parameters", Value::Map(BTreeMap::new())),
-    ])];
+    let request = |id: &str, deadline: i64| {
+        Value::map([
+            ("request_id", id.into()),
+            ("target_adapter", "world".into()),
+            ("action_type", "example:act".into()),
+            ("deadline_tick", deadline.into()),
+            ("parameters", Value::Map(BTreeMap::new())),
+        ])
+    };
+    narrative.requests = vec![request("req:lossy", 7), request("req:exact", 10)];
 
-    let err = comp.step_tick(&mut world, None, Some(&mut narrative), &obs, 5, 100).unwrap_err();
-    assert_eq!(err.code, ErrorCode::InvalidSchema, "lossy deadline_tick 7 for tick_unit 5 must be refused");
+    let rep = comp.step_tick(&mut world, None, Some(&mut narrative), &obs, 5, 100).unwrap();
+    assert_eq!((rep.tick, world.tick, world.advance_calls), (5, 1, 1), "logical tick 5 is the world's tick 1");
+    assert_eq!(rep.world_frontier.as_ref().map(|f| f.tick), Some(1));
+    let lossy = rep.routed_requests.iter().find(|r| r.get("request_id").and_then(Value::as_str) == Some("req:lossy")).expect("the lossy request has an entry");
+    assert_eq!((lossy.get("outcome").and_then(Value::as_str), lossy.get("status").and_then(Value::as_str)), (Some("INVALID_SCHEMA"), Some("failed")), "{lossy:?}");
+    assert_eq!(narrative.results.len(), 1, "the narrative is told about the lossy request: {:?}", narrative.results);
+    let told = &narrative.results[0];
+    assert_eq!(told.get("request_id").and_then(Value::as_str), Some("req:lossy"));
+    assert_eq!(told.get("status").and_then(Value::as_str), Some("failed"));
+    assert_eq!(told.get("result").and_then(|r| r.get("code")).and_then(Value::as_str), Some("INVALID_SCHEMA"));
+    assert_eq!(world.intents.len(), 1, "only the exact request reached the world");
+    assert_eq!(world.intents[0].operation_id, "sess:tu:request:req:exact");
+    assert_eq!(world.intents[0].effective_tick, Some(2), "for the world's next tick, in its own unit");
 
-    // Exact deadline_tick 10 succeeds.
-    narrative.requests = vec![Value::map([
-        ("request_id", "req:exact".into()),
-        ("target_adapter", "world".into()),
-        ("action_type", "example:act".into()),
-        ("deadline_tick", 10_i64.into()),
-        ("parameters", Value::Map(BTreeMap::new())),
-    ])];
+    // A logical tick that is not one of the world's is refused with nothing changed: no tick, no advance.
+    let err = comp.step_tick(&mut world, None, Some(&mut narrative), &obs, 7, 100).unwrap_err();
+    assert_eq!(err.code, ErrorCode::InvalidSchema);
+    assert_eq!((comp.coordinator.tick(), world.tick, world.advance_calls), (5, 1, 1));
+
+    // The next tick commits: the refused request is not asked again and fails nothing.
     let rep = comp.step_tick(&mut world, None, Some(&mut narrative), &obs, 10, 100).unwrap();
-    assert_eq!(rep.tick, 10);
+    assert_eq!((rep.tick, world.tick), (10, 2));
+    assert!(rep.routed_requests.iter().all(|r| r.get("request_id").and_then(Value::as_str) != Some("req:lossy")), "{:?}", rep.routed_requests);
+    assert_eq!(world.intents.len(), 1);
 }
 
 /// An agency that asks the world for one action at every tick it is asked, and keeps what it was told.
