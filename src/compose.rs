@@ -948,24 +948,18 @@ impl Composition {
         self.step_tick_inner(Some(caller), world, agency, narrative, observer, target_tick, budget, &mut StepTrace::default())
     }
 
-    /// Advances the composition to `target_tick` in as many steps as its parts need, so that a host stepping by any
-    /// interval gets the run it would get stepping one world tick at a time (NX-02.T3: "Different host frame rates and
-    /// equivalent input schedules produce equivalent authoritative results. The scheduler does not permit a component
-    /// to read beyond its authorized frontier.").
+    /// Advances the composition to `target_tick` one world tick at a time, so that a host stepping by any interval gets
+    /// the run it would get calling [`step_tick`](Self::step_tick) once per tick (NX-02.T3: "Different host frame rates
+    /// and equivalent input schedules produce equivalent authoritative results. The scheduler does not permit a
+    /// component to read beyond its authorized frontier.").
     ///
     /// Each step is a [`step_tick`](Self::step_tick) (in `caller`'s name when given, as
-    /// [`step_tick_as`](Self::step_tick_as)) with the same budget. It stops, from where the coordinator and the world
-    /// stand, at the next of:
-    /// - the target;
-    /// - the next world tick, while a wake is owed (a woken part runs at the next tick), or for a part present here
-    ///   with no interval (it runs at every tick);
-    /// - for the narrative present here, its next due tick: its epoch reads the world committed at that tick;
-    /// - for the agency present here, the world tick before its next due tick, then that tick: at B2 it is shown the
-    ///   world committed at the tick before its own, as when stepped one tick at a time.
-    ///
-    /// Between two stops no part runs, so the world alone advances (one advance in place of several is the world's to
-    /// make equivalent). A world with a tick unit is stepped on its own ticks. Returns each step's report, in order. An
-    /// error ends it: the steps before it stand, and the coordinator's tick says where. A target that is not after the
+    /// [`step_tick_as`](Self::step_tick_as)) with the same budget, to the next world tick after where the coordinator
+    /// and the world stand (a world with a tick unit is stepped on its own ticks). The world is never asked to cross
+    /// several of its ticks in one advance: that sparse advancement is equivalent only for a world that says so, and
+    /// no world here says so (NX-02 correction: "Apply sparse advancement only when equivalence is established"). A
+    /// part not due at a tick takes no part in it, as in `step_tick`. Returns each step's report, in order. An error
+    /// ends it: the steps before it stand, and the coordinator's tick says where. A target that is not after the
     /// coordinator's tick is put to `step_tick`, which refuses it.
     #[allow(clippy::too_many_arguments)]
     pub fn advance_to<W>(
@@ -990,7 +984,9 @@ impl Composition {
             // Where the run stands: the coordinator's tick, or the world's when the composition joined it later.
             let world_at = world.get_frontier(journal::WORLD)?.tick.saturating_mul(unit);
             let from = self.coordinator.tick().max(world_at);
-            let next = if from >= target_tick { target_tick } else { self.next_stop(from, target_tick, agency.is_some(), narrative.is_some()) };
+            // The next world tick after `from`, on the world's own grid; never past the target.
+            let next_world_tick = (from + 1) + (unit - (from + 1).rem_euclid(unit)) % unit;
+            let next = if from >= target_tick { target_tick } else { next_world_tick.min(target_tick) };
             let ag: Option<&mut dyn DecisionCollector> = match agency {
                 Some(ref mut a) => Some(&mut **a),
                 None => None,
@@ -1002,34 +998,6 @@ impl Composition {
             reports.push(self.step_tick_inner(caller, world, ag, nar, observer, next, budget, &mut StepTrace::default())?);
         }
         Ok(reports)
-    }
-
-    /// The next tick after `from` at which [`advance_to`](Self::advance_to) stops on its way to `target`.
-    fn next_stop(&self, from: Tick, target: Tick, agency_present: bool, narrative_present: bool) -> Tick {
-        let unit = self.world_tick_unit.max(1) as i64;
-        // The first world tick at or after `t`, and the next one after `from`.
-        let on_grid = |t: Tick| t + (unit - t.rem_euclid(unit)) % unit;
-        let next_world_tick = on_grid(from + 1);
-        let mut stop = target;
-        if self.pending_wakes.values().any(|reasons| !reasons.is_empty()) {
-            stop = stop.min(next_world_tick);
-        }
-        if narrative_present {
-            stop = stop.min(match &self.narrative_schedule {
-                Some(s) => on_grid(s.next_due_after(from, self.narrative_tick_unit)),
-                None => next_world_tick,
-            });
-        }
-        if agency_present {
-            stop = stop.min(match &self.agency_schedule {
-                Some(s) => {
-                    let due = on_grid(s.next_due_after(from, self.agency_tick_unit));
-                    if due - unit > from { due - unit } else { due }
-                }
-                None => next_world_tick,
-            });
-        }
-        stop.max(next_world_tick.min(target))
     }
 
     /// The canonical hash of the coordinator's component as [`checkpoint`](Self::checkpoint) writes it.

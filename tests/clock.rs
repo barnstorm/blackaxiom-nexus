@@ -823,3 +823,63 @@ fn a_receipt_and_a_request_result_owed_to_a_part_not_due_reach_it_at_its_next_ru
     let read: Vec<u64> = narrative.read.iter().map(|e| e.0).collect();
     assert_eq!(read, (1..=committed).collect::<Vec<_>>(), "the narrative missed no committed event");
 }
+
+#[test]
+fn advance_to_steps_the_world_one_of_its_ticks_at_a_time_and_equals_stepping_by_ones() {
+    // NX-02 correction: "Apply sparse advancement only when equivalence is established." It is not established for a
+    // world in general (a world rule that fires each tick, a command due inside the span), so `advance_to` takes one
+    // step per world tick, each one a whole tick through the barriers, whatever parts are present: the same run as
+    // `step_tick` called once per tick, and one meaning for `advance_to` wherever a host calls it (rule 2).
+    let obs = Observer::unrestricted("coord");
+    for (unit, slots) in [
+        (None, Slots { clock: "host:clock".into(), world: Some("world:1".into()), ..Slots::default() }),
+        (Some(2), Slots { clock: "host:clock".into(), world: Some("world:1".into()), ..Slots::default() }),
+        (None, Slots { clock: "host:clock".into(), world: Some("world:1".into()), agency: Some("agency:1".into()), ..Slots::default() }),
+    ] {
+        let with_agency = slots.agency.is_some();
+        let step = unit.unwrap_or(1) as Tick;
+        let inputs = BTreeMap::from([(2, vec!["input:alpha".to_string()]), (6, vec!["input:beta".to_string()])]);
+        let new_world = || {
+            let mut w = ClockWorld::new("world:1");
+            w.tick_unit = unit;
+            w.scheduled_inputs = inputs.clone();
+            w
+        };
+        // Stepped by the host one world tick at a time.
+        let mut by_ones = new_world();
+        let mut comp1 = Composition::new("sess:sparse", &slots, &[&by_ones]).unwrap();
+        let mut agency1 = RecordingAgency::default();
+        comp1.set_schedule(ScheduledPart::Agency, PartSchedule::every(5).unwrap());
+        let mut reports1 = Vec::new();
+        let mut t = 0;
+        while t < 10 {
+            t += step;
+            let ag: Option<&mut dyn DecisionCollector> = if with_agency { Some(&mut agency1) } else { None };
+            reports1.push(comp1.step_tick(&mut by_ones, ag, None, &obs, t, 100).unwrap());
+        }
+        // One call to advance_to for the whole span.
+        let mut sparse = new_world();
+        let mut comp2 = Composition::new("sess:sparse", &slots, &[&sparse]).unwrap();
+        let mut agency2 = RecordingAgency::default();
+        comp2.set_schedule(ScheduledPart::Agency, PartSchedule::every(5).unwrap());
+        let ag: Option<&mut dyn DecisionCollector> = if with_agency { Some(&mut agency2) } else { None };
+        let reports2 = comp2.advance_to(None, &mut sparse, ag, None, &obs, 10, 100).unwrap();
+
+        let world_ticks = (10 / step) as usize;
+        assert_eq!(sparse.advance_calls, world_ticks, "one world advance per world tick (unit {unit:?}, agency {with_agency})");
+        assert_eq!(reports2.iter().map(|r| r.tick).collect::<Vec<_>>(), (1..=world_ticks as Tick).map(|i| i * step).collect::<Vec<_>>(), "a report for every world tick");
+        assert_eq!(reports2, reports1, "the same reports as stepping one tick at a time");
+        assert_eq!(sparse.state_hash(), by_ones.state_hash(), "the same world");
+        assert_eq!(sparse.events, by_ones.events, "the same journal");
+        assert_eq!(agency2.runs, agency1.runs, "the agency runs at the same ticks");
+        assert_eq!(agency2.shown, agency1.shown, "the agency is shown the same events");
+        let strip = |c: &Composition| {
+            let mut p = c.checkpoint().get("payload").cloned().unwrap();
+            if let Value::Map(m) = &mut p {
+                m.remove("journals");
+            }
+            p
+        };
+        assert_eq!(strip(&comp2), strip(&comp1), "the composition stands where stepping by ones leaves it");
+    }
+}
