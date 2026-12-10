@@ -92,6 +92,76 @@ impl<T: DecisionCollector + ?Sized> DecisionCollector for &mut T {
 /// [`check_withdrawal`](crate::conformance::check_withdrawal) holds a provider to this.
 pub const WITHDRAW_REASON: &str = "tick aborted";
 
+/// The world's atomic transfer of quantities between accounts, the action a host or a coordinator sends for it
+/// (SYS-06; NEXUS 13: "Use stable resource order or an atomic bundle ... Do not report compensated partial execution as
+/// atomic success"). It is the world's built-in action name (EDICT's `core:transfer`, owner `edict:core` under D6),
+/// named here once because the contract's callers send it to whatever fills the world slot, as
+/// [`INPUT_RECORD_TASK_RESULT`] is. Its parameters are a [`Transfer`]: every leg is taken, or none is, and a world that
+/// cannot meet one leg refuses the whole operation.
+pub const TRANSFER_ACTION: &str = "core:transfer";
+
+/// One leg of a [`Transfer`]: `quantity` (positive) of `resource` from account `from` to another account `to`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TransferLeg {
+    pub from: String,
+    pub to: String,
+    pub resource: String,
+    pub quantity: i64,
+}
+
+/// The parameters of a [`TRANSFER_ACTION`]: `{legs: [{from, to, resource, quantity}, ..]}`, one or more legs, taken
+/// together or not at all.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Transfer {
+    pub legs: Vec<TransferLeg>,
+}
+
+impl Transfer {
+    pub fn parameters(&self) -> Value {
+        let leg = |l: &TransferLeg| {
+            Value::map([("from", l.from.as_str().into()), ("to", l.to.as_str().into()), ("resource", l.resource.as_str().into()), ("quantity", l.quantity.into())])
+        };
+        Value::map([("legs", Value::List(self.legs.iter().map(leg).collect()))])
+    }
+
+    /// Reads the parameters. Refused (`InvalidSchema`): no `legs` list, an empty one, a leg without its fields, a
+    /// quantity that is not positive, a leg from an account to itself.
+    pub fn from_parameters(v: &Value) -> Result<Self> {
+        let invalid = |m: String| NexusError::new(ErrorCode::InvalidSchema, m);
+        let list = req(v, "legs")?.as_list().ok_or_else(|| invalid("a transfer's legs are a list".into()))?;
+        if list.is_empty() {
+            return Err(invalid("a transfer has at least one leg".into()));
+        }
+        let mut legs = Vec::with_capacity(list.len());
+        for l in list {
+            let leg = TransferLeg { from: req_str(l, "from")?, to: req_str(l, "to")?, resource: req_str(l, "resource")?, quantity: req_int(l, "quantity")? };
+            if leg.quantity <= 0 {
+                return Err(invalid(format!("a leg moves a positive quantity, not {}", leg.quantity)));
+            }
+            if leg.from == leg.to {
+                return Err(invalid(format!("a leg moves between two accounts, not from {} to itself", leg.from)));
+            }
+            legs.push(leg);
+        }
+        Ok(Transfer { legs })
+    }
+
+    /// The intent that asks the world for it, in `issuer`'s name.
+    pub fn intent(&self, operation_id: &str, issuer: &str) -> Intent {
+        Intent {
+            operation_id: operation_id.into(),
+            issuer_id: issuer.into(),
+            actor_ref: None,
+            action_type: TRANSFER_ACTION.into(),
+            schema_version: 1,
+            effective_tick: None,
+            expected_revisions: BTreeMap::new(),
+            execution_epoch: None,
+            parameters: self.parameters(),
+        }
+    }
+}
+
 /// The input a narrative accepts for how a request ended. It is OMEN's own published name (`omen::InputType::
 /// RecordTaskResult`, in its vocabulary under omen:core); the composition sends it, so it is named here once.
 pub const INPUT_RECORD_TASK_RESULT: &str = "core:record_task_result";

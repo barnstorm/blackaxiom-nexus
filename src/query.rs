@@ -175,3 +175,51 @@ impl SharedQuery {
         }
     }
 }
+
+/// How much of a resource an account holds, as the world keeps it: the shared account-quantity query (SYS-06; NEXUS 13,
+/// 15). Written `{kind: "balance", account, resource}` and answered with one item, [`Balance`] (`{balance, available}`),
+/// or `UNKNOWN_REFERENCE` for an account the world does not keep. A host or a coordinator reading quantities (a change
+/// of representation, ANIMUS 12.1) sends it to whatever fills the world slot; a world that keeps accounts answers it.
+/// It is the query the reference world already answers (EDICT's `balance`), named here as the contract's so a world
+/// that is not EDICT answers the same name (rule 2). It is kept apart from [`SharedQuery`] so that a world without
+/// accounts, which matches every `SharedQuery`, is not obliged to answer it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BalanceQuery {
+    pub account: String,
+    pub resource: String,
+}
+
+impl BalanceQuery {
+    /// The query's `kind`.
+    pub const KIND: &'static str = "balance";
+
+    pub fn to_value(&self) -> Value {
+        Value::map([("kind", Self::KIND.into()), ("account", self.account.as_str().into()), ("resource", self.resource.as_str().into())])
+    }
+
+    /// Reads the query when `v` is one (`kind` is [`KIND`](Self::KIND)); `Ok(None)` for another kind, so that a world
+    /// can try its other queries; `InvalidSchema` for a balance query without its account or resource.
+    pub fn try_from_value(v: &Value) -> Result<Option<Self>> {
+        if v.get("kind").and_then(Value::as_str) != Some(Self::KIND) {
+            return Ok(None);
+        }
+        Ok(Some(BalanceQuery { account: req_str(v, "account")?, resource: req_str(v, "resource")? }))
+    }
+}
+
+/// The answer to a [`BalanceQuery`]: the quantity held and the part of it not reserved.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Balance {
+    pub balance: i64,
+    pub available: i64,
+}
+
+impl Balance {
+    pub fn to_value(&self) -> Value {
+        Value::map([("balance", self.balance.into()), ("available", self.available.into())])
+    }
+
+    pub fn from_value(v: &Value) -> Result<Self> {
+        Ok(Balance { balance: req_int(v, "balance")?, available: req_int(v, "available")? })
+    }
+}
