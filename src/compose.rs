@@ -269,6 +269,10 @@ pub struct Composition {
     /// whose execution authority nobody had taken over (it is handed from the agency's own executor). An actor whose
     /// execution authority is held by any other executor is not the agency's to have carried out (B3).
     agency_executors: BTreeSet<String>,
+    /// Transactions the world committed whose commit the agency failed (NEXUS 11, 18): owed, in order, and retried
+    /// before anything else at the next step that has the agency, so that no transaction is left neither committed
+    /// nor aborted (NX-03.T4).
+    owed_commits: Vec<String>,
 }
 
 impl Composition {
@@ -350,6 +354,7 @@ impl Composition {
             pending_wakes: BTreeMap::new(),
             world_clock_mode,
             agency_executors: BTreeSet::new(),
+            owed_commits: Vec::new(),
         })
     }
 
@@ -704,6 +709,7 @@ impl Composition {
             ("journaled_suspended", Value::List(self.journaled_suspended.iter().map(|s| s.as_str().into()).collect())),
             ("wakes", self.wakes_value()),
             ("agency_executors", Value::List(self.agency_executors.iter().map(|s| s.as_str().into()).collect())),
+            ("owed_commits", Value::List(self.owed_commits.iter().map(|s| s.as_str().into()).collect())),
         ]);
         ComponentCheckpoint {
             instance_id: self.coordinator.session_id.clone(),
@@ -788,6 +794,11 @@ impl Composition {
             Some(Value::List(_)) => str_list(p, "agency_executors")?.into_iter().collect(),
             _ => BTreeSet::new(),
         };
+        // The agency's commits owed (NX-03.T4). A checkpoint written before they were kept has none.
+        let owed_commits = match p.get("owed_commits") {
+            Some(Value::List(_)) => str_list(p, "owed_commits")?,
+            _ => Vec::new(),
+        };
         let journaled_suspended: BTreeSet<String> = match p.get("journaled_suspended") {
             Some(Value::List(_)) => str_list(p, "journaled_suspended")?.into_iter().collect(),
             _ => coordinator.suspended_scopes().map(str::to_string).collect(),
@@ -796,6 +807,7 @@ impl Composition {
         self.presentation_journal = presentation_journal;
         self.journaled_suspended = journaled_suspended;
         self.agency_executors = agency_executors;
+        self.owed_commits = owed_commits;
         if let Some(wakes) = wakes {
             self.pending_wakes = wakes;
         }
@@ -963,7 +975,9 @@ impl Composition {
     ///   came to; otherwise record the transaction committed, commit them
     ///   (I-07) and apply the receipts; an intent the world only queued is owed its final receipt. An error from
     ///   then on (the commit, B4, B5, B6) returns with the record committed and the agency not aborted: the
-    ///   world's tick stands.
+    ///   world's tick stands. A commit the agency fails is owed: it is retried first at the next step (which fails,
+    ///   beginning nothing, while the retry fails), and the tick's receipts are owed to the agency and applied once,
+    ///   after it, at the next B4 (NX-03.T4).
     /// - B4: read committed world events since the last cursor and deliver them to `agency`; deliver the final
     ///   receipt of each intent the world has finished since; return the outcomes of finished narrative requests.
     /// - B5: run `narrative` epoch (if present) against the committed world frontier (I-10: does not advance world time).
@@ -1610,6 +1624,18 @@ impl Composition {
         W: Provider + Advance,
     {
         let narrative_inputs = &mut trace.narrative_inputs;
+        // Before anything else, the agency's commits owed from a tick the world committed (NX-03.T4; NEXUS 11: the
+        // decision state is committed when the world commits the tick). A retry that fails fails the step before it
+        // begins anything: no transaction, the world not asked; the commit stays owed. A host that wants the others to
+        // go on suspends the agency's scope (NEXUS 20), and the commit waits for it with the agency's other inputs.
+        if !self.owed_commits.is_empty() && !self.agency_suspended() {
+            if let Some(ag) = agency.as_deref_mut() {
+                while let Some(tx) = self.owed_commits.first().cloned() {
+                    ag.commit_decisions(&tx)?;
+                    self.owed_commits.remove(0);
+                }
+            }
+        }
         let prev_tick = self.coordinator.tick();
         let next_tx = self.tx_counter + 1;
         let tx_id = format!("{}:tx:{next_tx}", self.coordinator.session_id);
@@ -1764,19 +1790,39 @@ impl Composition {
                         self.journal(target_tick, event::PART_WOKEN, &tx_id, Vec::new(), said);
                     }
                 }
+                // A receipt that is not terminal is progress, not the outcome (NEXUS §9): a world that resolves
+                // intents inside its tick answers `queued`, and the final receipt is read at the next B4.
+                let owe = |pending: &mut Vec<String>, receipts: &[Receipt]| {
+                    for r in receipts {
+                        if !pending.iter().any(|p| p == &r.operation_id) {
+                            pending.push(r.operation_id.clone());
+                        }
+                    }
+                };
                 if let Some(ag) = agency.as_deref_mut().filter(|_| agency_active) {
-                    ag.commit_decisions(&tx_id)?;
-                    for r in &submitted_receipts {
-                        ag.apply_outcome(r)?;
+                    // A commit that fails after the world committed is owed, not dropped (NX-03.T4): it is retried at the
+                    // next step, and every receipt of this tick is owed to the agency, applied once after the commit.
+                    if let Err(e) = ag.commit_decisions(&tx_id) {
+                        self.owed_commits.push(tx_id.clone());
+                        owe(&mut self.pending_outcomes, &submitted_receipts);
+                        return Err(e);
+                    }
+                    for (i, r) in submitted_receipts.iter().enumerate() {
+                        if let Err(e) = ag.apply_outcome(r) {
+                            // The receipts not yet applied, this one included, are owed (NEXUS 20).
+                            owe(&mut self.pending_outcomes, &submitted_receipts[i..]);
+                            return Err(e);
+                        }
                         // A receipt that is already terminal is the intent's final one, delivered here.
                         if r.status.is_terminal() {
                             self.journal_receipt(target_tick, r);
+                        } else if !self.pending_outcomes.iter().any(|p| p == &r.operation_id) {
+                            self.pending_outcomes.push(r.operation_id.clone());
                         }
                     }
+                } else {
+                    self.pending_outcomes.extend(submitted_receipts.iter().filter(|r| !r.status.is_terminal()).map(|r| r.operation_id.clone()));
                 }
-                // A receipt that is not terminal is progress, not the outcome (NEXUS §9): a world that resolves
-                // intents inside its tick answers `queued`, and the final receipt is read at the next B4.
-                self.pending_outcomes.extend(submitted_receipts.iter().filter(|r| !r.status.is_terminal()).map(|r| r.operation_id.clone()));
                 f
             }
             Err(e) => {

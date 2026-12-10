@@ -1287,6 +1287,16 @@ fn a_failure_at_b2_b4_b5_or_b6_records_the_transaction_and_aborts_the_agency_bef
         assert_eq!(rep.tick, next, "{fail_at:?}: the next tick runs");
         assert_eq!(rep.world_frontier.map(|f| f.tick), Some(next));
         assert_eq!(recorded_decision(&comp, &format!("sess:f:tx:{next}")).as_deref(), Some("committed"), "{fail_at:?}: the next tick commits");
+        if fail_at == FailAt::Commit {
+            // NX-03.T4: the failed commit is retried before the next tick, and succeeds; the failing tick's receipts are
+            // applied once, after it, at the next B4.
+            let commits: Vec<&str> = agency.calls.iter().filter(|(c, _)| c == "commit").map(|(_, tx)| tx.as_str()).collect();
+            assert_eq!(commits, vec![tx.as_str(), tx.as_str(), "sess:f:tx:2"], "{fail_at:?}: tx:1 tried, retried, then tx:2");
+            for op in ["op:1:0", "op:1:1"] {
+                assert_eq!(agency.outcomes.iter().filter(|(o, _)| o == op).map(|(_, s)| *s).collect::<Vec<_>>(), vec![Status::Completed], "{fail_at:?}: {op} once");
+            }
+            assert_eq!(rep.final_receipts.iter().map(|r| r.operation_id.as_str()).collect::<Vec<_>>(), vec!["op:1:0", "op:1:1"], "{fail_at:?}");
+        }
     }
 }
 
@@ -2714,4 +2724,111 @@ fn nx01_t2_an_intent_for_an_actor_another_controller_holds_is_refused_at_b3_and_
     agency.script.insert(5, vec![act("op:g", "actor:1", Some(5))]);
     let rep = restored.step_tick(&mut world, Some(&mut agency), None, &obs, 5, 100).unwrap();
     assert_eq!(rep.submitted_receipts[0].status, Status::Completed, "the restored composition knows the agency's own executor");
+}
+
+/// An agency whose `commit_decisions` fails the next `fails` times it is called, and which counts what it commits.
+#[derive(Default)]
+struct FlakyCommitAgency {
+    fails: usize,
+    commits_tried: Vec<String>,
+    committed: Vec<String>,
+    aborted: Vec<String>,
+    outcomes: Vec<(String, Status)>,
+}
+
+impl DecisionCollector for FlakyCommitAgency {
+    fn collect_decisions(&mut self, tx_id: &str, tick: Tick, _world: &dyn Provider, _observer: &Observer, _budget: usize) -> Result<Vec<Intent>> {
+        assert!(self.committed.len() + self.aborted.len() + 1 >= self.commits_tried.iter().collect::<BTreeSet<_>>().len(), "no transaction is left open behind a new one");
+        let tx = tx_id.rsplit(':').next().unwrap_or(tx_id);
+        Ok(vec![Intent {
+            operation_id: format!("op:{tx}"),
+            issuer_id: "agency:1".into(),
+            actor_ref: None,
+            action_type: "example:act".into(),
+            schema_version: 1,
+            effective_tick: Some(tick),
+            expected_revisions: Default::default(),
+            execution_epoch: None,
+            parameters: Value::map([]),
+        }])
+    }
+    fn commit_decisions(&mut self, tx_id: &str) -> Result<()> {
+        self.commits_tried.push(tx_id.into());
+        if self.fails > 0 {
+            self.fails -= 1;
+            return Err(NexusError::new(ErrorCode::ProviderUnavailable, "simulated failure at commit"));
+        }
+        assert!(!self.committed.iter().any(|c| c == tx_id), "{tx_id} committed twice");
+        self.committed.push(tx_id.into());
+        Ok(())
+    }
+    fn abort_decisions(&mut self, tx_id: &str) -> Result<()> {
+        self.aborted.push(tx_id.into());
+        Ok(())
+    }
+    fn observe_events(&mut self, _events: &[Event]) -> Result<()> {
+        Ok(())
+    }
+    fn apply_outcome(&mut self, receipt: &Receipt) -> Result<()> {
+        self.outcomes.push((receipt.operation_id.clone(), receipt.status));
+        Ok(())
+    }
+}
+
+#[test]
+fn nx03_t4_a_failure_at_the_b3_commit_is_retried_and_each_outcome_reaches_the_agency_once() {
+    // NX-03.T4: "Failure injection at each applicable barrier does not leave conflicting transaction decisions or
+    // duplicate committed effects." NEXUS 11: "Commit the associated A-Life decision state only when PWSE commits the
+    // tick"; NEXUS 18: the transaction decision is durable; NEXUS 20: "Preserve mandatory receipts and committed
+    // outcomes". The world committed tx:1 and the coordinator recorded it committed; the agency's commit failed. The
+    // agency's tx:1 is owed a commit, retried before anything else at the next step (and kept in the coordinator's
+    // checkpoint), and the tick's receipts are owed to the agency: each is applied once, after the commit, whether the
+    // world completed the intent in the tick or queued it (its final receipt at a later B4). Nothing is committed
+    // twice, and no tx is left neither committed nor aborted.
+    let slots = Slots { clock: "host:clock".into(), world: Some("ext:world".into()), agency: Some("agency:1".into()), ..Slots::default() };
+    let obs = Observer::unrestricted("coord");
+    for (queues, commit_fails) in [(false, 1), (true, 1), (false, 2), (true, 2)] {
+        let label = format!("queues {queues}, commit fails {commit_fails}");
+        let mut world = ExternalWorld::new("ext:world");
+        world.queue_then_complete = queues;
+        let mut comp = Composition::new("sess:c", &slots, &[&world]).unwrap();
+        let mut agency = FlakyCommitAgency { fails: commit_fails, ..Default::default() };
+        let err = comp.step_tick(&mut world, Some(&mut agency), None, &obs, 1, 100).unwrap_err();
+        assert_eq!(err.code, ErrorCode::ProviderUnavailable, "{label}");
+        assert_eq!(recorded_decision(&comp, "sess:c:tx:1").as_deref(), Some("committed"), "{label}: the world committed tx:1");
+        assert!(agency.committed.is_empty() && agency.aborted.is_empty(), "{label}");
+        assert!(agency.outcomes.is_empty(), "{label}: no outcome is applied to state that is not committed");
+        // The owed commit and outcomes survive the coordinator's checkpoint.
+        let saved = comp.checkpoint();
+        let mut comp = Composition::new("sess:c", &slots, &[&world]).unwrap();
+        comp.restore(&saved).unwrap();
+        if commit_fails > 1 {
+            // The retry fails again: the step fails before it begins anything (no transaction, the world not moved), and
+            // the commit is still owed.
+            let rev = world.rev;
+            let err = comp.step_tick(&mut world, Some(&mut agency), None, &obs, 2, 100).unwrap_err();
+            assert_eq!(err.code, ErrorCode::ProviderUnavailable, "{label}");
+            assert_eq!((world.tick, world.rev), (1, rev), "{label}: the world is not asked to advance while the agency's commit is owed");
+            assert_eq!(recorded_decision(&comp, "sess:c:tx:2"), None, "{label}: no transaction began");
+            assert!(agency.committed.is_empty() && agency.outcomes.is_empty(), "{label}");
+        }
+        let mut delivered = Vec::new();
+        for t in 2..=4 {
+            let rep = comp.step_tick(&mut world, Some(&mut agency), None, &obs, t, 100).unwrap();
+            delivered.extend(rep.final_receipts.iter().map(|r| (r.operation_id.clone(), r.status)));
+        }
+        assert_eq!(agency.committed, vec!["sess:c:tx:1", "sess:c:tx:2", "sess:c:tx:3", "sess:c:tx:4"], "{label}: tx:1 is committed first, then each tick's, each once");
+        assert!(agency.aborted.is_empty(), "{label}: a transaction the world committed is never aborted");
+        for t in 1..=4 {
+            assert_eq!(recorded_decision(&comp, &format!("sess:c:tx:{t}")).as_deref(), Some("committed"), "{label}");
+        }
+        let op1: Vec<&(String, Status)> = agency.outcomes.iter().filter(|(op, _)| op == "op:1").collect();
+        let final_status = op1.iter().filter(|(_, s)| s.is_terminal()).count();
+        assert_eq!(final_status, 1, "{label}: op:1's outcome reaches the agency exactly once: {:?}", agency.outcomes);
+        assert_eq!(op1.last().map(|(_, s)| *s), Some(Status::Completed), "{label}");
+        assert!(delivered.iter().any(|(op, s)| op == "op:1" && *s == Status::Completed), "{label}: as a final receipt at a B4: {delivered:?}");
+        // The world committed op:1 once.
+        assert_eq!(world.events.iter().filter(|e| e.correlation_id.as_deref() == Some("op:1")).count(), 1, "{label}");
+        assert_eq!(world.intents.iter().filter(|i| i.operation_id == "op:1").count(), 1, "{label}: op:1 was submitted once");
+    }
 }
