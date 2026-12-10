@@ -168,6 +168,11 @@ impl Coordinator {
         self.clock_owner.as_deref()
     }
 
+    /// Sets or clears the clock owner as a recorded run had it (a replay, NEXUS §19).
+    pub(crate) fn set_clock_owner(&mut self, owner: Option<String>) {
+        self.clock_owner = owner;
+    }
+
     pub fn tick(&self) -> Tick {
         self.tick
     }

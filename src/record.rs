@@ -1,23 +1,104 @@
 //! Recording and deterministic replay of coordinated compositions (NEXUS §19, I-18, I-19, NX-03).
 //!
-//! A [`Recording`] captures per-tick inputs, budgets, observer tokens, submitted intents (with payload hashes),
-//! receipts, delivered event ids, final receipts, routed narrative requests, narrative inputs, component state
-//! hashes, and recorded [`DecisionCollector`] request/answer pairs keyed by canonical request hash.
+//! NEXUS §19: "Record accepted inputs, provider observations, external outcomes, content versions, random state, work
+//! budgets, and scheduling order. Use canonical per-engine hashes and a composite manifest hash. Replay with live
+//! dispatch disabled. Report the first divergent component, frontier, event, and input."
 //!
-//! [`RecordedCollector`] wraps any [`DecisionCollector`] to capture nondeterministic or host-supplied decision
-//! answers. [`ReplayCollector`] answers from a [`Recording`] by canonical request hash and refuses any mismatch.
-//! [`Composition::replay`](crate::Composition::replay) steps a fresh composition into a caller-supplied world
-//! (such as an isolated branch) and reports the first [`DivergenceReport`] if any tick's state hash, events,
-//! receipts, or decision request diverges.
+//! A [`RunRecord`] is the record of a run, as data. It holds:
+//!
+//! - who took part: each provider's descriptor and the coordinator's (engine type and version), and the content
+//!   version of each ([`Recording::content_versions`]);
+//! - where it started: the coordinator's checkpoint, and the world's frontier and state hash ([`RunStart`]);
+//! - the random state the run started from, as the host states it;
+//! - every entry in the order it happened ([`RunEntry`]): an input the host gave between ticks (an intent of its
+//!   own, a hand-over, something shown to the audience), with its result; and every step, committed or failed, with
+//!   who called for it, its target, budget and observer, what decided who took part (the clock's owner, the
+//!   intervals, the wakes owed, the scopes suspended, the limits, the authority map), who did, and the canonical
+//!   hash of each component after it with their composite;
+//! - a [`TickRecord`] for every tick that committed: the intents submitted, the world's receipts, the events
+//!   delivered, the final receipts, the routed requests, the narrative's inputs and the world's frontier;
+//! - every answer the agency gave ([`Recording::decisions`]) and every answer the narrative gave
+//!   ([`RunRecord::narrative_answers`]), in order, each under the canonical hash of what it was asked or told.
+//!
+//! [`Composition::replay`](crate::Composition::replay) runs a record on a branch of the world with nothing live: the
+//! agency's answers come from the record ([`ReplayCollector`]), and so do the narrative's ([`ReplayNarrative`]) unless
+//! the caller supplies a branch of the narrative to run again. An answer is given only to the request it was
+//! recorded for. The first thing that differs is reported as a [`Divergence`].
 
-use crate::contract::{DecisionCollector, InterventionDecision, NarrativeRequest};
+use crate::contract::{DecisionCollector, InterventionDecision, NarrativeRequest, NarrativeRunner};
 use crate::error::{ErrorCode, NexusError, Result};
 use crate::id::{Frontier, Tick};
 use crate::json;
 use crate::message::{req, req_int, req_str, str_list, Event, Intent, Receipt};
-use crate::provider::{journal, Observer, Provider};
+use crate::provider::{journal, Observer, Provider, ServiceDescriptor};
 use crate::value::Value;
+use std::cell::{Cell, RefCell};
 use std::collections::BTreeMap;
+
+/// The format of a [`RunRecord`] as data.
+pub const RUN_RECORD_FORMAT: &str = "nexus.run_record";
+
+/// The calls a record keeps the answers of, by name.
+pub mod call {
+    pub const COLLECT_DECISIONS: &str = "collect_decisions";
+    pub const COMMIT_DECISIONS: &str = "commit_decisions";
+    pub const ABORT_DECISIONS: &str = "abort_decisions";
+    pub const OBSERVE_EVENTS: &str = "observe_events";
+    pub const APPLY_OUTCOME: &str = "apply_outcome";
+    pub const RESYNCHRONIZE: &str = "resynchronize";
+    pub const NARRATIVE_REQUEST: &str = "narrative_request";
+    pub const RUN_EPOCH: &str = "run_epoch";
+    pub const PENDING_REQUESTS: &str = "pending_requests";
+    pub const SUBMIT_NARRATIVE_INPUT: &str = "submit_narrative_input";
+}
+
+fn invalid(message: impl Into<String>) -> NexusError {
+    NexusError::new(ErrorCode::InvalidSchema, message)
+}
+
+fn list_of<'a>(v: &'a Value, key: &str) -> Result<&'a [Value]> {
+    req(v, key)?.as_list().ok_or_else(|| invalid(format!("{key} must be a list")))
+}
+
+fn string_map(v: &Value, key: &str) -> Result<BTreeMap<String, String>> {
+    let mut out = BTreeMap::new();
+    if let Some(m) = v.get(key).and_then(Value::as_map) {
+        for (k, val) in m {
+            out.insert(k.clone(), val.as_str().ok_or_else(|| invalid(format!("{key} values must be strings")))?.to_string());
+        }
+    }
+    Ok(out)
+}
+
+fn strings(m: &BTreeMap<String, String>) -> Value {
+    Value::Map(m.iter().map(|(k, v)| (k.clone(), v.as_str().into())).collect())
+}
+
+fn optional_frontier(v: &Value, key: &str) -> Result<Option<Frontier>> {
+    match v.get(key) {
+        None | Some(Value::Null) => Ok(None),
+        Some(f) => Ok(Some(Frontier::from_value(f)?)),
+    }
+}
+
+/// An error as a record keeps it.
+pub fn error_value(e: &NexusError) -> Value {
+    Value::map([("code", e.code.as_str().into()), ("message", e.message.as_str().into()), ("details", e.details.clone())])
+}
+
+/// The error a record kept.
+pub fn error_from_value(v: &Value) -> Result<NexusError> {
+    let code = ErrorCode::parse(&req_str(v, "code")?).ok_or_else(|| invalid("unknown error code in a record"))?;
+    Ok(NexusError::new(code, req_str(v, "message")?).with_details(v.get("details").cloned().unwrap_or(Value::Null)))
+}
+
+/// A result as a record keeps it: `{ok: <value>}` or `{error: {code, message, details}}`.
+pub fn result_value<T>(r: &Result<T>, ok: impl Fn(&T) -> Value) -> Value {
+    match r {
+        Ok(v) => Value::map([("ok", ok(v))]),
+        Err(e) => Value::map([("error", error_value(e))]),
+    }
+}
 
 /// Summary of one intent submitted at B3, carrying the canonical hash of its payload (NEXUS §19).
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -170,61 +251,74 @@ impl TickRecord {
     }
 }
 
-/// Answer recorded for one decision request (NEXUS §19).
+/// The answer recorded for one call (NEXUS §19): what the agency or the narrative answered, or the error it failed
+/// with. A replay gives it back to the same call.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum RecordedAnswer {
+    /// `collect_decisions`: the intents.
     CollectDecisions(Vec<Intent>),
+    /// `narrative_request`: the decision.
     NarrativeRequest(InterventionDecision),
+    /// A call that answers nothing (`commit_decisions`, `abort_decisions`, `observe_events`, `apply_outcome`,
+    /// `resynchronize`) and succeeded.
+    Done,
+    /// A narrative's answer: the epoch's result, the pending requests (a list), or the receipt of an input.
+    Value(Value),
+    /// The call failed.
+    Failed(NexusError),
 }
 
 impl RecordedAnswer {
+    fn of<T>(r: &Result<T>, ok: impl Fn(&T) -> RecordedAnswer) -> RecordedAnswer {
+        match r {
+            Ok(v) => ok(v),
+            Err(e) => RecordedAnswer::Failed(e.clone()),
+        }
+    }
+
     pub fn to_value(&self) -> Value {
         match self {
-            RecordedAnswer::CollectDecisions(intents) => Value::map([
-                ("kind", "collect_decisions".into()),
-                ("intents", Value::List(intents.iter().map(Intent::to_value).collect())),
-            ]),
-            RecordedAnswer::NarrativeRequest(dec) => Value::map([
-                ("kind", "narrative_request".into()),
-                ("decision", dec.to_value()),
-            ]),
+            RecordedAnswer::CollectDecisions(intents) => Value::map([("kind", "collect_decisions".into()), ("intents", Value::List(intents.iter().map(Intent::to_value).collect()))]),
+            RecordedAnswer::NarrativeRequest(dec) => Value::map([("kind", "narrative_request".into()), ("decision", dec.to_value())]),
+            RecordedAnswer::Done => Value::map([("kind", "done".into())]),
+            RecordedAnswer::Value(v) => Value::map([("kind", "value".into()), ("value", v.clone())]),
+            RecordedAnswer::Failed(e) => Value::map([("kind", "failed".into()), ("error", error_value(e))]),
         }
     }
 
     pub fn from_value(v: &Value) -> Result<Self> {
         match req_str(v, "kind")?.as_str() {
-            "collect_decisions" => {
-                let list = req(v, "intents")?.as_list().ok_or_else(|| NexusError::new(ErrorCode::InvalidSchema, "intents must be a list"))?;
-                let intents = list.iter().map(Intent::from_value).collect::<Result<Vec<_>>>()?;
-                Ok(RecordedAnswer::CollectDecisions(intents))
-            }
+            "collect_decisions" => Ok(RecordedAnswer::CollectDecisions(list_of(v, "intents")?.iter().map(Intent::from_value).collect::<Result<Vec<_>>>()?)),
             "narrative_request" => Ok(RecordedAnswer::NarrativeRequest(InterventionDecision::from_value(req(v, "decision")?)?)),
-            other => Err(NexusError::new(ErrorCode::InvalidSchema, format!("unknown recorded answer kind {other:?}"))),
+            "done" => Ok(RecordedAnswer::Done),
+            "value" => Ok(RecordedAnswer::Value(req(v, "value")?.clone())),
+            "failed" => Ok(RecordedAnswer::Failed(error_from_value(req(v, "error")?)?)),
+            other => Err(invalid(format!("unknown recorded answer kind {other:?}"))),
         }
     }
 }
 
-/// One recorded decision request (by canonical hash) and its answer (NEXUS §19).
+/// One recorded call and its answer (NEXUS §19): which call ([`call`]), the canonical hash of what was asked or
+/// told, and what was answered.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RecordedDecision {
+    pub call: String,
     pub request_hash: String,
     pub answer: RecordedAnswer,
 }
 
 impl RecordedDecision {
     pub fn to_value(&self) -> Value {
-        Value::map([("request_hash", self.request_hash.as_str().into()), ("answer", self.answer.to_value())])
+        Value::map([("call", self.call.as_str().into()), ("request_hash", self.request_hash.as_str().into()), ("answer", self.answer.to_value())])
     }
 
     pub fn from_value(v: &Value) -> Result<Self> {
-        Ok(RecordedDecision {
-            request_hash: req_str(v, "request_hash")?,
-            answer: RecordedAnswer::from_value(req(v, "answer")?)?,
-        })
+        Ok(RecordedDecision { call: req_str(v, "call")?, request_hash: req_str(v, "request_hash")?, answer: RecordedAnswer::from_value(req(v, "answer")?)? })
     }
 }
 
-/// Full recording of a coordinated composition run (NEXUS §19, I-18).
+/// The ticks of a run that committed and the answers its agency gave (NEXUS §19, I-18): the part of a [`RunRecord`]
+/// a host that keeps its own session record shares with it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Recording {
     pub session_id: String,
@@ -313,7 +407,13 @@ impl DivergenceReport {
     }
 }
 
-/// Canonical request hash for a `collect_decisions` call (NEXUS §19).
+/// The canonical hash of what a call asked or told (NEXUS §19): the call's name and its request, as data.
+pub fn call_hash(call: &str, request: Value) -> String {
+    json::hash(&Value::map([("kind", call.into()), ("request", request)]))
+}
+
+/// Canonical request hash for a `collect_decisions` call (NEXUS §19): the tick, the world and its frontier, the
+/// observer and the budget.
 pub fn collect_request_hash(tick: Tick, world: &dyn Provider, observer: &Observer, budget: usize) -> Result<String> {
     let frontier = world.get_frontier(journal::WORLD)?;
     let req_val = Value::map([
@@ -333,7 +433,42 @@ pub fn narrative_request_hash(req: &NarrativeRequest) -> String {
     json::hash(&req_val)
 }
 
-/// Wraps any [`DecisionCollector`], recording each decision request (by canonical hash) and its answer (NEXUS §19).
+fn tx_hash(call: &str, tx_id: &str) -> String {
+    call_hash(call, Value::map([("tx_id", tx_id.into())]))
+}
+
+fn events_hash(events: &[Event]) -> String {
+    call_hash(call::OBSERVE_EVENTS, Value::List(events.iter().map(Event::to_value).collect()))
+}
+
+fn outcome_hash(receipt: &Receipt) -> String {
+    call_hash(call::APPLY_OUTCOME, receipt.to_value())
+}
+
+fn resynchronize_hash(observer: &Observer, frontier: &Frontier) -> String {
+    call_hash(call::RESYNCHRONIZE, Value::map([("observer", observer.to_value()), ("frontier", frontier.to_value())]))
+}
+
+fn epoch_hash(world: &dyn Provider, observer: &Observer, budget: usize) -> Result<String> {
+    let frontier = world.get_frontier(journal::WORLD)?;
+    Ok(call_hash(
+        call::RUN_EPOCH,
+        Value::map([("world_id", world.describe().instance_id.as_str().into()), ("frontier", frontier.to_value()), ("observer", observer.to_value()), ("budget", (budget as i64).into())]),
+    ))
+}
+
+fn pending_hash() -> String {
+    call_hash(call::PENDING_REQUESTS, Value::Null)
+}
+
+fn input_hash(operation_id: &str, input_type: &str, payload: &Value) -> String {
+    call_hash(call::SUBMIT_NARRATIVE_INPUT, Value::map([("operation_id", operation_id.into()), ("input_type", input_type.into()), ("payload", payload.clone())]))
+}
+
+/// Wraps any [`DecisionCollector`] and records every call it receives with its answer (NEXUS §19): what it decided,
+/// what it was told (the events observed, the outcomes applied, the transactions committed and aborted) and what
+/// it failed at. A collector's answers are the host's own where the host's code decides, so nothing but the record
+/// can give them again.
 pub struct RecordedCollector<C> {
     inner: C,
     decisions: Vec<RecordedDecision>,
@@ -359,151 +494,553 @@ impl<C: DecisionCollector> RecordedCollector<C> {
     pub fn into_decisions(self) -> Vec<RecordedDecision> {
         self.decisions
     }
+
+    fn record<T>(&mut self, call: &str, request_hash: String, r: &Result<T>, ok: impl Fn(&T) -> RecordedAnswer) {
+        self.decisions.push(RecordedDecision { call: call.into(), request_hash, answer: RecordedAnswer::of(r, ok) });
+    }
 }
 
 impl<C: DecisionCollector> DecisionCollector for RecordedCollector<C> {
     fn collect_decisions(&mut self, tx_id: &str, tick: Tick, world: &dyn Provider, observer: &Observer, budget: usize) -> Result<Vec<Intent>> {
         let request_hash = collect_request_hash(tick, world, observer, budget)?;
-        let intents = self.inner.collect_decisions(tx_id, tick, world, observer, budget)?;
-        self.decisions.push(RecordedDecision {
-            request_hash,
-            answer: RecordedAnswer::CollectDecisions(intents.clone()),
-        });
-        Ok(intents)
+        let r = self.inner.collect_decisions(tx_id, tick, world, observer, budget);
+        self.record(call::COLLECT_DECISIONS, request_hash, &r, |intents| RecordedAnswer::CollectDecisions(intents.clone()));
+        r
     }
 
     fn commit_decisions(&mut self, tx_id: &str) -> Result<()> {
-        self.inner.commit_decisions(tx_id)
+        let r = self.inner.commit_decisions(tx_id);
+        self.record(call::COMMIT_DECISIONS, tx_hash(call::COMMIT_DECISIONS, tx_id), &r, |_| RecordedAnswer::Done);
+        r
     }
 
     fn abort_decisions(&mut self, tx_id: &str) -> Result<()> {
-        self.inner.abort_decisions(tx_id)
+        let r = self.inner.abort_decisions(tx_id);
+        self.record(call::ABORT_DECISIONS, tx_hash(call::ABORT_DECISIONS, tx_id), &r, |_| RecordedAnswer::Done);
+        r
     }
 
     fn observe_events(&mut self, events: &[Event]) -> Result<()> {
-        self.inner.observe_events(events)
+        let r = self.inner.observe_events(events);
+        self.record(call::OBSERVE_EVENTS, events_hash(events), &r, |_| RecordedAnswer::Done);
+        r
     }
 
     fn apply_outcome(&mut self, receipt: &Receipt) -> Result<()> {
-        self.inner.apply_outcome(receipt)
+        let r = self.inner.apply_outcome(receipt);
+        self.record(call::APPLY_OUTCOME, outcome_hash(receipt), &r, |_| RecordedAnswer::Done);
+        r
     }
 
     fn resynchronize(&mut self, world: &dyn Provider, observer: &Observer, frontier: &Frontier) -> Result<()> {
-        self.inner.resynchronize(world, observer, frontier)
+        let r = self.inner.resynchronize(world, observer, frontier);
+        self.record(call::RESYNCHRONIZE, resynchronize_hash(observer, frontier), &r, |_| RecordedAnswer::Done);
+        r
     }
 
     fn narrative_request(&mut self, req: &NarrativeRequest) -> Result<InterventionDecision> {
-        let request_hash = narrative_request_hash(req);
-        let answer = self.inner.narrative_request(req)?;
-        self.decisions.push(RecordedDecision {
-            request_hash,
-            answer: RecordedAnswer::NarrativeRequest(answer.clone()),
-        });
-        Ok(answer)
+        let r = self.inner.narrative_request(req);
+        self.record(call::NARRATIVE_REQUEST, narrative_request_hash(req), &r, |d| RecordedAnswer::NarrativeRequest(d.clone()));
+        r
     }
 }
 
-/// Replays recorded [`DecisionCollector`] answers by canonical request hash and reports any mismatch (NEXUS §19, I-18).
-///
-/// Never reuses a recorded result for a different request hash (NEXUS §19: "Do not reuse a result for a different
-/// request or binding").
+/// Wraps any [`NarrativeRunner`] and records every call it receives with its answer (NEXUS §19): each epoch's
+/// result, the requests it had pending when asked, and the receipt of each input it was given.
+pub struct RecordedNarrative<N> {
+    inner: N,
+    answers: RefCell<Vec<RecordedDecision>>,
+}
+
+impl<N: NarrativeRunner> RecordedNarrative<N> {
+    pub fn new(inner: N) -> Self {
+        RecordedNarrative { inner, answers: RefCell::new(Vec::new()) }
+    }
+
+    pub fn inner(&self) -> &N {
+        &self.inner
+    }
+
+    pub fn into_answers(self) -> Vec<RecordedDecision> {
+        self.answers.into_inner()
+    }
+}
+
+impl<N: NarrativeRunner> NarrativeRunner for RecordedNarrative<N> {
+    fn run_epoch(&mut self, world: &dyn Provider, observer: &Observer, budget: usize) -> Result<Value> {
+        let request_hash = epoch_hash(world, observer, budget)?;
+        let r = self.inner.run_epoch(world, observer, budget);
+        self.answers.get_mut().push(RecordedDecision { call: call::RUN_EPOCH.into(), request_hash, answer: RecordedAnswer::of(&r, |v| RecordedAnswer::Value(v.clone())) });
+        r
+    }
+
+    fn pending_requests(&self) -> Vec<Value> {
+        let requests = self.inner.pending_requests();
+        self.answers.borrow_mut().push(RecordedDecision { call: call::PENDING_REQUESTS.into(), request_hash: pending_hash(), answer: RecordedAnswer::Value(Value::List(requests.clone())) });
+        requests
+    }
+
+    fn submit_narrative_input(&mut self, operation_id: &str, input_type: &str, payload: Value) -> Result<Receipt> {
+        let request_hash = input_hash(operation_id, input_type, &payload);
+        let r = self.inner.submit_narrative_input(operation_id, input_type, payload);
+        self.answers.get_mut().push(RecordedDecision { call: call::SUBMIT_NARRATIVE_INPUT.into(), request_hash, answer: RecordedAnswer::of(&r, |receipt| RecordedAnswer::Value(receipt.to_value())) });
+        r
+    }
+}
+
+/// Where a replay asked something the record does not answer next: the position in the record, the call recorded
+/// there and its request hash, and the call the replay made with its own.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ReplayMismatch {
+    pub index: usize,
+    pub expected_call: String,
+    pub actual_call: String,
+    pub expected: String,
+    pub actual: String,
+}
+
+const END_OF_RECORD: &str = "<end of record>";
+
+/// Recorded answers, given back in order and only to the request each was recorded for (NEXUS §19: "Do not reuse a
+/// result for a different request or binding").
+struct AnswerLog {
+    answers: Vec<RecordedDecision>,
+    cursor: Cell<usize>,
+    mismatch: RefCell<Option<ReplayMismatch>>,
+}
+
+impl AnswerLog {
+    fn new(answers: Vec<RecordedDecision>) -> Self {
+        AnswerLog { answers, cursor: Cell::new(0), mismatch: RefCell::new(None) }
+    }
+
+    /// The answer recorded next, if it was recorded for this call and this request. Otherwise the mismatch is kept
+    /// and the call fails `PreconditionFailed`: from then on every call fails, since the replay has left the record.
+    fn next(&self, call: &str, request_hash: String) -> Result<RecordedAnswer> {
+        let index = self.cursor.get();
+        if self.mismatch.borrow().is_none() {
+            match self.answers.get(index) {
+                Some(rec) if rec.call == call && rec.request_hash == request_hash => {
+                    self.cursor.set(index + 1);
+                    return Ok(rec.answer.clone());
+                }
+                Some(rec) => {
+                    *self.mismatch.borrow_mut() =
+                        Some(ReplayMismatch { index, expected_call: rec.call.clone(), actual_call: call.into(), expected: rec.request_hash.clone(), actual: request_hash.clone() });
+                }
+                None => {
+                    *self.mismatch.borrow_mut() =
+                        Some(ReplayMismatch { index, expected_call: END_OF_RECORD.into(), actual_call: call.into(), expected: END_OF_RECORD.into(), actual: request_hash.clone() });
+                }
+            }
+        }
+        let m = self.mismatch.borrow().clone().expect("a mismatch was just kept");
+        Err(NexusError::new(
+            ErrorCode::PreconditionFailed,
+            format!("the replay asked {call} ({request_hash}) where the record answers {} ({}) at position {}", m.expected_call, m.expected, m.index),
+        )
+        .with_details(Value::map([("expected", m.expected.as_str().into()), ("actual", m.actual.as_str().into())])))
+    }
+
+    fn mismatch(&self) -> Option<ReplayMismatch> {
+        self.mismatch.borrow().clone()
+    }
+
+    /// The first recorded answer the replay has not asked for, if any is left.
+    fn unasked(&self) -> Option<&RecordedDecision> {
+        self.answers.get(self.cursor.get())
+    }
+}
+
+fn wrong_kind(call: &str) -> NexusError {
+    NexusError::new(ErrorCode::InvalidSchema, format!("the record answers {call} with an answer of another kind"))
+}
+
+/// Answers a [`DecisionCollector`]'s calls from a record: the simulated host results of a replay (NEXUS §19, I-18).
+/// Every call is checked against the record by its canonical request hash, what the agency is told as well as what
+/// it is asked, and is given the recorded answer or the recorded failure. Nothing live is called.
 pub struct ReplayCollector {
-    decisions: Vec<RecordedDecision>,
-    cursor: usize,
-    last_mismatch: Option<(String, String)>,
+    log: AnswerLog,
 }
 
 impl ReplayCollector {
     pub fn new(decisions: Vec<RecordedDecision>) -> Self {
-        ReplayCollector { decisions, cursor: 0, last_mismatch: None }
+        ReplayCollector { log: AnswerLog::new(decisions) }
     }
 
     pub fn from_recording(recording: &Recording) -> Self {
         Self::new(recording.decisions.clone())
     }
 
-    /// If the last call failed due to a request hash mismatch, returns `(expected_hash, actual_hash)`.
-    pub fn last_mismatch(&self) -> Option<(&str, &str)> {
-        self.last_mismatch.as_ref().map(|(e, a)| (e.as_str(), a.as_str()))
+    /// Where the replay left the record, if it has.
+    pub fn last_mismatch(&self) -> Option<ReplayMismatch> {
+        self.log.mismatch()
+    }
+
+    /// The first recorded answer the replay has not asked for, if any is left.
+    pub fn unasked(&self) -> Option<&RecordedDecision> {
+        self.log.unasked()
+    }
+
+    fn done(&self, call: &str, request_hash: String) -> Result<()> {
+        match self.log.next(call, request_hash)? {
+            RecordedAnswer::Done => Ok(()),
+            RecordedAnswer::Failed(e) => Err(e),
+            _ => Err(wrong_kind(call)),
+        }
     }
 }
 
 impl DecisionCollector for ReplayCollector {
     fn collect_decisions(&mut self, _tx_id: &str, tick: Tick, world: &dyn Provider, observer: &Observer, budget: usize) -> Result<Vec<Intent>> {
-        let actual_hash = collect_request_hash(tick, world, observer, budget)?;
-        let Some(rec) = self.decisions.get(self.cursor) else {
-            self.last_mismatch = Some(("<end-of-recording>".into(), actual_hash.clone()));
-            return Err(NexusError::new(
-                ErrorCode::PreconditionFailed,
-                format!("replay exhausted at tick {tick}: no recorded decision for request {actual_hash}"),
-            ));
-        };
-        if rec.request_hash != actual_hash {
-            self.last_mismatch = Some((rec.request_hash.clone(), actual_hash.clone()));
-            return Err(
-                NexusError::new(
-                    ErrorCode::PreconditionFailed,
-                    format!("replay decision request mismatch at tick {tick}: expected {}, got {actual_hash}", rec.request_hash),
-                )
-                .with_details(Value::map([("expected", rec.request_hash.as_str().into()), ("actual", actual_hash.as_str().into())])),
-            );
-        }
-        match &rec.answer {
-            RecordedAnswer::CollectDecisions(intents) => {
-                self.cursor += 1;
-                Ok(intents.clone())
-            }
-            RecordedAnswer::NarrativeRequest(_) => {
-                self.last_mismatch = Some(("narrative_request".into(), "collect_decisions".into()));
-                Err(NexusError::new(ErrorCode::PreconditionFailed, "recorded answer kind mismatch: expected collect_decisions"))
-            }
+        match self.log.next(call::COLLECT_DECISIONS, collect_request_hash(tick, world, observer, budget)?)? {
+            RecordedAnswer::CollectDecisions(intents) => Ok(intents),
+            RecordedAnswer::Failed(e) => Err(e),
+            _ => Err(wrong_kind(call::COLLECT_DECISIONS)),
         }
     }
 
-    fn commit_decisions(&mut self, _tx_id: &str) -> Result<()> {
-        Ok(())
+    fn commit_decisions(&mut self, tx_id: &str) -> Result<()> {
+        self.done(call::COMMIT_DECISIONS, tx_hash(call::COMMIT_DECISIONS, tx_id))
     }
 
-    fn abort_decisions(&mut self, _tx_id: &str) -> Result<()> {
-        Ok(())
+    fn abort_decisions(&mut self, tx_id: &str) -> Result<()> {
+        self.done(call::ABORT_DECISIONS, tx_hash(call::ABORT_DECISIONS, tx_id))
     }
 
-    fn observe_events(&mut self, _events: &[Event]) -> Result<()> {
-        Ok(())
+    fn observe_events(&mut self, events: &[Event]) -> Result<()> {
+        self.done(call::OBSERVE_EVENTS, events_hash(events))
     }
 
-    fn apply_outcome(&mut self, _receipt: &Receipt) -> Result<()> {
-        Ok(())
+    fn apply_outcome(&mut self, receipt: &Receipt) -> Result<()> {
+        self.done(call::APPLY_OUTCOME, outcome_hash(receipt))
+    }
+
+    fn resynchronize(&mut self, _world: &dyn Provider, observer: &Observer, frontier: &Frontier) -> Result<()> {
+        self.done(call::RESYNCHRONIZE, resynchronize_hash(observer, frontier))
     }
 
     fn narrative_request(&mut self, req: &NarrativeRequest) -> Result<InterventionDecision> {
-        let actual_hash = narrative_request_hash(req);
-        let Some(rec) = self.decisions.get(self.cursor) else {
-            self.last_mismatch = Some(("<end-of-recording>".into(), actual_hash.clone()));
-            return Err(NexusError::new(
-                ErrorCode::PreconditionFailed,
-                format!("replay exhausted: no recorded narrative_request for {actual_hash}"),
-            ));
-        };
-        if rec.request_hash != actual_hash {
-            self.last_mismatch = Some((rec.request_hash.clone(), actual_hash.clone()));
-            return Err(
-                NexusError::new(
-                    ErrorCode::PreconditionFailed,
-                    format!("replay narrative_request mismatch: expected {}, got {actual_hash}", rec.request_hash),
-                )
-                .with_details(Value::map([("expected", rec.request_hash.as_str().into()), ("actual", actual_hash.as_str().into())])),
-            );
+        match self.log.next(call::NARRATIVE_REQUEST, narrative_request_hash(req))? {
+            RecordedAnswer::NarrativeRequest(decision) => Ok(decision),
+            RecordedAnswer::Failed(e) => Err(e),
+            _ => Err(wrong_kind(call::NARRATIVE_REQUEST)),
         }
-        match &rec.answer {
-            RecordedAnswer::NarrativeRequest(dec) => {
-                self.cursor += 1;
-                Ok(dec.clone())
-            }
-            RecordedAnswer::CollectDecisions(_) => {
-                self.last_mismatch = Some(("collect_decisions".into(), "narrative_request".into()));
-                Err(NexusError::new(ErrorCode::PreconditionFailed, "recorded answer kind mismatch: expected narrative_request"))
+    }
+}
+
+/// Answers a [`NarrativeRunner`]'s calls from a record (NEXUS §19): the narrative of a replay where there is no
+/// branch of the narrative to run again. Each epoch gives the recorded result, the pending requests are the recorded
+/// ones, and an input is given the recorded receipt, each only where the replay asks what the original was asked.
+pub struct ReplayNarrative {
+    log: AnswerLog,
+}
+
+impl ReplayNarrative {
+    pub fn new(answers: Vec<RecordedDecision>) -> Self {
+        ReplayNarrative { log: AnswerLog::new(answers) }
+    }
+
+    /// Where the replay left the record, if it has.
+    pub fn last_mismatch(&self) -> Option<ReplayMismatch> {
+        self.log.mismatch()
+    }
+
+    /// The first recorded answer the replay has not asked for, if any is left.
+    pub fn unasked(&self) -> Option<&RecordedDecision> {
+        self.log.unasked()
+    }
+}
+
+impl NarrativeRunner for ReplayNarrative {
+    fn run_epoch(&mut self, world: &dyn Provider, observer: &Observer, budget: usize) -> Result<Value> {
+        match self.log.next(call::RUN_EPOCH, epoch_hash(world, observer, budget)?)? {
+            RecordedAnswer::Value(v) => Ok(v),
+            RecordedAnswer::Failed(e) => Err(e),
+            _ => Err(wrong_kind(call::RUN_EPOCH)),
+        }
+    }
+
+    /// The recorded requests. Where the record does not answer this call next, there are none, and the mismatch is
+    /// kept for the replay to report.
+    fn pending_requests(&self) -> Vec<Value> {
+        match self.log.next(call::PENDING_REQUESTS, pending_hash()) {
+            Ok(RecordedAnswer::Value(Value::List(requests))) => requests,
+            _ => Vec::new(),
+        }
+    }
+
+    fn submit_narrative_input(&mut self, operation_id: &str, input_type: &str, payload: Value) -> Result<Receipt> {
+        match self.log.next(call::SUBMIT_NARRATIVE_INPUT, input_hash(operation_id, input_type, &payload))? {
+            RecordedAnswer::Value(receipt) => Receipt::from_value(&receipt),
+            RecordedAnswer::Failed(e) => Err(e),
+            _ => Err(wrong_kind(call::SUBMIT_NARRATIVE_INPUT)),
+        }
+    }
+}
+
+/// Where a recorded run started (NEXUS §18, §19): the coordinator's checkpoint, and the world's frontier and
+/// canonical state hash. A replay restores the one and is given a branch of the world as it was.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RunStart {
+    pub coordinator: Value,
+    pub world_frontier: Frontier,
+    pub world_hash: String,
+}
+
+/// An input the host gave between ticks (NEXUS §19: accepted inputs), with its result. `call` is `submit` (an
+/// intent of the host's own: `issuer`, `state_family`, `partition`, `intent`), `hand_off` (the hand-over request) or
+/// `presentation` (`issuer`, `shown`); `result` is `{ok: ..}` (the receipt, or the event committed) or `{error: ..}`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RecordedInput {
+    pub call: String,
+    pub args: Value,
+    pub result: Value,
+}
+
+/// The inputs a record keeps, by name.
+pub mod input {
+    pub const SUBMIT: &str = "submit";
+    pub const HAND_OFF: &str = "hand_off";
+    pub const PRESENTATION: &str = "presentation";
+}
+
+/// How a recorded step ended.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum StepOutcome {
+    /// The tick committed. `tick` is the position of its [`TickRecord`] in [`Recording::ticks`]; the rest is what the
+    /// tick record does not hold: whether the agency and the narrative took part (the scheduling order as it fell
+    /// out), the narrative's epoch result and the requests it had pending, and a gap found in the world's journal.
+    Committed { tick: usize, agency_ran: bool, narrative_ran: bool, narrative_epoch: Option<Value>, narrative_requests: Vec<Value>, history_gap: Option<Value> },
+    /// The step failed with this error. A failed step is part of the run: it used a transaction id, and what it left
+    /// (the transaction's decision, the receipts owed) is in the hashes that follow.
+    Failed { code: ErrorCode, message: String },
+}
+
+/// One step of a recorded run (NEXUS §19): who called for it and with what (work budget, observer), which parts were
+/// handed to it, what decided who took part (`scheduling`: the clock's owner, the intervals, the wakes owed, the
+/// scopes suspended, the limits, the authority map and the journals' retention, as they stood when it began), how it
+/// ended, and the canonical hash of each component after it with the composite of those hashes.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RecordedStep {
+    pub caller: Option<String>,
+    pub target_tick: Tick,
+    pub budget: usize,
+    pub observer: Observer,
+    pub with_agency: bool,
+    pub with_narrative: bool,
+    pub scheduling: Value,
+    pub outcome: StepOutcome,
+    pub component_hashes: BTreeMap<String, String>,
+    pub composite_hash: String,
+}
+
+/// The composite of a set of component hashes (NEXUS §19: "a composite manifest hash"): the canonical hash of the
+/// components' hashes by name.
+pub fn composite_hash(component_hashes: &BTreeMap<String, String>) -> String {
+    json::hash(&strings(component_hashes))
+}
+
+/// One entry of a recorded run, in the order it happened.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum RunEntry {
+    Input(RecordedInput),
+    Step(RecordedStep),
+}
+
+impl RunEntry {
+    pub fn to_value(&self) -> Value {
+        match self {
+            RunEntry::Input(i) => Value::map([("kind", "input".into()), ("call", i.call.as_str().into()), ("args", i.args.clone()), ("result", i.result.clone())]),
+            RunEntry::Step(s) => {
+                let mut m = BTreeMap::from([
+                    ("kind".to_string(), Value::from("step")),
+                    ("target_tick".to_string(), s.target_tick.into()),
+                    ("budget".to_string(), (s.budget as i64).into()),
+                    ("observer".to_string(), s.observer.to_value()),
+                    ("with_agency".to_string(), s.with_agency.into()),
+                    ("with_narrative".to_string(), s.with_narrative.into()),
+                    ("scheduling".to_string(), s.scheduling.clone()),
+                    ("component_hashes".to_string(), strings(&s.component_hashes)),
+                    ("composite_hash".to_string(), s.composite_hash.as_str().into()),
+                ]);
+                if let Some(caller) = &s.caller {
+                    m.insert("caller".into(), caller.as_str().into());
+                }
+                let outcome = match &s.outcome {
+                    StepOutcome::Committed { tick, agency_ran, narrative_ran, narrative_epoch, narrative_requests, history_gap } => {
+                        let mut o = BTreeMap::from([
+                            ("committed".to_string(), Value::from(true)),
+                            ("tick".to_string(), (*tick as i64).into()),
+                            ("agency_ran".to_string(), (*agency_ran).into()),
+                            ("narrative_ran".to_string(), (*narrative_ran).into()),
+                            ("narrative_requests".to_string(), Value::List(narrative_requests.clone())),
+                        ]);
+                        // An epoch that answered null is told from no epoch by the key being there.
+                        if let Some(epoch) = narrative_epoch {
+                            o.insert("narrative_epoch".into(), epoch.clone());
+                        }
+                        if let Some(gap) = history_gap {
+                            o.insert("history_gap".into(), gap.clone());
+                        }
+                        Value::Map(o)
+                    }
+                    StepOutcome::Failed { code, message } => Value::map([("committed", false.into()), ("code", code.as_str().into()), ("message", message.as_str().into())]),
+                };
+                m.insert("outcome".into(), outcome);
+                Value::Map(m)
             }
         }
+    }
+
+    pub fn from_value(v: &Value) -> Result<Self> {
+        match req_str(v, "kind")?.as_str() {
+            "input" => Ok(RunEntry::Input(RecordedInput { call: req_str(v, "call")?, args: req(v, "args")?.clone(), result: req(v, "result")?.clone() })),
+            "step" => {
+                let flag = |v: &Value, key: &str| v.get(key).and_then(Value::as_bool).ok_or_else(|| invalid(format!("{key} must be true or false")));
+                let o = req(v, "outcome")?;
+                let outcome = if flag(o, "committed")? {
+                    StepOutcome::Committed {
+                        tick: usize::try_from(req_int(o, "tick")?).map_err(|_| invalid("a step's tick record position must not be negative"))?,
+                        agency_ran: flag(o, "agency_ran")?,
+                        narrative_ran: flag(o, "narrative_ran")?,
+                        narrative_epoch: o.get("narrative_epoch").cloned(),
+                        narrative_requests: list_of(o, "narrative_requests")?.to_vec(),
+                        history_gap: o.get("history_gap").cloned(),
+                    }
+                } else {
+                    StepOutcome::Failed { code: ErrorCode::parse(&req_str(o, "code")?).ok_or_else(|| invalid("unknown error code in a step's outcome"))?, message: req_str(o, "message")? }
+                };
+                Ok(RunEntry::Step(RecordedStep {
+                    caller: v.get("caller").and_then(Value::as_str).map(str::to_string),
+                    target_tick: req_int(v, "target_tick")?,
+                    budget: usize::try_from(req_int(v, "budget")?).map_err(|_| invalid("budget must not be negative"))?,
+                    observer: Observer::from_value(req(v, "observer")?)?,
+                    with_agency: flag(v, "with_agency")?,
+                    with_narrative: flag(v, "with_narrative")?,
+                    scheduling: req(v, "scheduling")?.clone(),
+                    outcome,
+                    component_hashes: string_map(v, "component_hashes")?,
+                    composite_hash: req_str(v, "composite_hash")?,
+                }))
+            }
+            other => Err(invalid(format!("unknown run entry kind {other:?}"))),
+        }
+    }
+}
+
+/// The record of a run (NEXUS §19; the module comment lists what it holds). Begun with
+/// [`Composition::begin_run`](crate::Composition::begin_run), written by the composition's recorded calls
+/// (`step_tick_recorded`, `submit_recorded`, `hand_off_recorded`, `present_recorded`), and replayed by
+/// [`Composition::replay`](crate::Composition::replay).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RunRecord {
+    /// The session, the content version of each component, the tick record of every tick that committed, and every
+    /// answer the agency gave.
+    pub recording: Recording,
+    /// Who took part, by instance id: the descriptor of each provider the composition was built from, and the
+    /// coordinator's own under the session id.
+    pub components: BTreeMap<String, ServiceDescriptor>,
+    /// The random state the run started from, as the host states it; null where no part draws.
+    pub random_state: Value,
+    pub start: RunStart,
+    pub entries: Vec<RunEntry>,
+    /// Every answer the narrative gave, in order.
+    pub narrative_answers: Vec<RecordedDecision>,
+}
+
+impl RunRecord {
+    pub fn to_value(&self) -> Value {
+        Value::map([
+            ("format", RUN_RECORD_FORMAT.into()),
+            ("version", 1.into()),
+            ("recording", self.recording.to_value()),
+            ("components", Value::Map(self.components.iter().map(|(id, d)| (id.clone(), d.to_value())).collect())),
+            ("random_state", self.random_state.clone()),
+            (
+                "start",
+                Value::map([
+                    ("coordinator", self.start.coordinator.clone()),
+                    ("world_frontier", self.start.world_frontier.to_value()),
+                    ("world_hash", self.start.world_hash.as_str().into()),
+                ]),
+            ),
+            ("entries", Value::List(self.entries.iter().map(RunEntry::to_value).collect())),
+            ("narrative_answers", Value::List(self.narrative_answers.iter().map(RecordedDecision::to_value).collect())),
+        ])
+    }
+
+    /// Reads a record. One of another format or version is refused (`InvalidSchema`).
+    pub fn from_value(v: &Value) -> Result<Self> {
+        if v.get("format").and_then(Value::as_str) != Some(RUN_RECORD_FORMAT) {
+            return Err(invalid(format!("not a run record: its format is not {RUN_RECORD_FORMAT}")));
+        }
+        if v.get("version").and_then(Value::as_int) != Some(1) {
+            return Err(invalid("a run record of another version"));
+        }
+        let mut components = BTreeMap::new();
+        for (id, d) in req(v, "components")?.as_map().ok_or_else(|| invalid("components must be an object"))? {
+            components.insert(id.clone(), ServiceDescriptor::from_value(d)?);
+        }
+        let start = req(v, "start")?;
+        Ok(RunRecord {
+            recording: Recording::from_value(req(v, "recording")?)?,
+            components,
+            random_state: req(v, "random_state")?.clone(),
+            start: RunStart { coordinator: req(start, "coordinator")?.clone(), world_frontier: Frontier::from_value(req(start, "world_frontier")?)?, world_hash: req_str(start, "world_hash")? },
+            entries: list_of(v, "entries")?.iter().map(RunEntry::from_value).collect::<Result<Vec<_>>>()?,
+            narrative_answers: list_of(v, "narrative_answers")?.iter().map(RecordedDecision::from_value).collect::<Result<Vec<_>>>()?,
+        })
+    }
+
+    /// Canonical hash of the entire record.
+    pub fn hash(&self) -> String {
+        json::hash(&self.to_value())
+    }
+}
+
+/// The first divergence of a replay (NEXUS §19: "Report the first divergent component, frontier, event, and
+/// input"): NEXUS's [`DivergenceReport`] (the tick, the component, what was recorded and what the replay had, the
+/// first event and the first receipt that differ), the frontier the record holds beside the one the replay
+/// reached, the input at which it happened (a step, a recorded call, a host input) and the entry of the record.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Divergence {
+    pub report: DivergenceReport,
+    /// The position in [`RunRecord::entries`], or none where the replay could not start from the recorded state.
+    pub entry: Option<usize>,
+    pub expected_frontier: Option<Frontier>,
+    pub actual_frontier: Option<Frontier>,
+    pub input: Option<String>,
+}
+
+impl Divergence {
+    pub fn to_value(&self) -> Value {
+        let mut m = BTreeMap::from([("report".to_string(), self.report.to_value())]);
+        if let Some(entry) = self.entry {
+            m.insert("entry".into(), (entry as i64).into());
+        }
+        if let Some(f) = &self.expected_frontier {
+            m.insert("expected_frontier".into(), f.to_value());
+        }
+        if let Some(f) = &self.actual_frontier {
+            m.insert("actual_frontier".into(), f.to_value());
+        }
+        if let Some(input) = &self.input {
+            m.insert("input".into(), input.as_str().into());
+        }
+        Value::Map(m)
+    }
+
+    pub fn from_value(v: &Value) -> Result<Self> {
+        Ok(Divergence {
+            report: DivergenceReport::from_value(req(v, "report")?)?,
+            entry: match v.get("entry") {
+                None | Some(Value::Null) => None,
+                Some(_) => Some(usize::try_from(req_int(v, "entry")?).map_err(|_| invalid("entry must not be negative"))?),
+            },
+            expected_frontier: optional_frontier(v, "expected_frontier")?,
+            actual_frontier: optional_frontier(v, "actual_frontier")?,
+            input: v.get("input").and_then(Value::as_str).map(str::to_string),
+        })
     }
 }

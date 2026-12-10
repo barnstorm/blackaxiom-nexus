@@ -5,7 +5,10 @@
 
 use crate::contract::{request_target, ActivityHandoff, Advance, Checkpoint, DecisionCollector, HandoffRequest, InterventionClass, InterventionDecision, NarrativeRequest, NarrativeRunner, PendingRequest};
 use crate::contract::INPUT_RECORD_TASK_RESULT;
-use crate::record::{DivergenceReport, RecordedIntent, RecordedNarrativeInput, Recording, ReplayCollector, TickRecord};
+use crate::record::{
+    composite_hash, error_from_value, input, result_value, Divergence, DivergenceReport, RecordedCollector, RecordedInput, RecordedIntent, RecordedNarrative,
+    RecordedNarrativeInput, RecordedStep, Recording, ReplayCollector, ReplayMismatch, ReplayNarrative, RunEntry, RunRecord, RunStart, StepOutcome, TickRecord,
+};
 use crate::coordinator::{event, Barrier, ComponentCheckpoint, Coordinator, CoordinatorLimits, TxDecision, ENGINE_TYPE};
 use crate::error::{ErrorCode, NexusError, Result};
 use crate::id::{Cursor, Frontier, Revision, Tick};
@@ -40,6 +43,69 @@ pub struct Presentation {
     pub cause_event_ids: Vec<String>,
     /// The observer policy under which it is read.
     pub visibility: String,
+}
+
+impl Presentation {
+    pub fn to_value(&self) -> Value {
+        let mut m = BTreeMap::from([
+            ("tick".to_string(), Value::from(self.tick)),
+            ("event_type".to_string(), self.event_type.as_str().into()),
+            ("payload".to_string(), self.payload.clone()),
+            ("subject_ids".to_string(), Value::List(self.subject_ids.iter().map(|s| s.as_str().into()).collect())),
+            ("cause_event_ids".to_string(), Value::List(self.cause_event_ids.iter().map(|s| s.as_str().into()).collect())),
+            ("visibility".to_string(), self.visibility.as_str().into()),
+        ]);
+        if let Some(c) = &self.correlation_id {
+            m.insert("correlation_id".into(), c.as_str().into());
+        }
+        Value::Map(m)
+    }
+
+    pub fn from_value(v: &Value) -> Result<Self> {
+        Ok(Presentation {
+            tick: req_int(v, "tick")?,
+            event_type: req_str(v, "event_type")?,
+            payload: req(v, "payload")?.clone(),
+            subject_ids: str_list(v, "subject_ids")?,
+            correlation_id: v.get("correlation_id").and_then(Value::as_str).map(str::to_string),
+            cause_event_ids: str_list(v, "cause_event_ids")?,
+            visibility: req_str(v, "visibility")?,
+        })
+    }
+}
+
+/// What one step went through, kept as it goes so that a step that fails still tells what it did before (a replay
+/// compares it with the record, NEXUS §19): the intents the agency answered at B2, the world's frontier once it
+/// committed at B3, the page of the world's journal read at B4, whether the agency and the narrative took part, and
+/// the inputs given to the narrative.
+#[derive(Default)]
+struct StepTrace {
+    collected: Option<Vec<Intent>>,
+    world_frontier: Option<Frontier>,
+    world_events: Option<Vec<Event>>,
+    agency_ran: bool,
+    narrative_ran: bool,
+    narrative_inputs: Vec<RecordedNarrativeInput>,
+}
+
+/// The executors of a replayed hand-over: they give the answer the record holds, and nothing live is asked
+/// (NEXUS §19: "Supply simulated or recorded host results").
+struct RecordedHandoff<'a> {
+    result: &'a Value,
+}
+
+impl ActivityHandoff for RecordedHandoff<'_> {
+    fn execution_checkpoint(&self, _actor_id: &str) -> Result<Value> {
+        Err(NexusError::new(ErrorCode::Unsupported, "a replay has no executor to ask: the hand-over's answer is the record's"))
+    }
+
+    fn hand_off(&mut self, _req: &HandoffRequest) -> Result<Receipt> {
+        match (self.result.get("ok"), self.result.get("error")) {
+            (Some(r), _) => Receipt::from_value(r),
+            (None, Some(e)) => Err(error_from_value(e)?),
+            _ => Err(NexusError::new(ErrorCode::InvalidSchema, "a recorded result is {ok: ..} or {error: ..}")),
+        }
+    }
 }
 
 /// Result of one coordinated tick across whichever slots are present.
@@ -827,7 +893,7 @@ impl Composition {
     where
         W: Provider + Advance,
     {
-        self.step_tick_inner(None, world, agency, narrative, observer, target_tick, budget).map(|(rep, _, _)| rep)
+        self.step_tick_inner(None, world, agency, narrative, observer, target_tick, budget, &mut StepTrace::default())
     }
 
     /// Drives one coordinated tick on behalf of `caller` (NEXUS §11).
@@ -846,150 +912,499 @@ impl Composition {
     where
         W: Provider + Advance,
     {
-        self.step_tick_inner(Some(caller), world, agency, narrative, observer, target_tick, budget).map(|(rep, _, _)| rep)
+        self.step_tick_inner(Some(caller), world, agency, narrative, observer, target_tick, budget, &mut StepTrace::default())
     }
 
-    /// Drives one coordinated tick like [`step_tick`](Self::step_tick) and appends a [`TickRecord`] (with component
-    /// state hashes for `"world"` and `"coordinator"`) to `recording` (NEXUS §19, I-18).
+    /// The canonical hash of the coordinator's component as [`checkpoint`](Self::checkpoint) writes it.
+    fn coordinator_hash(&self) -> String {
+        self.checkpoint().get("state_hash").and_then(Value::as_str).unwrap_or_default().to_string()
+    }
+
+    /// What decides which part takes part in a step, as it stands (NEXUS §19: "scheduling order"): the clock's
+    /// owner, the intervals, the wakes owed, the scopes suspended, the coordinator's limits, the authority map and the
+    /// journals' retention. All of it is the host's to set between steps; a replay sets it again from the record.
+    fn scheduling(&self) -> Value {
+        let mut schedules = BTreeMap::new();
+        for (part, schedule) in [(ScheduledPart::Agency, &self.agency_schedule), (ScheduledPart::Narrative, &self.narrative_schedule)] {
+            if let Some(s) = schedule {
+                schedules.insert(part.as_str().to_string(), s.to_value());
+            }
+        }
+        let wakes = self.pending_wakes.iter().map(|(part, reasons)| (part.as_str().to_string(), Value::List(reasons.iter().map(|r| r.as_str().into()).collect()))).collect();
+        let count = |n: usize| Value::from(n.min(i64::MAX as usize) as i64);
+        Value::map([
+            ("clock_owner", self.coordinator.clock_owner().map(Value::from).unwrap_or(Value::Null)),
+            ("schedules", Value::Map(schedules)),
+            ("wakes", Value::Map(wakes)),
+            ("suspended_scopes", Value::List(self.coordinator.suspended_scopes().map(Value::from).collect())),
+            ("limits", Value::map([("max_in_flight", count(self.coordinator.limits.max_in_flight)), ("max_queue_depth", count(self.coordinator.limits.max_queue_depth))])),
+            ("ownership", self.ownership.to_value()),
+            ("journal_retention", count(self.coordinator_journal.retention())),
+        ])
+    }
+
+    /// Sets what [`scheduling`](Self::scheduling) wrote (a replay, NEXUS §19).
+    fn apply_scheduling(&mut self, v: &Value) -> Result<()> {
+        let invalid = |m: &str| NexusError::new(ErrorCode::InvalidSchema, format!("a recorded step's scheduling: {m}"));
+        let clock_owner = match v.get("clock_owner") {
+            None | Some(Value::Null) => None,
+            Some(o) => Some(o.as_str().ok_or_else(|| invalid("clock_owner is text or null"))?.to_string()),
+        };
+        let schedules = req(v, "schedules")?;
+        let schedule = |part: ScheduledPart| schedules.get(part.as_str()).map(PartSchedule::from_value).transpose();
+        let (agency_schedule, narrative_schedule) = (schedule(ScheduledPart::Agency)?, schedule(ScheduledPart::Narrative)?);
+        let mut pending_wakes = BTreeMap::new();
+        let wakes = req(v, "wakes")?;
+        for part in wakes.as_map().ok_or_else(|| invalid("wakes is an object"))?.keys() {
+            let scheduled = ScheduledPart::parse(part).ok_or_else(|| invalid("a wake is the agency's or the narrative's"))?;
+            pending_wakes.insert(scheduled, str_list(wakes, part)?);
+        }
+        let suspended: BTreeSet<String> = str_list(v, "suspended_scopes")?.into_iter().collect();
+        let limits = req(v, "limits")?;
+        let count = |key: &str| usize::try_from(req_int(limits, key)?).map_err(|_| invalid("a limit is not negative"));
+        let (max_in_flight, max_queue_depth) = (count("max_in_flight")?, count("max_queue_depth")?);
+        let ownership = OwnershipMap::from_value(req(v, "ownership")?)?;
+        let retention = usize::try_from(req_int(v, "journal_retention")?).map_err(|_| invalid("journal_retention is positive"))?;
+        self.set_journal_retention(retention)?;
+        self.coordinator.set_clock_owner(clock_owner);
+        self.agency_schedule = agency_schedule;
+        self.narrative_schedule = narrative_schedule;
+        self.pending_wakes = pending_wakes;
+        let now: Vec<String> = self.coordinator.suspended_scopes().map(str::to_string).collect();
+        for scope in now.iter().filter(|s| !suspended.contains(*s)) {
+            self.coordinator.resume_scope(scope);
+        }
+        for scope in &suspended {
+            self.coordinator.suspend_scope(scope);
+        }
+        self.coordinator.limits.max_in_flight = max_in_flight;
+        self.coordinator.limits.max_queue_depth = max_queue_depth;
+        self.ownership = ownership;
+        Ok(())
+    }
+
+    /// Begins the record of a run from here (NEXUS §19; [`RunRecord`]): who takes part (the world's descriptor and the
+    /// coordinator's own), the content version of each (`content_versions`, as the host pins them, NEXUS §15, and the
+    /// coordinator's own content hash under the session id), the random state the host's parts start from (null where
+    /// none draws), and where the run starts: the coordinator's checkpoint and the world's frontier and state hash. A
+    /// record may begin at any tick. Its entries are written by the recorded calls:
+    /// [`step_tick_recorded`](Self::step_tick_recorded), [`submit_recorded`](Self::submit_recorded),
+    /// [`hand_off_recorded`](Self::hand_off_recorded) and [`present_recorded`](Self::present_recorded).
+    pub fn begin_run<W>(&self, world: &W, content_versions: BTreeMap<String, String>, random_state: Value) -> Result<RunRecord>
+    where
+        W: Provider + Checkpoint + ?Sized,
+    {
+        let world_descriptor = world.describe();
+        let own = self.describe();
+        let mut recording = Recording::new(self.coordinator.session_id.clone());
+        recording.content_versions = content_versions;
+        recording.content_versions.insert(self.coordinator.session_id.clone(), self.content_hash.clone());
+        Ok(RunRecord {
+            recording,
+            components: BTreeMap::from([(world_descriptor.instance_id.clone(), world_descriptor), (own.instance_id.clone(), own)]),
+            random_state,
+            start: RunStart { coordinator: self.checkpoint(), world_frontier: world.get_frontier(journal::WORLD)?, world_hash: world.state_hash() },
+            entries: Vec::new(),
+            narrative_answers: Vec::new(),
+        })
+    }
+
+    /// [`submit_as`](Self::submit_as), with the host's intent and what came of it, a refusal included, added to
+    /// `record` as an accepted input (NEXUS §19).
+    pub fn submit_recorded<W>(&self, issuer: &str, state_family: &str, partition: Option<&str>, world: &mut W, intent: &Intent, record: &mut RunRecord) -> Result<Receipt>
+    where
+        W: Provider + ?Sized,
+    {
+        let r = self.submit_as(issuer, state_family, partition, world, intent);
+        let mut args = BTreeMap::from([
+            ("issuer".to_string(), Value::from(issuer)),
+            ("state_family".to_string(), state_family.into()),
+            ("intent".to_string(), intent.to_value()),
+        ]);
+        if let Some(p) = partition {
+            args.insert("partition".into(), p.into());
+        }
+        record.entries.push(RunEntry::Input(RecordedInput { call: input::SUBMIT.into(), args: Value::Map(args), result: result_value(&r, Receipt::to_value) }));
+        r
+    }
+
+    /// [`hand_off`](Self::hand_off), with the request and the answer (the executors', or the composition's refusal)
+    /// added to `record` (NEXUS §19). A replay gives that answer back for the executors, who are not asked again.
+    pub fn hand_off_recorded(&mut self, executors: &mut dyn ActivityHandoff, req: HandoffRequest, record: &mut RunRecord) -> Result<Receipt> {
+        let args = req.to_value();
+        let r = self.hand_off(executors, req);
+        record.entries.push(RunEntry::Input(RecordedInput { call: input::HAND_OFF.into(), args, result: result_value(&r, Receipt::to_value) }));
+        r
+    }
+
+    /// [`record_presentation`](Self::record_presentation), with what was shown and the event committed (or the
+    /// refusal) added to `record` (NEXUS §19).
+    pub fn present_recorded(&mut self, issuer: &str, shown: Presentation, record: &mut RunRecord) -> Result<Event> {
+        let args = Value::map([("issuer", issuer.into()), ("shown", shown.to_value())]);
+        let r = self.record_presentation(issuer, shown);
+        record.entries.push(RunEntry::Input(RecordedInput { call: input::PRESENTATION.into(), args, result: result_value(&r, Event::to_value) }));
+        r
+    }
+
+    /// Drives one tick as [`step_tick_as`](Self::step_tick_as) does in `caller`'s name (or as
+    /// [`step_tick`](Self::step_tick) does with none), and adds it to `record` whether it commits or fails (NEXUS §19):
+    /// the caller, the target, the work budget and the observer; the scheduling as it stood
+    /// ([`RecordedStep::scheduling`]); every call the agency and the narrative received, with its answer (each is
+    /// wrapped in a [`RecordedCollector`] or a [`RecordedNarrative`] for the step); how the step ended, with a
+    /// [`TickRecord`] for a tick that committed; and the canonical hashes of the world and the coordinator after it,
+    /// with their composite.
+    #[allow(clippy::too_many_arguments)]
     pub fn step_tick_recorded<W>(
         &mut self,
+        caller: Option<&str>,
         world: &mut W,
         agency: Option<&mut dyn DecisionCollector>,
         narrative: Option<&mut dyn NarrativeRunner>,
         observer: &Observer,
         target_tick: Tick,
         budget: usize,
-        recording: &mut Recording,
+        record: &mut RunRecord,
     ) -> Result<TickReport>
     where
         W: Provider + Advance + Checkpoint,
     {
-        let (report, submitted_intents, narrative_inputs) =
-            self.step_tick_inner(None, world, agency, narrative, observer, target_tick, budget)?;
-        let mut component_hashes = BTreeMap::new();
-        component_hashes.insert("world".into(), world.state_hash());
-        if let Some(ch) = self.checkpoint().get("state_hash").and_then(Value::as_str) {
-            component_hashes.insert("coordinator".into(), ch.to_string());
+        let scheduling = self.scheduling();
+        let (with_agency, with_narrative) = (agency.is_some(), narrative.is_some());
+        let mut agency = agency.map(RecordedCollector::new);
+        let mut narrative = narrative.map(RecordedNarrative::new);
+        let mut trace = StepTrace::default();
+        let result = {
+            let ag: Option<&mut dyn DecisionCollector> = agency.as_mut().map(|a| a as &mut dyn DecisionCollector);
+            let nar: Option<&mut dyn NarrativeRunner> = narrative.as_mut().map(|n| n as &mut dyn NarrativeRunner);
+            self.step_tick_inner(caller, world, ag, nar, observer, target_tick, budget, &mut trace)
+        };
+        if let Some(a) = agency {
+            record.recording.decisions.extend(a.into_decisions());
         }
-        recording.ticks.push(TickRecord {
+        if let Some(n) = narrative {
+            record.narrative_answers.extend(n.into_answers());
+        }
+        let component_hashes = BTreeMap::from([("world".to_string(), world.state_hash()), ("coordinator".to_string(), self.coordinator_hash())]);
+        let outcome = match &result {
+            Ok(report) => {
+                record.recording.ticks.push(TickRecord {
+                    target_tick,
+                    budget,
+                    observer: observer.clone(),
+                    submitted_intents: trace.collected.iter().flatten().map(RecordedIntent::from_intent).collect(),
+                    submitted_receipts: report.submitted_receipts.clone(),
+                    delivered_event_ids: report.world_events.iter().map(|e| e.event_id.clone()).collect(),
+                    final_receipts: report.final_receipts.clone(),
+                    routed_requests: report.routed_requests.clone(),
+                    narrative_inputs: trace.narrative_inputs.clone(),
+                    world_frontier: report.world_frontier.clone(),
+                    component_hashes: component_hashes.clone(),
+                });
+                StepOutcome::Committed {
+                    tick: record.recording.ticks.len() - 1,
+                    agency_ran: trace.agency_ran,
+                    narrative_ran: trace.narrative_ran,
+                    narrative_epoch: report.narrative_epoch.clone(),
+                    narrative_requests: report.narrative_requests.clone(),
+                    history_gap: report.history_gap.clone(),
+                }
+            }
+            Err(e) => StepOutcome::Failed { code: e.code, message: e.message.clone() },
+        };
+        record.entries.push(RunEntry::Step(RecordedStep {
+            caller: caller.map(str::to_string),
             target_tick,
             budget,
             observer: observer.clone(),
-            submitted_intents: submitted_intents.iter().map(RecordedIntent::from_intent).collect(),
-            submitted_receipts: report.submitted_receipts.clone(),
-            delivered_event_ids: report.world_events.iter().map(|e| e.event_id.clone()).collect(),
-            final_receipts: report.final_receipts.clone(),
-            routed_requests: report.routed_requests.clone(),
-            narrative_inputs,
-            world_frontier: report.world_frontier.clone(),
+            with_agency,
+            with_narrative,
+            scheduling,
+            outcome,
+            composite_hash: composite_hash(&component_hashes),
             component_hashes,
-        });
-        Ok(report)
+        }));
+        result
     }
 
-    /// Replays a [`Recording`] into a fresh composition over a caller-supplied `world` (such as an isolated branch)
-    /// using [`ReplayCollector`] as the agency (NEXUS §19, I-18, I-19).
+    /// Replays a [`RunRecord`] with live dispatch disabled (NEXUS §19, I-18, I-19): into `world`, a branch of the world
+    /// as it was where the record began (`branch.clone`, or a restored checkpoint), with a fresh composition of
+    /// `slots` restored from the record's coordinator checkpoint. The agency's answers are the record's
+    /// ([`ReplayCollector`]), the executors' too, and the narrative's ([`ReplayNarrative`]) unless `narrative` is a
+    /// branch of the narrative to run again. Each host input is given again in order, and each step is taken in the
+    /// recorded caller's name with the recorded target, budget, observer and scheduling.
     ///
-    /// Returns `Ok(Ok(reports))` if every tick matches its recorded component state hashes, events, and receipts;
-    /// returns `Ok(Err(DivergenceReport))` on the first divergent tick.
+    /// Refused before anything runs (`IncompatibleVersion`, NEXUS §6, §15; I-22): a world or a coordinator of another
+    /// engine type or version than the record's, other components, and content versions other than the record's
+    /// (`content_versions` as the host pins them now; the coordinator's own is the authority map `slots` give).
+    ///
+    /// Returns the reports of the steps that committed, or the first [`Divergence`]: at the start, the world's frontier
+    /// and state hash, then the random state; a host input whose result differs; and at each step, in this order, the
+    /// intents the agency submitted, the world (state hash and frontier, with the first differing event), a call the
+    /// record does not answer, how the step ended, which parts took part, the events delivered, the receipts, the
+    /// narrative's epoch, requests and inputs, the routed requests, a gap, and the component hashes.
     pub fn replay<W>(
-        recording: &Recording,
+        record: &RunRecord,
         slots: &Slots,
         world: &mut W,
         mut narrative: Option<&mut dyn NarrativeRunner>,
-    ) -> Result<std::result::Result<Vec<TickReport>, DivergenceReport>>
+        content_versions: &BTreeMap<String, String>,
+        random_state: &Value,
+    ) -> Result<std::result::Result<Vec<TickReport>, Divergence>>
     where
         W: Provider + Advance + Checkpoint,
     {
-        let mut comp = Composition::new(&recording.session_id, slots, &[world])?;
-        let mut replay_agency = slots.agency.as_ref().map(|_| ReplayCollector::from_recording(recording));
-        let mut reports = Vec::with_capacity(recording.ticks.len());
-        for tick_rec in &recording.ticks {
-            let step_res = {
-                let ag: Option<&mut dyn DecisionCollector> = replay_agency.as_mut().map(|a| a as &mut dyn DecisionCollector);
-                let nar: Option<&mut dyn NarrativeRunner> = match narrative.as_mut() {
-                    Some(n) => Some(&mut **n),
-                    None => None,
-                };
-                comp.step_tick_inner(None, world, ag, nar, &tick_rec.observer, tick_rec.target_tick, tick_rec.budget)
+        let session_id = record.recording.session_id.clone();
+        let mut comp = Composition::new(&session_id, slots, &[&*world])?;
+        let incompatible = |m: String| NexusError::new(ErrorCode::IncompatibleVersion, m);
+        let present = [world.describe(), comp.describe()];
+        if record.components.len() != present.len() {
+            return Err(incompatible(format!("the record was made with the components {:?}", record.components.keys().collect::<Vec<_>>())));
+        }
+        for d in &present {
+            let Some(r) = record.components.get(&d.instance_id) else {
+                return Err(incompatible(format!("{} took no part in the recorded run", d.instance_id)));
             };
-            let (report, _, _) = match step_res {
-                Ok(v) => v,
-                Err(e) => {
-                    if let Some((expected, actual)) = replay_agency.as_ref().and_then(ReplayCollector::last_mismatch) {
-                        return Ok(Err(DivergenceReport {
-                            tick: tick_rec.target_tick,
-                            component: "agency".into(),
-                            expected: expected.into(),
-                            actual: actual.into(),
-                            first_differing_event: None,
-                            first_differing_receipt: None,
-                        }));
-                    }
-                    return Err(e);
-                }
-            };
-
-            let actual_events: Vec<String> = report.world_events.iter().map(|e| e.event_id.clone()).collect();
-            let first_diff_event = first_diff_str(&tick_rec.delivered_event_ids, &actual_events);
-            let first_diff_receipt = first_diff_receipt(&tick_rec.submitted_receipts, &report.submitted_receipts)
-                .or_else(|| first_diff_receipt(&tick_rec.final_receipts, &report.final_receipts));
-
-            let mut actual_hashes = BTreeMap::new();
-            actual_hashes.insert("world".to_string(), world.state_hash());
-            if let Some(ch) = comp.checkpoint().get("state_hash").and_then(Value::as_str) {
-                actual_hashes.insert("coordinator".to_string(), ch.to_string());
+            if (r.engine_type.as_str(), r.engine_version.as_str()) != (d.engine_type.as_str(), d.engine_version.as_str()) {
+                return Err(incompatible(format!("{} is {} {} here and was {} {} in the record", d.instance_id, d.engine_type, d.engine_version, r.engine_type, r.engine_version)));
             }
+        }
+        let mut versions = content_versions.clone();
+        versions.insert(session_id.clone(), comp.content_hash.clone());
+        if versions != record.recording.content_versions {
+            return Err(incompatible(format!("the content versions are {versions:?}; the record's are {:?}", record.recording.content_versions)));
+        }
+        comp.restore(&record.start.coordinator)?;
 
-            // Check "world" first so a world divergence is reported at its source rather than via the downstream
-            // coordinator cursor hash.
-            let check_order = std::iter::once("world")
-                .chain(tick_rec.component_hashes.keys().map(String::as_str).filter(|k| *k != "world"));
-            for component in check_order {
-                if let (Some(expected), Some(actual)) = (tick_rec.component_hashes.get(component), actual_hashes.get(component)) {
-                    if actual != expected {
-                        return Ok(Err(DivergenceReport {
-                            tick: tick_rec.target_tick,
-                            component: component.to_string(),
-                            expected: expected.clone(),
-                            actual: actual.clone(),
-                            first_differing_event: first_diff_event,
-                            first_differing_receipt: first_diff_receipt,
-                        }));
+        let start_tick = record.start.world_frontier.tick;
+        let frontier = world.get_frontier(journal::WORLD)?;
+        let hash = world.state_hash();
+        if frontier != record.start.world_frontier || hash != record.start.world_hash {
+            let report = DivergenceReport { tick: start_tick, component: "world".into(), expected: record.start.world_hash.clone(), actual: hash, first_differing_event: None, first_differing_receipt: None };
+            return Ok(Err(Divergence { report, entry: None, expected_frontier: Some(record.start.world_frontier.clone()), actual_frontier: Some(frontier), input: None }));
+        }
+        if *random_state != record.random_state {
+            let report = DivergenceReport {
+                tick: start_tick,
+                component: "random_state".into(),
+                expected: json::hash(&record.random_state),
+                actual: json::hash(random_state),
+                first_differing_event: None,
+                first_differing_receipt: None,
+            };
+            return Ok(Err(Divergence { report, entry: None, expected_frontier: None, actual_frontier: None, input: Some("random_state".into()) }));
+        }
+
+        let mut agency = ReplayCollector::from_recording(&record.recording);
+        let mut recorded_narrative = ReplayNarrative::new(record.narrative_answers.clone());
+        let mut reports = Vec::new();
+        for (index, entry) in record.entries.iter().enumerate() {
+            match entry {
+                RunEntry::Input(given) => {
+                    if let Some(d) = comp.replay_input(index, given, world)? {
+                        return Ok(Err(d));
                     }
                 }
+                RunEntry::Step(step) => {
+                    comp.apply_scheduling(&step.scheduling)?;
+                    let mut trace = StepTrace::default();
+                    let result = {
+                        let ag: Option<&mut dyn DecisionCollector> = if step.with_agency { Some(&mut agency) } else { None };
+                        let nar: Option<&mut dyn NarrativeRunner> = match (step.with_narrative, narrative.as_mut()) {
+                            (false, _) => None,
+                            (true, Some(n)) => Some(&mut **n),
+                            (true, None) => Some(&mut recorded_narrative),
+                        };
+                        comp.step_tick_inner(step.caller.as_deref(), world, ag, nar, &step.observer, step.target_tick, step.budget, &mut trace)
+                    };
+                    let narrative_mismatch = if narrative.is_some() { None } else { recorded_narrative.last_mismatch() };
+                    if let Some(d) = comp.compare_step(record, index, step, &result, &trace, world, agency.last_mismatch(), narrative_mismatch)? {
+                        return Ok(Err(d));
+                    }
+                    if let Ok(report) = result {
+                        reports.push(report);
+                    }
+                }
             }
-
-            if let Some(ev) = first_diff_event {
-                return Ok(Err(DivergenceReport {
-                    tick: tick_rec.target_tick,
-                    component: "events".into(),
-                    expected: format!("{:?}", tick_rec.delivered_event_ids),
-                    actual: format!("{actual_events:?}"),
-                    first_differing_event: Some(ev),
-                    first_differing_receipt: first_diff_receipt,
-                }));
-            }
-            if let Some(rc) = first_diff_receipt {
-                return Ok(Err(DivergenceReport {
-                    tick: tick_rec.target_tick,
-                    component: "receipts".into(),
-                    expected: format!("{:?}", tick_rec.submitted_receipts),
-                    actual: format!("{:?}", report.submitted_receipts),
-                    first_differing_event: None,
-                    first_differing_receipt: Some(rc),
-                }));
-            }
-
-            reports.push(report);
         }
         Ok(Ok(reports))
+    }
+
+    /// Gives a recorded host input again and compares its result with the record's (a replay, NEXUS §19).
+    fn replay_input<W>(&mut self, index: usize, given: &RecordedInput, world: &mut W) -> Result<Option<Divergence>>
+    where
+        W: Provider + Checkpoint,
+    {
+        let (actual, component, label) = match given.call.as_str() {
+            input::SUBMIT => {
+                let a = &given.args;
+                let (issuer, family, intent) = (req_str(a, "issuer")?, req_str(a, "state_family")?, Intent::from_value(req(a, "intent")?)?);
+                let partition = a.get("partition").and_then(Value::as_str).map(str::to_string);
+                let authorised = self.ownership.authorise(&family, Authority::Write, &issuer, partition.as_deref()).is_ok();
+                let recorded_authorised = given.result.get("error").and_then(|e| e.get("code")).and_then(Value::as_str) != Some(ErrorCode::NotAuthorised.as_str());
+                let r = self.submit_as(&issuer, &family, partition.as_deref(), world, &intent);
+                // The authority map is the coordinator's; what the world answered is the world's.
+                let component = if authorised == recorded_authorised { "world" } else { "coordinator" };
+                (result_value(&r, Receipt::to_value), component, format!("{} {}", input::SUBMIT, intent.operation_id))
+            }
+            input::HAND_OFF => {
+                let req = HandoffRequest::from_value(&given.args)?;
+                let label = format!("{} {}", input::HAND_OFF, req.operation_id);
+                let r = self.hand_off(&mut RecordedHandoff { result: &given.result }, req);
+                (result_value(&r, Receipt::to_value), "coordinator", label)
+            }
+            input::PRESENTATION => {
+                let shown = Presentation::from_value(req(&given.args, "shown")?)?;
+                let label = format!("{} {}", input::PRESENTATION, shown.event_type);
+                let r = self.record_presentation(&req_str(&given.args, "issuer")?, shown);
+                (result_value(&r, Event::to_value), "presentation", label)
+            }
+            other => return Err(NexusError::new(ErrorCode::InvalidSchema, format!("a run record has no input {other:?}"))),
+        };
+        if actual == given.result {
+            return Ok(None);
+        }
+        let report = DivergenceReport {
+            tick: self.coordinator.tick(),
+            component: component.into(),
+            expected: json::encode(&given.result),
+            actual: json::encode(&actual),
+            first_differing_event: None,
+            first_differing_receipt: None,
+        };
+        Ok(Some(Divergence { report, entry: Some(index), expected_frontier: None, actual_frontier: Some(world.get_frontier(journal::WORLD)?), input: Some(label) }))
+    }
+
+    /// Compares a replayed step with the recorded one, in the order [`replay`](Self::replay) gives.
+    #[allow(clippy::too_many_arguments)]
+    fn compare_step<W>(
+        &self,
+        record: &RunRecord,
+        index: usize,
+        step: &RecordedStep,
+        result: &Result<TickReport>,
+        trace: &StepTrace,
+        world: &W,
+        agency_mismatch: Option<ReplayMismatch>,
+        narrative_mismatch: Option<ReplayMismatch>,
+    ) -> Result<Option<Divergence>>
+    where
+        W: Provider + Checkpoint,
+    {
+        let recorded = match &step.outcome {
+            StepOutcome::Committed { tick, .. } => Some(
+                record
+                    .recording
+                    .ticks
+                    .get(*tick)
+                    .ok_or_else(|| NexusError::new(ErrorCode::InvalidSchema, format!("a recorded step names tick record {tick}, which the record does not hold")))?,
+            ),
+            StepOutcome::Failed { .. } => None,
+        };
+        let label = format!("step_tick {}", step.target_tick);
+        let expected_frontier = recorded.and_then(|t| t.world_frontier.clone());
+        let diverge = |component: &str, expected: String, actual: String, event: Option<String>, receipt: Option<String>, input: String| {
+            Some(Divergence {
+                report: DivergenceReport { tick: step.target_tick, component: component.into(), expected, actual, first_differing_event: event, first_differing_receipt: receipt },
+                entry: Some(index),
+                expected_frontier: expected_frontier.clone(),
+                actual_frontier: trace.world_frontier.clone(),
+                input: Some(input),
+            })
+        };
+        let hash_list = |l: Vec<Value>| json::hash(&Value::List(l));
+
+        // The agency's decisions: what it submitted against what the original submitted.
+        if let (Some(t), Some(collected)) = (recorded, &trace.collected) {
+            let actual: Vec<RecordedIntent> = collected.iter().map(RecordedIntent::from_intent).collect();
+            if actual != t.submitted_intents {
+                let at = t.submitted_intents.iter().zip(&actual).position(|(e, a)| e != a).unwrap_or(t.submitted_intents.len().min(actual.len()));
+                let operation = actual.get(at).or(t.submitted_intents.get(at)).map(|i| i.operation_id.clone());
+                let expected_hash = hash_list(t.submitted_intents.iter().map(RecordedIntent::to_value).collect());
+                let actual_hash = hash_list(actual.iter().map(RecordedIntent::to_value).collect());
+                return Ok(diverge("agency", expected_hash, actual_hash, None, operation, crate::record::call::COLLECT_DECISIONS.into()));
+            }
+        }
+        // The world, where either run committed this tick.
+        let world_hash = world.state_hash();
+        if (recorded.is_some() || trace.world_frontier.is_some()) && (step.component_hashes.get("world") != Some(&world_hash) || expected_frontier != trace.world_frontier) {
+            let expected_events = recorded.map(|t| t.delivered_event_ids.clone()).unwrap_or_default();
+            let actual_events: Vec<String> = trace.world_events.iter().flatten().map(|e| e.event_id.clone()).collect();
+            let event = first_difference(&expected_events, &actual_events);
+            return Ok(diverge("world", step.component_hashes.get("world").cloned().unwrap_or_default(), world_hash, event, None, label));
+        }
+        // A call the record does not answer.
+        for (component, mismatch) in [("agency", agency_mismatch), ("narrative", narrative_mismatch)] {
+            if let Some(m) = mismatch {
+                return Ok(diverge(component, m.expected, m.actual, None, None, m.actual_call));
+            }
+        }
+        // How the step ended.
+        let expected_end = match &step.outcome {
+            StepOutcome::Committed { .. } => "committed".to_string(),
+            StepOutcome::Failed { code, .. } => code.as_str().to_string(),
+        };
+        let actual_end = match result {
+            Ok(_) => "committed".to_string(),
+            Err(e) => e.code.as_str().to_string(),
+        };
+        if expected_end != actual_end {
+            return Ok(diverge("step", expected_end, actual_end, None, None, label));
+        }
+        if let (Some(t), StepOutcome::Committed { agency_ran, narrative_ran, narrative_epoch, narrative_requests, history_gap, .. }, Ok(report)) = (recorded, &step.outcome, result) {
+            let took_part = |a: bool, n: bool| format!("agency:{a} narrative:{n}");
+            if (*agency_ran, *narrative_ran) != (trace.agency_ran, trace.narrative_ran) {
+                return Ok(diverge("schedule", took_part(*agency_ran, *narrative_ran), took_part(trace.agency_ran, trace.narrative_ran), None, None, label));
+            }
+            let actual_events: Vec<String> = report.world_events.iter().map(|e| e.event_id.clone()).collect();
+            if let Some(event) = first_difference(&t.delivered_event_ids, &actual_events) {
+                let ids = |l: &[String]| json::encode(&Value::List(l.iter().map(|s| s.as_str().into()).collect()));
+                return Ok(diverge("events", ids(&t.delivered_event_ids), ids(&actual_events), Some(event), None, label));
+            }
+            let expected_receipts: Vec<&Receipt> = t.submitted_receipts.iter().chain(&t.final_receipts).collect();
+            let actual_receipts: Vec<&Receipt> = report.submitted_receipts.iter().chain(&report.final_receipts).collect();
+            if expected_receipts != actual_receipts {
+                let at = expected_receipts.iter().zip(&actual_receipts).position(|(e, a)| e != a).unwrap_or(expected_receipts.len().min(actual_receipts.len()));
+                let operation = actual_receipts.get(at).or(expected_receipts.get(at)).map(|r| r.operation_id.clone());
+                let hashed = |l: &[&Receipt]| hash_list(l.iter().map(|r| r.to_value()).collect());
+                return Ok(diverge("receipts", hashed(&expected_receipts), hashed(&actual_receipts), None, operation, label));
+            }
+            let narrative_said = |epoch: &Option<Value>, requests: &[Value], inputs: &[RecordedNarrativeInput]| {
+                Value::map([
+                    ("epoch", epoch.clone().unwrap_or(Value::Null)),
+                    ("epoch_ran", epoch.is_some().into()),
+                    ("requests", Value::List(requests.to_vec())),
+                    ("inputs", Value::List(inputs.iter().map(RecordedNarrativeInput::to_value).collect())),
+                ])
+            };
+            let expected_narrative = narrative_said(narrative_epoch, narrative_requests, &t.narrative_inputs);
+            let actual_narrative = narrative_said(&report.narrative_epoch, &report.narrative_requests, &trace.narrative_inputs);
+            if expected_narrative != actual_narrative {
+                return Ok(diverge("narrative", json::hash(&expected_narrative), json::hash(&actual_narrative), None, None, label));
+            }
+            if t.routed_requests != report.routed_requests {
+                return Ok(diverge("routing", hash_list(t.routed_requests.clone()), hash_list(report.routed_requests.clone()), None, None, label));
+            }
+            if *history_gap != report.history_gap {
+                let said = |g: &Option<Value>| g.as_ref().map(json::encode).unwrap_or_else(|| "none".into());
+                return Ok(diverge("history_gap", said(history_gap), said(&report.history_gap), None, None, label));
+            }
+        }
+        // The canonical hash of each component after the step.
+        let actual_hashes = BTreeMap::from([("world".to_string(), world_hash), ("coordinator".to_string(), self.coordinator_hash())]);
+        for (component, expected) in &step.component_hashes {
+            let actual = actual_hashes.get(component).cloned().unwrap_or_default();
+            if &actual != expected {
+                return Ok(diverge(component, expected.clone(), actual, None, None, label));
+            }
+        }
+        Ok(None)
     }
 
     /// One tick through the barriers, with the failure of a tick that began recorded in the coordinator's journal: a
     /// transaction recorded aborted is `tick_aborted`, one the world committed before the failure is
     /// `tick_interrupted`, each with the code and the barrier it stopped at. A target the clock did not authorize
     /// began no tick and leaves no record.
+    #[allow(clippy::too_many_arguments)]
     fn step_tick_inner<W>(
         &mut self,
         clock_caller: Option<&str>,
@@ -999,12 +1414,13 @@ impl Composition {
         observer: &Observer,
         target_tick: Tick,
         budget: usize,
-    ) -> Result<(TickReport, Vec<Intent>, Vec<RecordedNarrativeInput>)>
+        trace: &mut StepTrace,
+    ) -> Result<TickReport>
     where
         W: Provider + Advance,
     {
         let tx_before = self.tx_counter;
-        let result = self.run_barriers(clock_caller, world, agency, narrative, observer, target_tick, budget);
+        let result = self.run_barriers(clock_caller, world, agency, narrative, observer, target_tick, budget, trace);
         if let Err(e) = &result {
             if self.tx_counter != tx_before {
                 let tx_id = format!("{}:tx:{}", self.coordinator.session_id, self.tx_counter);
@@ -1016,6 +1432,7 @@ impl Composition {
         result
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn run_barriers<W>(
         &mut self,
         clock_caller: Option<&str>,
@@ -1025,11 +1442,12 @@ impl Composition {
         observer: &Observer,
         target_tick: Tick,
         budget: usize,
-    ) -> Result<(TickReport, Vec<Intent>, Vec<RecordedNarrativeInput>)>
+        trace: &mut StepTrace,
+    ) -> Result<TickReport>
     where
         W: Provider + Advance,
     {
-        let mut narrative_inputs: Vec<RecordedNarrativeInput> = Vec::new();
+        let narrative_inputs = &mut trace.narrative_inputs;
         let prev_tick = self.coordinator.tick();
         let next_tx = self.tx_counter + 1;
         let tx_id = format!("{}:tx:{next_tx}", self.coordinator.session_id);
@@ -1050,22 +1468,19 @@ impl Composition {
         // for an agency whose scope is suspended waits with its inputs: it takes effect at the first tick the agency
         // takes part in.
         let agency_suspended = self.agency_suspended();
-        let agency_wake = if agency_suspended { None } else { self.pending_wakes.remove(&ScheduledPart::Agency) };
+        // A wake is taken when the tick commits: one owed to a tick that fails is still owed at the next.
+        let agency_wake = if agency_suspended { None } else { self.pending_wakes.get(&ScheduledPart::Agency).cloned() };
         let agency_woken = agency_wake.is_some();
         let agency_due = agency_woken
             || self.agency_schedule.as_ref().map_or(true, |s| s.is_due_in_range(prev_tick, target_tick, self.agency_tick_unit));
         let agency_active = !agency_suspended && agency_due;
 
-        let narrative_wake = self.pending_wakes.remove(&ScheduledPart::Narrative);
+        let narrative_wake = self.pending_wakes.get(&ScheduledPart::Narrative).cloned();
         let narrative_woken = narrative_wake.is_some();
         let narrative_due = narrative_woken
             || self.narrative_schedule.as_ref().map_or(true, |s| s.is_due_in_range(prev_tick, target_tick, self.narrative_tick_unit));
-        for (part, reasons) in [(ScheduledPart::Agency, agency_wake), (ScheduledPart::Narrative, narrative_wake)] {
-            if let Some(reasons) = reasons {
-                let said = Value::map([("part", part.as_str().into()), ("reasons", Value::List(reasons.iter().map(|r| r.as_str().into()).collect()))]);
-                self.journal(target_tick, event::PART_WOKEN, &tx_id, Vec::new(), said);
-            }
-        }
+        trace.agency_ran = agency.is_some() && agency_active;
+        trace.narrative_ran = narrative.is_some() && narrative_due;
 
         // B2: collect decisions against immutable world view
         self.coordinator.advance_barrier(Barrier::B2DecisionCollect)?;
@@ -1074,7 +1489,12 @@ impl Composition {
             None => Ok(Vec::new()),
         };
         let collected = match collected {
-            Ok(collected) => collected,
+            Ok(collected) => {
+                if agency.is_some() && agency_active {
+                    trace.collected = Some(collected.clone());
+                }
+                collected
+            }
             Err(e) => {
                 self.abort_tx(&tx_id, agency.as_deref_mut().filter(|_| agency_active));
                 return Err(e);
@@ -1160,6 +1580,15 @@ impl Composition {
                     ("frontier_tick", f.tick.into()),
                 ]);
                 self.journal(target_tick, event::TICK_COMMITTED, &tx_id, Vec::new(), said);
+                trace.world_frontier = Some(f.clone());
+                // The wakes this tick took effect for are spent (NX-02.T2).
+                for (part, reasons) in [(ScheduledPart::Agency, &agency_wake), (ScheduledPart::Narrative, &narrative_wake)] {
+                    if let Some(reasons) = reasons {
+                        self.pending_wakes.remove(&part);
+                        let said = Value::map([("part", part.as_str().into()), ("reasons", Value::List(reasons.iter().map(|r| r.as_str().into()).collect()))]);
+                        self.journal(target_tick, event::PART_WOKEN, &tx_id, Vec::new(), said);
+                    }
+                }
                 if let Some(ag) = agency.as_deref_mut().filter(|_| agency_active) {
                     ag.commit_decisions(&tx_id)?;
                     for r in &submitted_receipts {
@@ -1200,6 +1629,7 @@ impl Composition {
             .and_then(|page| Self::page_continues(self.world_cursor, &page).map(|()| page));
         let (world_events, history_gap) = match read {
             Ok(page) => {
+                trace.world_events = Some(page.events.clone());
                 if let Some(ag) = agency.as_deref_mut().filter(|_| agency_active) {
                     if !page.events.is_empty() {
                         ag.observe_events(&page.events)?;
@@ -1418,7 +1848,7 @@ impl Composition {
                 None
             };
             if let Some(e) = unroutable {
-                let entry = Self::fail_request(narrative.as_deref_mut(), &mut narrative_inputs, &request_id, &operation_id, &e)?;
+                let entry = Self::fail_request(narrative.as_deref_mut(), narrative_inputs, &request_id, &operation_id, &e)?;
                 self.route(target_tick, &mut routed, entry);
                 continue;
             }
@@ -1556,44 +1986,27 @@ impl Composition {
         // B7: publish
         self.coordinator.advance_barrier(Barrier::B7PublishHost)?;
 
-        Ok((
-            TickReport {
-                tick: target_tick,
-                world_frontier: Some(world_frontier),
-                submitted_receipts,
-                final_receipts,
-                world_events,
-                narrative_epoch,
-                narrative_requests,
-                routed_requests: routed,
-                history_gap,
-            },
-            collected,
-            narrative_inputs,
-        ))
+        Ok(TickReport {
+            tick: target_tick,
+            world_frontier: Some(world_frontier),
+            submitted_receipts,
+            final_receipts,
+            world_events,
+            narrative_epoch,
+            narrative_requests,
+            routed_requests: routed,
+            history_gap,
+        })
     }
 }
 
-fn first_diff_str(expected: &[String], actual: &[String]) -> Option<String> {
-    let max = expected.len().max(actual.len());
-    for i in 0..max {
+/// The first entry at which two lists differ: the actual one, or the expected one where the actual list ended.
+fn first_difference(expected: &[String], actual: &[String]) -> Option<String> {
+    for i in 0..expected.len().max(actual.len()) {
         match (expected.get(i), actual.get(i)) {
             (Some(e), Some(a)) if e == a => continue,
             (_, Some(a)) => return Some(a.clone()),
             (Some(e), None) => return Some(e.clone()),
-            (None, None) => break,
-        }
-    }
-    None
-}
-
-fn first_diff_receipt(expected: &[Receipt], actual: &[Receipt]) -> Option<String> {
-    let max = expected.len().max(actual.len());
-    for i in 0..max {
-        match (expected.get(i), actual.get(i)) {
-            (Some(e), Some(a)) if e == a => continue,
-            (_, Some(a)) => return Some(a.operation_id.clone()),
-            (Some(e), None) => return Some(e.operation_id.clone()),
             (None, None) => break,
         }
     }

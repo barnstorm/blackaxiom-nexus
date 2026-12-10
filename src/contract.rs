@@ -54,6 +54,32 @@ pub trait DecisionCollector {
     }
 }
 
+/// A collector borrowed mutably is a collector: what wraps one (a recorder, NEXUS §19) can wrap the `&mut dyn
+/// DecisionCollector` a composition is handed.
+impl<T: DecisionCollector + ?Sized> DecisionCollector for &mut T {
+    fn collect_decisions(&mut self, tx_id: &str, tick: Tick, world: &dyn Provider, observer: &Observer, budget: usize) -> Result<Vec<Intent>> {
+        (**self).collect_decisions(tx_id, tick, world, observer, budget)
+    }
+    fn commit_decisions(&mut self, tx_id: &str) -> Result<()> {
+        (**self).commit_decisions(tx_id)
+    }
+    fn abort_decisions(&mut self, tx_id: &str) -> Result<()> {
+        (**self).abort_decisions(tx_id)
+    }
+    fn observe_events(&mut self, events: &[Event]) -> Result<()> {
+        (**self).observe_events(events)
+    }
+    fn apply_outcome(&mut self, receipt: &Receipt) -> Result<()> {
+        (**self).apply_outcome(receipt)
+    }
+    fn resynchronize(&mut self, world: &dyn Provider, observer: &Observer, frontier: &Frontier) -> Result<()> {
+        (**self).resynchronize(world, observer, frontier)
+    }
+    fn narrative_request(&mut self, req: &NarrativeRequest) -> Result<InterventionDecision> {
+        (**self).narrative_request(req)
+    }
+}
+
 /// The input a narrative accepts for how a request ended. It is OMEN's own published name (`omen::InputType::
 /// RecordTaskResult`, in its vocabulary under omen:core); the composition sends it, so it is named here once.
 pub const INPUT_RECORD_TASK_RESULT: &str = "core:record_task_result";
@@ -70,6 +96,19 @@ pub trait NarrativeRunner {
     /// holds a narrative to the shape.
     fn pending_requests(&self) -> Vec<Value>;
     fn submit_narrative_input(&mut self, operation_id: &str, input_type: &str, payload: Value) -> Result<Receipt>;
+}
+
+/// A narrative borrowed mutably is a narrative, as a collector is ([`DecisionCollector`]).
+impl<T: NarrativeRunner + ?Sized> NarrativeRunner for &mut T {
+    fn run_epoch(&mut self, world: &dyn Provider, observer: &Observer, budget: usize) -> Result<Value> {
+        (**self).run_epoch(world, observer, budget)
+    }
+    fn pending_requests(&self) -> Vec<Value> {
+        (**self).pending_requests()
+    }
+    fn submit_narrative_input(&mut self, operation_id: &str, input_type: &str, payload: Value) -> Result<Receipt> {
+        (**self).submit_narrative_input(operation_id, input_type, payload)
+    }
 }
 
 /// Where a pending request is to go (`target_adapter`).

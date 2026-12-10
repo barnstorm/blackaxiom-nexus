@@ -2342,8 +2342,9 @@ fn the_coordinator_keeps_a_journal_of_its_own_records_read_through_the_contract(
             ev::TICK_ABORTED,
             // Tick 3 again, the agency's scope suspended by the host.
             ev::SCOPE_SUSPENDED, ev::TICK_COMMITTED,
-            // Tick 4: resumed and woken; the two cancelled receipts of the failed tick and this tick's two.
-            ev::SCOPE_RESUMED, ev::PART_WOKEN, ev::TICK_COMMITTED, ev::RECEIPT_DELIVERED, ev::RECEIPT_DELIVERED, ev::RECEIPT_DELIVERED, ev::RECEIPT_DELIVERED,
+            // Tick 4: resumed; committed, which is when the wake took effect; the two cancelled receipts of the failed
+            // tick and this tick's two.
+            ev::SCOPE_RESUMED, ev::TICK_COMMITTED, ev::PART_WOKEN, ev::RECEIPT_DELIVERED, ev::RECEIPT_DELIVERED, ev::RECEIPT_DELIVERED, ev::RECEIPT_DELIVERED,
             // The hand-over between ticks.
             ev::AUTHORITY_TRANSFERRED,
             // Tick 5: committed; the gap in the world's journal at B4; two receipts.
@@ -2376,7 +2377,7 @@ fn the_coordinator_keeps_a_journal_of_its_own_records_read_through_the_contract(
     assert_eq!((said(&journal[8], "tx_id"), said(&journal[8], "code"), said(&journal[8], "barrier")), ("sess:j:tx:3".into(), "PRECONDITION_FAILED".into(), 3.into()));
     assert_eq!((said(&journal[9], "scope"), said(&journal[9], "reason")), ("agency:1".into(), "host".into()));
     assert_eq!((said(&journal[11], "scope"), said(&journal[11], "reason")), ("agency:1".into(), "host".into()));
-    assert_eq!((said(&journal[12], "part"), said(&journal[12], "reasons")), ("agency".into(), Value::List(vec!["catch up".into()])));
+    assert_eq!((said(&journal[13], "part"), said(&journal[13], "reasons")), ("agency".into(), Value::List(vec!["catch up".into()])));
     assert_eq!((said(&journal[14], "operation_id"), said(&journal[14], "status")), ("op:3:0".into(), "cancelled".into()));
     assert_eq!((said(&journal[18], "actor_id"), said(&journal[18], "from_executor"), said(&journal[18], "to_executor"), said(&journal[18], "granted_epoch")), ("actor:1".into(), "executor:default".into(), "host:view".into(), 2.into()));
     assert_eq!((said(&journal[20], "code"), said(&journal[20], "resynchronized")), ("HISTORY_GAP".into(), true.into()));

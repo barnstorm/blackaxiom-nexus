@@ -1,24 +1,29 @@
-//! Recording and replay tests (NEXUS §19, I-18, NX-03).
+//! Recording and replay tests (NEXUS §19, I-18, I-19, NX-03).
 
+use nexus::compose::Presentation;
 use nexus::ownership::family;
 use nexus::provider::ProjectionPage;
-use nexus::record::{DivergenceReport, RecordedCollector, Recording, ReplayCollector};
+use nexus::record::{Divergence, RecordedAnswer, ReplayCollector, RunEntry, RunRecord, StepOutcome};
 use nexus::{
-    cap, Advance, Checkpoint, Composition, DecisionCollector, ErrorCode, Event, Frontier, Intent,
-    InterventionDecision, NarrativeRequest, NarrativeRunner, NexusError, Observer, Provider,
-    Receipt, Result, Revision, ServiceDescriptor, Slots, Status, Tick, Value,
+    cap, ActivityHandoff, Advance, Checkpoint, Composition, DecisionCollector, ErrorCode, Event, Frontier, HandoffRequest, Intent, InterventionDecision, NarrativeRequest, NarrativeRunner,
+    NexusError, Observer, PartSchedule, Provider, Receipt, Result, Revision, ScheduledPart, ServiceDescriptor, Slots, Status, Tick, TickReport, Value,
 };
 use std::collections::{BTreeMap, BTreeSet};
 
-/// Minimal deterministic external world that supports cloning into an isolated branch and `Checkpoint`.
+/// A deterministic external world that can be cloned into an isolated branch (`branch.clone`) and hashed.
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct BranchableWorld {
     id: String,
+    version: String,
     tick: Tick,
     rev: u64,
     events: Vec<Event>,
     receipts: BTreeMap<String, Receipt>,
-    /// Optional simulated divergence: on this tick, inject an extra event or alter payload.
+    /// The ticks whose first advance fails, and those that already have: part of the world's state, so a branch
+    /// fails where the original did.
+    fail_once_at: BTreeSet<Tick>,
+    failed: BTreeSet<Tick>,
+    /// A simulated divergence: on this tick the world commits an event the original did not.
     diverge_on_tick: Option<Tick>,
 }
 
@@ -26,31 +31,50 @@ impl BranchableWorld {
     fn new(id: &str) -> Self {
         BranchableWorld {
             id: id.into(),
+            version: "0.1.0".into(),
             tick: 0,
             rev: 0,
             events: Vec::new(),
             receipts: BTreeMap::new(),
+            fail_once_at: BTreeSet::new(),
+            failed: BTreeSet::new(),
             diverge_on_tick: None,
         }
     }
 
-    /// Creates an isolated branch copy (NEXUS §19: `branch.clone`).
+    /// An isolated copy (NEXUS §19: `branch.clone`).
     fn branch(&self) -> Self {
         self.clone()
     }
 
     fn frontier(&self) -> Frontier {
-        Frontier {
-            revision: Revision(format!("r{}", self.rev)),
-            cursor: self.events.len() as u64,
+        Frontier { revision: Revision(format!("r{}", self.rev)), cursor: self.events.len() as u64, tick: self.tick }
+    }
+
+    fn commit(&mut self, event_type: &str, actor: Option<String>, payload: Value, correlation: Option<String>) -> String {
+        let seq = (self.events.len() + 1) as u64;
+        let event_id = format!("{}:ev:{seq}", self.id);
+        self.events.push(Event {
+            event_id: event_id.clone(),
+            source: self.id.clone(),
+            sequence: seq,
             tick: self.tick,
-        }
+            event_type: event_type.into(),
+            actor_id: actor,
+            subject_ids: Vec::new(),
+            payload,
+            cause_event_ids: Vec::new(),
+            correlation_id: correlation,
+            visibility: nexus::provider::PUBLIC_POLICY.into(),
+            schema_version: 1,
+        });
+        event_id
     }
 }
 
 impl Provider for BranchableWorld {
     fn describe(&self) -> ServiceDescriptor {
-        let mut d = ServiceDescriptor::new(&self.id, "branchable_world", "0.1.0");
+        let mut d = ServiceDescriptor::new(&self.id, "branchable_world", &self.version);
         d.authority_scopes = vec![family::ENTITIES.into(), family::FACTS.into(), family::HISTORY.into()];
         d.capabilities = BTreeSet::from([
             cap::STATE_QUERY.into(),
@@ -71,79 +95,39 @@ impl Provider for BranchableWorld {
         Ok(ProjectionPage { frontier: self.frontier(), items: Vec::new() })
     }
 
-    fn read_events(
-        &self,
-        _scope: &str,
-        cursor: u64,
-        _until: Option<u64>,
-        filter: &nexus::EventFilter,
-        observer: &Observer,
-        limit: usize,
-    ) -> Result<nexus::provider::EventPage> {
-        let events: Vec<Event> = self
-            .events
-            .iter()
-            .filter(|e| e.sequence > cursor && filter.matches(e) && nexus::provider::event_readable(e, observer))
-            .take(limit)
-            .cloned()
-            .collect();
+    fn read_events(&self, _scope: &str, cursor: u64, _until: Option<u64>, filter: &nexus::EventFilter, observer: &Observer, limit: usize) -> Result<nexus::provider::EventPage> {
+        let events: Vec<Event> = self.events.iter().filter(|e| e.sequence > cursor && filter.matches(e) && nexus::provider::event_readable(e, observer)).take(limit).cloned().collect();
         let next_cursor = events.last().map(|e| e.sequence).unwrap_or(cursor);
         Ok(nexus::provider::EventPage { frontier: self.frontier(), events, next_cursor })
     }
 
     fn submit(&mut self, intent: &Intent) -> Result<Receipt> {
+        if let Some(r) = self.receipts.get(&intent.operation_id) {
+            return Ok(r.clone());
+        }
         self.rev += 1;
-        let seq = (self.events.len() + 1) as u64;
-        let ev = Event {
-            event_id: format!("{}:ev:{seq}", self.id),
-            source: self.id.clone(),
-            sequence: seq,
-            tick: self.tick,
-            event_type: intent.action_type.clone(),
-            actor_id: intent.actor_ref.clone(),
-            subject_ids: Vec::new(),
-            payload: intent.parameters.clone(),
-            cause_event_ids: Vec::new(),
-            correlation_id: Some(intent.operation_id.clone()),
-            visibility: nexus::provider::PUBLIC_POLICY.into(),
-            schema_version: 1,
-        };
-        self.events.push(ev);
+        let event_id = self.commit(&intent.action_type, intent.actor_ref.clone(), intent.parameters.clone(), Some(intent.operation_id.clone()));
         let mut r = Receipt::new(&intent.operation_id, Status::Completed);
         r.authority_revision = Some(format!("r{}", self.rev));
-        r.event_refs = vec![format!("{}:ev:{seq}", self.id)];
+        r.event_refs = vec![event_id];
         self.receipts.insert(intent.operation_id.clone(), r.clone());
         Ok(r)
     }
 
     fn status(&self, operation_id: &str) -> Result<Receipt> {
-        self.receipts
-            .get(operation_id)
-            .cloned()
-            .ok_or_else(|| NexusError::new(ErrorCode::UnknownReference, format!("unknown op {operation_id}")))
+        self.receipts.get(operation_id).cloned().ok_or_else(|| NexusError::new(ErrorCode::UnknownReference, format!("unknown op {operation_id}")))
     }
 }
 
 impl Advance for BranchableWorld {
     fn advance_to(&mut self, target: Tick, _budget: usize) -> Result<Frontier> {
+        if self.fail_once_at.contains(&target) && self.failed.insert(target) {
+            return Err(NexusError::new(ErrorCode::ProviderUnavailable, format!("the world could not commit tick {target}")));
+        }
         self.tick = target;
         self.rev += 1;
         if self.diverge_on_tick == Some(target) {
-            let seq = (self.events.len() + 1) as u64;
-            self.events.push(Event {
-                event_id: format!("{}:ev:diverge:{seq}", self.id),
-                source: self.id.clone(),
-                sequence: seq,
-                tick: self.tick,
-                event_type: "example:unexpected".into(),
-                actor_id: None,
-                subject_ids: Vec::new(),
-                payload: Value::map([("mutated", true.into())]),
-                cause_event_ids: Vec::new(),
-                correlation_id: None,
-                visibility: nexus::provider::PUBLIC_POLICY.into(),
-                schema_version: 1,
-            });
+            self.commit("example:unexpected", None, Value::map([("mutated", true.into())]), None);
         }
         Ok(self.frontier())
     }
@@ -159,6 +143,7 @@ impl Checkpoint for BranchableWorld {
             ("tick", self.tick.into()),
             ("rev", (self.rev as i64).into()),
             ("events", Value::List(self.events.iter().map(Event::to_value).collect())),
+            ("failed", Value::List(self.failed.iter().map(|t| (*t).into()).collect())),
         ]))
     }
 
@@ -167,17 +152,36 @@ impl Checkpoint for BranchableWorld {
     }
 }
 
-/// Host-driven agency with simulated host results (nondeterministic choices recorded by `RecordedCollector`).
+/// An agency whose decisions are the host's (a player, a game's own code): nothing derives them from the world, so
+/// a replay can only have them from the record. Every call it receives is counted.
 struct HostAgency {
     host_choices: BTreeMap<Tick, String>,
-    accept_narrative: bool,
+    /// The narrative requests the host declines.
+    declined: BTreeSet<String>,
+    calls: usize,
+    observed: Vec<String>,
+    outcomes: Vec<String>,
+}
+
+impl HostAgency {
+    fn new(choices: &[(Tick, &str)], declined: &[&str]) -> Self {
+        HostAgency {
+            host_choices: choices.iter().map(|(t, c)| (*t, c.to_string())).collect(),
+            declined: declined.iter().map(|d| d.to_string()).collect(),
+            calls: 0,
+            observed: Vec::new(),
+            outcomes: Vec::new(),
+        }
+    }
 }
 
 impl DecisionCollector for HostAgency {
-    fn collect_decisions(&mut self, _tx_id: &str, tick: Tick, _world: &dyn Provider, _observer: &Observer, _budget: usize) -> Result<Vec<Intent>> {
+    fn collect_decisions(&mut self, tx_id: &str, tick: Tick, _world: &dyn Provider, _observer: &Observer, _budget: usize) -> Result<Vec<Intent>> {
+        self.calls += 1;
         let action = self.host_choices.get(&tick).cloned().unwrap_or_else(|| format!("example:move:{tick}"));
         Ok(vec![Intent {
-            operation_id: format!("op:{tick}:0"),
+            // The id names the transaction: a tick stepped again after a failure is another operation (NEXUS §9).
+            operation_id: format!("op:{}", tx_id.rsplit(':').next().unwrap_or(tx_id)),
             issuer_id: "agency:1".into(),
             actor_ref: Some("actor:1".into()),
             action_type: action,
@@ -190,181 +194,443 @@ impl DecisionCollector for HostAgency {
     }
 
     fn commit_decisions(&mut self, _tx_id: &str) -> Result<()> {
+        self.calls += 1;
         Ok(())
     }
 
     fn abort_decisions(&mut self, _tx_id: &str) -> Result<()> {
+        self.calls += 1;
         Ok(())
     }
 
-    fn observe_events(&mut self, _events: &[Event]) -> Result<()> {
+    fn observe_events(&mut self, events: &[Event]) -> Result<()> {
+        self.calls += 1;
+        self.observed.extend(events.iter().map(|e| e.event_id.clone()));
         Ok(())
     }
 
-    fn apply_outcome(&mut self, _receipt: &Receipt) -> Result<()> {
+    fn apply_outcome(&mut self, receipt: &Receipt) -> Result<()> {
+        self.calls += 1;
+        self.outcomes.push(receipt.operation_id.clone());
         Ok(())
     }
 
-    fn narrative_request(&mut self, _req: &NarrativeRequest) -> Result<InterventionDecision> {
-        if self.accept_narrative {
-            Ok(InterventionDecision::Accept)
-        } else {
+    fn narrative_request(&mut self, req: &NarrativeRequest) -> Result<InterventionDecision> {
+        self.calls += 1;
+        if self.declined.contains(&req.request_id) {
             Ok(InterventionDecision::Refuse { reason: "HOST_DECLINED".into() })
+        } else {
+            Ok(InterventionDecision::Accept)
         }
     }
 }
 
-/// Simple deterministic narrative runner for replay tests.
-struct SimpleNarrative {
-    inputs: Vec<(String, String, Value)>,
+/// The executors' side of a hand-over: the host's own code, counted.
+struct Executors {
+    calls: usize,
 }
 
-impl NarrativeRunner for SimpleNarrative {
-    fn run_epoch(&mut self, world: &dyn Provider, _observer: &Observer, _budget: usize) -> Result<Value> {
-        let tick = world.get_frontier(nexus::journal::WORLD)?.tick;
-        Ok(Value::map([("epoch_tick", tick.into())]))
+impl ActivityHandoff for Executors {
+    fn execution_checkpoint(&self, _actor_id: &str) -> Result<Value> {
+        Ok(Value::map([]))
     }
 
-    fn pending_requests(&self) -> Vec<Value> {
-        vec![Value::map([
-            ("request_id", "req:story:1".into()),
+    fn hand_off(&mut self, req: &HandoffRequest) -> Result<Receipt> {
+        self.calls += 1;
+        let mut r = Receipt::new(&req.operation_id, Status::Completed);
+        r.authority_revision = Some(format!("epoch:{}", req.granted_epoch));
+        Ok(r)
+    }
+}
+
+/// A narrative that opens one request an epoch, asking actor:1 to act, and closes a request when it is told its
+/// result. Every call it receives is counted.
+#[derive(Default)]
+struct StoryNarrative {
+    epochs: i64,
+    open: Vec<Value>,
+    inputs: Vec<(String, String, Value)>,
+    calls: usize,
+}
+
+impl NarrativeRunner for StoryNarrative {
+    fn run_epoch(&mut self, world: &dyn Provider, _observer: &Observer, _budget: usize) -> Result<Value> {
+        self.calls += 1;
+        self.epochs += 1;
+        self.open.push(Value::map([
+            ("request_id", format!("req:story:{}", self.epochs).into()),
             ("target_adapter", "world".into()),
             ("graph_id", "graph:1".into()),
             ("actor_id", "actor:1".into()),
             ("action_type", "example:react".into()),
             ("parameters", Value::map([("tone", "calm".into())])),
-        ])]
+        ]));
+        Ok(Value::map([("epoch", self.epochs.into()), ("epoch_tick", world.get_frontier(nexus::journal::WORLD)?.tick.into())]))
+    }
+
+    fn pending_requests(&self) -> Vec<Value> {
+        self.open.clone()
     }
 
     fn submit_narrative_input(&mut self, op_id: &str, input_type: &str, payload: Value) -> Result<Receipt> {
+        self.calls += 1;
+        let answered = payload.get("request_id").cloned();
+        self.open.retain(|r| r.get("request_id") != answered.as_ref());
         self.inputs.push((op_id.into(), input_type.into(), payload));
         Ok(Receipt::new(op_id, Status::Completed))
     }
 }
 
-#[test]
-fn i18_a_recorded_composition_replays_to_the_same_hashes_with_simulated_host_results() {
-    // NEXUS §19, I-18, NX-03: record accepted inputs, host decisions, receipts, events, narrative requests and
-    // inputs; serialize Recording to Value and back; replay against a fresh world with ReplayCollector and verify
-    // every tick matches its recorded component state hashes.
-    let slots = Slots {
-        clock: "host:clock".into(),
-        world: Some("world:1".into()),
-        agency: Some("agency:1".into()),
-        narrative: Some("narrative:1".into()),
-        ..Slots::default()
-    };
-    let obs = Observer::unrestricted("coord");
+fn slots() -> Slots {
+    Slots { clock: "host:clock".into(), world: Some("world:1".into()), agency: Some("agency:1".into()), narrative: Some("narrative:1".into()), host: Some("host:1".into()), ..Slots::default() }
+}
 
-    let mut world = BranchableWorld::new("world:1");
-    let mut comp = Composition::new("sess:rec", &slots, &[&world]).unwrap();
-    let agency = HostAgency {
-        host_choices: BTreeMap::from([(1, "example:host_choice_a".into()), (2, "example:host_choice_b".into())]),
-        accept_narrative: true,
-    };
-    let mut recorded_agency = RecordedCollector::new(agency);
-    let mut narrative = SimpleNarrative { inputs: Vec::new() };
-    let mut recording = Recording::new("sess:rec");
+fn versions() -> BTreeMap<String, String> {
+    BTreeMap::from([("world:1".to_string(), "content:world:7".to_string())])
+}
 
-    for tick in 1..=3 {
-        comp.step_tick_recorded(&mut world, Some(&mut recorded_agency), Some(&mut narrative), &obs, tick, 100, &mut recording).unwrap();
+fn host_intent(id: &str, action: &str) -> Intent {
+    Intent {
+        operation_id: id.into(),
+        issuer_id: "host:1".into(),
+        actor_ref: None,
+        action_type: action.into(),
+        schema_version: 1,
+        effective_tick: None,
+        expected_revisions: BTreeMap::new(),
+        execution_epoch: None,
+        parameters: Value::map([("x", 3.into())]),
     }
-    recording.decisions = recorded_agency.into_decisions();
+}
 
-    // Round-trip Recording through Value (NEXUS §19: canonical data).
-    let val = recording.to_value();
-    let restored = Recording::from_value(&val).unwrap();
-    assert_eq!(recording, restored);
-    assert_eq!(restored.ticks.len(), 3);
-    assert!(!restored.decisions.is_empty());
+/// What a recorded run left behind: the world, the record, the report of every tick that committed, and how often
+/// the live agency, narrative and executors were called.
+struct Run {
+    world: BranchableWorld,
+    start: BranchableWorld,
+    record: RunRecord,
+    reports: Vec<TickReport>,
+    narrative_inputs: Vec<(String, String, Value)>,
+    coordinator_hash: String,
+    calls: (usize, usize, usize),
+}
 
-    // Replay into a fresh world using ReplayCollector (no HostAgency needed — simulated host results come from recording).
-    let mut replay_world = BranchableWorld::new("world:1");
-    let mut replay_narrative = SimpleNarrative { inputs: Vec::new() };
-    let reports = Composition::replay(&restored, &slots, &mut replay_world, Some(&mut replay_narrative))
-        .unwrap()
-        .expect("replay must match all recorded component hashes");
-    assert_eq!(reports.len(), 3);
-    assert_eq!(replay_world.state_hash(), world.state_hash());
-    assert_eq!(replay_narrative.inputs, narrative.inputs);
+/// A run of eight ticks with everything a host does to one: its own clock stepping the composition, intervals for
+/// the agency and the narrative, a host intent between ticks, a tick the world fails once, the agency's scope
+/// suspended for a tick and resumed, a wake, a hand-over, something shown to the audience, a declined request, and
+/// one tick on a smaller budget.
+fn recorded_run() -> Run {
+    let obs = Observer::unrestricted("coord");
+    let mut world = BranchableWorld::new("world:1");
+    world.fail_once_at.insert(3);
+    let start = world.branch();
+    let mut comp = Composition::new("sess:run", &slots(), &[&world]).unwrap();
+    comp.coordinator.register_clock("host:clock");
+    comp.set_schedule(ScheduledPart::Agency, PartSchedule::every(2).unwrap());
+    comp.set_schedule(ScheduledPart::Narrative, PartSchedule::every(3).unwrap());
+    let mut agency = HostAgency::new(&[(2, "example:host_choice_a"), (6, "example:host_choice_b")], &["req:story:2"]);
+    let mut narrative = StoryNarrative::default();
+    let mut executors = Executors { calls: 0 };
+    let mut record = comp.begin_run(&world, versions(), Value::map([("seed", 20240601.into())])).unwrap();
+    let mut reports = Vec::new();
+
+    let received = comp.submit_recorded("host:1", family::POSITION, None, &mut world, &host_intent("host:cmd:1", "example:host_move"), &mut record).unwrap();
+    assert_eq!(received.status, Status::Completed);
+    // A host that names itself the writer of what it does not own is refused, and the refusal is in the record too.
+    let refused = comp.submit_recorded("host:1", family::FACTS, None, &mut world, &host_intent("host:cmd:2", "example:host_fact"), &mut record).unwrap_err();
+    assert_eq!(refused.code, ErrorCode::NotAuthorised);
+
+    for tick in 1..=8 {
+        match tick {
+            4 => comp.coordinator.suspend_scope("agency:1"),
+            5 => {
+                comp.coordinator.resume_scope("agency:1");
+                comp.wake(ScheduledPart::Agency, "caught up");
+            }
+            6 => {
+                let handed = comp
+                    .hand_off_recorded(
+                        &mut executors,
+                        HandoffRequest {
+                            actor_id: "actor:1".into(),
+                            operation_id: "host:claim:1".into(),
+                            from_executor: "executor:default".into(),
+                            to_executor: "host:view".into(),
+                            revoked_epoch: 1,
+                            granted_epoch: 2,
+                            checkpoint_version: 1,
+                            checkpoint: Value::map([("progress", 4.into())]),
+                            resource_claims: vec!["claim:1".into()],
+                        },
+                        &mut record,
+                    )
+                    .unwrap();
+                assert_eq!(handed.status, Status::Completed);
+                let shown = Presentation {
+                    tick: 5,
+                    event_type: "example:line_shown".into(),
+                    payload: Value::map([("text", "The bell rings.".into())]),
+                    subject_ids: vec!["audience:1".into()],
+                    correlation_id: Some("host:claim:1".into()),
+                    cause_event_ids: Vec::new(),
+                    visibility: nexus::provider::PUBLIC_POLICY.into(),
+                };
+                comp.present_recorded("host:1", shown, &mut record).unwrap();
+            }
+            _ => {}
+        }
+        let budget = if tick == 7 { 50 } else { 100 };
+        let stepped = comp.step_tick_recorded(Some("host:clock"), &mut world, Some(&mut agency), Some(&mut narrative), &obs, tick, budget, &mut record);
+        if tick == 3 {
+            // The world fails its first advance to tick 3: the failed tick is in the record, and it is stepped again.
+            assert_eq!(stepped.unwrap_err().code, ErrorCode::ProviderUnavailable);
+            reports.push(comp.step_tick_recorded(Some("host:clock"), &mut world, Some(&mut agency), Some(&mut narrative), &obs, tick, budget, &mut record).unwrap());
+        } else {
+            reports.push(stepped.unwrap());
+        }
+    }
+    let coordinator_hash = comp.checkpoint().get("state_hash").and_then(Value::as_str).unwrap().to_string();
+    Run { world, start, record, reports, narrative_inputs: narrative.inputs, coordinator_hash, calls: (agency.calls, narrative.calls, executors.calls) }
+}
+
+fn steps(record: &RunRecord) -> Vec<&nexus::record::RecordedStep> {
+    record.entries.iter().filter_map(|e| if let RunEntry::Step(s) = e { Some(s) } else { None }).collect()
 }
 
 #[test]
-fn i18_the_first_divergence_of_a_replay_is_reported() {
-    // NEXUS §19, I-18: when a replay diverges at tick 2, Composition::replay stops and returns a DivergenceReport
-    // naming the tick, component, expected hash, actual hash, and first differing event or receipt.
-    let slots = Slots {
-        clock: "host:clock".into(),
-        world: Some("world:1".into()),
-        agency: Some("agency:1".into()),
-        narrative: None,
-        ..Slots::default()
-    };
-    let obs = Observer::unrestricted("coord");
+fn i18_a_run_record_holds_every_nondeterministic_input_and_replays_with_no_live_dispatch() {
+    // NEXUS §19: "Record accepted inputs, provider observations, external outcomes, content versions, random state,
+    // work budgets, and scheduling order. Use canonical per-engine hashes and a composite manifest hash. Replay with
+    // live dispatch disabled." "Supply simulated or recorded host results." I-18: "Restore and replay: Hashes and
+    // subsequent outputs match." BA-CAR-001 NX-03.T1.
+    let run = recorded_run();
+    let record = &run.record;
 
-    let mut world = BranchableWorld::new("world:1");
-    let mut comp = Composition::new("sess:div", &slots, &[&world]).unwrap();
-    let mut recorded_agency = RecordedCollector::new(HostAgency { host_choices: BTreeMap::new(), accept_narrative: false });
-    let mut recording = Recording::new("sess:div");
+    // The record is data: it survives canonical JSON, byte for byte.
+    let text = nexus::json::encode(&record.to_value());
+    let restored = RunRecord::from_value(&nexus::json::parse(&text).unwrap()).unwrap();
+    assert_eq!(&restored, record);
+    assert_eq!(restored.hash(), record.hash());
 
-    for tick in 1..=3 {
-        comp.step_tick_recorded(&mut world, Some(&mut recorded_agency), None, &obs, tick, 100, &mut recording).unwrap();
+    // What it holds, item by item.
+    // Accepted inputs: the host's intent (and the one refused), the hand-over, what was shown, in order between the steps.
+    let calls: Vec<String> = record.entries.iter().map(|e| match e { RunEntry::Input(i) => i.call.clone(), RunEntry::Step(s) => format!("step:{}", s.target_tick) }).collect();
+    assert_eq!(
+        calls,
+        vec!["submit", "submit", "step:1", "step:2", "step:3", "step:3", "step:4", "step:5", "hand_off", "presentation", "step:6", "step:7", "step:8"]
+    );
+    let RunEntry::Input(first) = &record.entries[0] else { panic!() };
+    assert_eq!(first.args.get("intent").and_then(|i| i.get("operation_id")).and_then(Value::as_str), Some("host:cmd:1"));
+    assert_eq!(first.result.get("ok").and_then(|r| r.get("status")).and_then(Value::as_str), Some("completed"));
+    let RunEntry::Input(second) = &record.entries[1] else { panic!() };
+    assert_eq!(second.result.get("error").and_then(|e| e.get("code")).and_then(Value::as_str), Some("NOT_AUTHORISED"));
+    // The intents the agency submitted, with their payload hashes; provider observations (the world events delivered,
+    // by id, and the frontier); external outcomes (the world's receipts).
+    assert_eq!(record.recording.ticks.len(), 8, "one tick record for every tick that committed");
+    let t2 = &record.recording.ticks[1];
+    assert_eq!((t2.target_tick, t2.submitted_intents.len(), t2.submitted_intents[0].action_type.as_str()), (2, 1, "example:host_choice_a"));
+    assert_eq!(t2.submitted_receipts[0].status, Status::Completed);
+    assert_eq!(t2.delivered_event_ids, run.reports[1].world_events.iter().map(|e| e.event_id.clone()).collect::<Vec<_>>());
+    assert!(!t2.delivered_event_ids.is_empty());
+    assert_eq!(t2.world_frontier, run.reports[1].world_frontier);
+    // Content versions, and who the components were.
+    assert_eq!(record.recording.content_versions.get("world:1").map(String::as_str), Some("content:world:7"));
+    assert!(record.recording.content_versions.contains_key("sess:run"), "the coordinator's own: {:?}", record.recording.content_versions);
+    assert_eq!(record.components.keys().map(String::as_str).collect::<Vec<_>>(), vec!["sess:run", "world:1"]);
+    assert_eq!((record.components["world:1"].engine_type.as_str(), record.components["world:1"].engine_version.as_str()), ("branchable_world", "0.1.0"));
+    assert_eq!(record.components["sess:run"].engine_type, "nexus:coordinator");
+    // Random state.
+    assert_eq!(record.random_state, Value::map([("seed", 20240601.into())]));
+    // Work budgets, the observer and who called for each step.
+    let steps = steps(record);
+    assert_eq!(steps.iter().map(|s| s.budget).collect::<Vec<_>>(), vec![100, 100, 100, 100, 100, 100, 100, 50, 100]);
+    assert!(steps.iter().all(|s| s.caller.as_deref() == Some("host:clock") && s.observer == Observer::unrestricted("coord")));
+    // Scheduling order: what decided who took part in each step (the clock's owner, the intervals, the wakes owed,
+    // the scopes suspended, the limits, the authority map), and who did.
+    let sched = &steps[0].scheduling;
+    assert_eq!(sched.get("clock_owner").and_then(Value::as_str), Some("host:clock"));
+    assert_eq!(sched.get("schedules").and_then(|s| s.get("agency")).and_then(|a| a.get("every_n_ticks")).and_then(Value::as_int), Some(2));
+    assert_eq!(sched.get("schedules").and_then(|s| s.get("narrative")).and_then(|a| a.get("every_n_ticks")).and_then(Value::as_int), Some(3));
+    assert!(sched.get("limits").and_then(|l| l.get("max_in_flight")).and_then(Value::as_int).is_some());
+    assert!(sched.get("ownership").is_some());
+    assert_eq!(steps[4].scheduling.get("suspended_scopes"), Some(&Value::List(vec!["agency:1".into()])), "tick 4 was stepped with the agency suspended");
+    assert_eq!(steps[5].scheduling.get("wakes").and_then(|w| w.get("agency")), Some(&Value::List(vec!["caught up".into()])), "tick 5 was stepped with a wake owed");
+    let took_part: Vec<(Tick, Option<(bool, bool)>)> = steps
+        .iter()
+        .map(|s| (s.target_tick, if let StepOutcome::Committed { agency_ran, narrative_ran, .. } = &s.outcome { Some((*agency_ran, *narrative_ran)) } else { None }))
+        .collect();
+    assert_eq!(
+        took_part,
+        vec![
+            (1, Some((false, false))),
+            (2, Some((true, false))),
+            (3, None),
+            (3, Some((false, true))),
+            (4, Some((false, false))),
+            (5, Some((true, false))),
+            (6, Some((true, true))),
+            (7, Some((false, false))),
+            (8, Some((true, false))),
+        ]
+    );
+    // The failed tick: its code, and the hashes it left.
+    let StepOutcome::Failed { code, .. } = &steps[2].outcome else { panic!("the first step to tick 3 failed") };
+    assert_eq!(*code, ErrorCode::ProviderUnavailable);
+    // Canonical per-component hashes and a composite hash, after every step.
+    for s in &steps {
+        assert_eq!(s.component_hashes.keys().map(String::as_str).collect::<Vec<_>>(), vec!["coordinator", "world"]);
+        let composite = nexus::json::hash(&Value::Map(s.component_hashes.iter().map(|(k, v)| (k.clone(), v.as_str().into())).collect()));
+        assert_eq!(s.composite_hash, composite);
     }
-    recording.decisions = recorded_agency.into_decisions();
+    assert_eq!(steps.last().unwrap().component_hashes["world"], run.world.state_hash());
+    assert_eq!(steps.last().unwrap().component_hashes["coordinator"], run.coordinator_hash);
+    // Host answers: every call the agency answered, in order, each under the hash of what it was asked or told; and
+    // the narrative's.
+    let agency_calls: BTreeSet<&str> = record.recording.decisions.iter().map(|d| d.call.as_str()).collect();
+    assert_eq!(agency_calls, BTreeSet::from(["apply_outcome", "collect_decisions", "commit_decisions", "narrative_request", "observe_events"]));
+    assert_eq!(record.recording.decisions.len(), run.calls.0, "every call the live agency received is in the record");
+    let declined = record.recording.decisions.iter().filter(|d| matches!(&d.answer, RecordedAnswer::NarrativeRequest(InterventionDecision::Refuse { reason }) if reason == "HOST_DECLINED")).count();
+    assert_eq!(declined, 1);
+    let narrative_calls: BTreeSet<&str> = record.narrative_answers.iter().map(|d| d.call.as_str()).collect();
+    assert_eq!(narrative_calls, BTreeSet::from(["pending_requests", "run_epoch", "submit_narrative_input"]));
 
-    // Inject a divergence at tick 2 in the replay world.
-    let mut replay_world = BranchableWorld::new("world:1");
-    replay_world.diverge_on_tick = Some(2);
-    let divergence: DivergenceReport = Composition::replay(&recording, &slots, &mut replay_world, None)
+    // Replay from the record alone: a branch of the world as it was at the start, and nothing else. The agency's,
+    // the narrative's and the executors' answers are the recorded ones: none of them is given to the replay.
+    let source = run.start.clone();
+    let mut branch = source.branch();
+    let reports = Composition::replay(&restored, &slots(), &mut branch, None, &versions(), &Value::map([("seed", 20240601.into())]))
         .unwrap()
-        .expect_err("replay must report the first divergence");
-    assert_eq!(divergence.tick, 2);
-    assert_eq!(divergence.component, "world");
-    assert_ne!(divergence.expected, divergence.actual);
-    assert_eq!(divergence.first_differing_event.as_deref(), Some("world:1:ev:diverge:3"));
+        .unwrap_or_else(|d| panic!("the replay matches the record: {d:?}"));
+    assert_eq!(reports, run.reports, "every tick's report is the original's: decisions, receipts, events, the narrative's epoch and its requests");
+    assert_eq!(branch.state_hash(), run.world.state_hash());
+    assert_eq!(branch, run.world);
+    assert_eq!(source, run.start, "the world the branch was taken from is untouched (I-19)");
+    assert_eq!(source.tick, 0);
 
-    // Also verify ReplayCollector reports a mismatch when asked a different request hash.
-    let mut bad_collector = ReplayCollector::from_recording(&recording);
-    let err = bad_collector.collect_decisions("tx:bad", 99, &replay_world, &obs, 100).unwrap_err();
+    // A narrative that can be branched is run again instead of simulated, and is told what the original was told.
+    let mut branch = run.start.branch();
+    let mut narrative_branch = StoryNarrative::default();
+    let reports = Composition::replay(&restored, &slots(), &mut branch, Some(&mut narrative_branch), &versions(), &record.random_state).unwrap().unwrap();
+    assert_eq!(reports, run.reports);
+    assert_eq!(narrative_branch.inputs, run.narrative_inputs);
+    assert_eq!(narrative_branch.calls, run.calls.1, "it was asked and told as often as the original");
+    assert_eq!(record.narrative_answers.iter().filter(|d| d.call != "pending_requests").count(), run.calls.1, "every call the live narrative received is in the record");
+    assert_eq!(run.calls.2, 1, "the executors were asked once, in the run");
+}
+
+fn replay(record: &RunRecord, world: &mut BranchableWorld) -> Result<std::result::Result<Vec<TickReport>, Divergence>> {
+    Composition::replay(record, &slots(), world, None, &versions(), &record.random_state)
+}
+
+#[test]
+fn i18_the_first_divergence_of_a_replay_names_the_component_the_frontier_the_event_and_the_input() {
+    // NEXUS §19: "Report the first divergent component, frontier, event, and input." "Do not reuse a result for a
+    // different request or binding." I-22: an incompatible version is rejected.
+    let run = recorded_run();
+    let record = &run.record;
+
+    // The world commits an event at tick 5 that the original did not.
+    let mut world = run.start.branch();
+    world.diverge_on_tick = Some(5);
+    let d = replay(record, &mut world).unwrap().expect_err("the replay diverges");
+    assert_eq!((d.report.tick, d.report.component.as_str()), (5, "world"));
+    assert_ne!(d.report.expected, d.report.actual);
+    assert_eq!(d.report.first_differing_event.as_deref(), Some("world:1:ev:4"), "the first event of the two journals that differs");
+    let (expected, actual) = (d.expected_frontier.clone().unwrap(), d.actual_frontier.clone().unwrap());
+    assert_eq!((expected.tick, actual.tick), (5, 5));
+    assert_eq!(actual.cursor, expected.cursor + 1, "the frontier the replay reached, beside the recorded one");
+    assert_eq!(d.input.as_deref(), Some("step_tick 5"));
+    assert_eq!(d.entry, Some(7), "the entry of the record it happened at");
+    // The report is data.
+    assert_eq!(Divergence::from_value(&d.to_value()).unwrap(), d);
+
+    // A host answer that is not the recorded one (the record tampered with): the intent submitted at tick 2 differs.
+    let mut tampered = record.clone();
+    let collect = tampered.recording.decisions.iter_mut().find(|d| d.call == "collect_decisions").unwrap();
+    let RecordedAnswer::CollectDecisions(intents) = &mut collect.answer else { panic!() };
+    intents[0].action_type = "example:forged".into();
+    let d = replay(&tampered, &mut run.start.branch()).unwrap().expect_err("a forged answer diverges");
+    assert_eq!((d.report.tick, d.report.component.as_str(), d.input.as_deref()), (2, "agency", Some("collect_decisions")));
+    assert_eq!(d.report.first_differing_receipt.as_deref(), Some("op:2"), "the operation whose intent is not the recorded one");
+
+    // An answer is never given to a request it was not recorded for: with one answer missing, the next call finds
+    // another call's answer and the replay stops there.
+    let mut short = record.clone();
+    let at = short.recording.decisions.iter().position(|d| d.call == "observe_events").unwrap();
+    let removed = short.recording.decisions.remove(at);
+    let d = replay(&short, &mut run.start.branch()).unwrap().expect_err("an answer for another request is not reused");
+    assert_eq!((d.report.component.as_str(), d.input.as_deref()), ("agency", Some("observe_events")));
+    assert_eq!(d.report.expected, short.recording.decisions[at].request_hash);
+    assert_eq!(d.report.actual, removed.request_hash, "what the replay asked is what the original was asked");
+    let mut collector = ReplayCollector::from_recording(&record.recording);
+    let err = collector.collect_decisions("sess:run:tx:99", 99, &run.world, &Observer::unrestricted("coord"), 100).unwrap_err();
     assert_eq!(err.code, ErrorCode::PreconditionFailed);
+    assert!(collector.last_mismatch().is_some());
+
+    // A recorded host input the world now answers otherwise.
+    let mut world = run.start.branch();
+    world.receipts.insert("host:cmd:1".into(), Receipt::new("host:cmd:1", Status::Rejected));
+    let d = replay(record, &mut world).unwrap().expect_err("the host's intent is answered otherwise");
+    assert_eq!((d.report.tick, d.report.component.as_str(), d.input.as_deref(), d.entry), (0, "world", Some("submit host:cmd:1"), Some(0)));
+
+    // The state the replay starts from is compared before anything is stepped: the world's, and the random state.
+    let mut advanced = run.start.branch();
+    advanced.advance_to(1, 100).unwrap();
+    let d = replay(record, &mut advanced).unwrap().expect_err("another starting state");
+    assert_eq!((d.report.tick, d.report.component.as_str(), d.entry), (0, "world", None));
+    assert_eq!((d.expected_frontier.as_ref().map(|f| f.tick), d.actual_frontier.as_ref().map(|f| f.tick)), (Some(0), Some(1)));
+    let d = Composition::replay(record, &slots(), &mut run.start.branch(), None, &versions(), &Value::map([("seed", 7.into())])).unwrap().expect_err("another random state");
+    assert_eq!((d.report.component.as_str(), d.input.as_deref()), ("random_state", Some("random_state")));
+
+    // Versions are compared on load: another engine version, another content version, another configuration, and a
+    // record of another format are refused before anything runs.
+    let mut newer = run.start.branch();
+    newer.version = "0.2.0".into();
+    assert_eq!(replay(record, &mut newer).unwrap_err().code, ErrorCode::IncompatibleVersion);
+    assert_eq!(newer, { let mut w = run.start.branch(); w.version = "0.2.0".into(); w }, "nothing ran");
+    let other_content = BTreeMap::from([("world:1".to_string(), "content:world:8".to_string())]);
+    assert_eq!(Composition::replay(record, &slots(), &mut run.start.branch(), None, &other_content, &record.random_state).unwrap_err().code, ErrorCode::IncompatibleVersion);
+    assert_eq!(Composition::replay(record, &slots(), &mut run.start.branch(), None, &BTreeMap::new(), &record.random_state).unwrap_err().code, ErrorCode::IncompatibleVersion);
+    let other_slots = Slots { host: None, ..slots() };
+    assert_eq!(Composition::replay(record, &other_slots, &mut run.start.branch(), None, &versions(), &record.random_state).unwrap_err().code, ErrorCode::IncompatibleVersion);
+    let mut other_coordinator = record.clone();
+    other_coordinator.components.get_mut("sess:run").unwrap().engine_version = "0.0.0-other".into();
+    assert_eq!(replay(&other_coordinator, &mut run.start.branch()).unwrap_err().code, ErrorCode::IncompatibleVersion);
+    let mut other_format = record.to_value();
+    if let Value::Map(m) = &mut other_format {
+        m.insert("format".into(), "something.else".into());
+    }
+    assert_eq!(RunRecord::from_value(&other_format).unwrap_err().code, ErrorCode::InvalidSchema);
+
+    // And the record itself, replayed untouched, still matches after all of that.
+    assert!(replay(record, &mut run.start.branch()).unwrap().is_ok());
 }
 
 #[test]
-fn i18_a_replay_into_a_branch_leaves_the_source_unchanged() {
-    // NEXUS §19, I-18, I-19: replaying a recording into a cloned branch of a world advances the branch to the
-    // recorded hashes and leaves the source world completely unchanged.
-    let slots = Slots {
-        clock: "host:clock".into(),
-        world: Some("world:1".into()),
-        agency: Some("agency:1".into()),
-        narrative: None,
-        ..Slots::default()
-    };
+fn i18_a_recording_begun_in_the_middle_of_a_run_replays_from_where_it_began() {
+    // NEXUS §18, §19; BA-CAR-001 NX-03.T2: a record need not start at tick 0. It starts from the coordinator's
+    // checkpoint and the world's state at that moment, and a replay restores the one and is given a branch of the
+    // other.
     let obs = Observer::unrestricted("coord");
-
-    let source_world = BranchableWorld::new("world:1");
-    let source_hash_before = source_world.state_hash();
-
-    // Record a run on a branch.
-    let mut run_branch = source_world.branch();
-    let mut comp = Composition::new("sess:br", &slots, &[&run_branch]).unwrap();
-    let mut recorded_agency = RecordedCollector::new(HostAgency { host_choices: BTreeMap::new(), accept_narrative: false });
-    let mut recording = Recording::new("sess:br");
-    for tick in 1..=2 {
-        comp.step_tick_recorded(&mut run_branch, Some(&mut recorded_agency), None, &obs, tick, 100, &mut recording).unwrap();
+    let mut world = BranchableWorld::new("world:1");
+    let mut comp = Composition::new("sess:mid", &slots(), &[&world]).unwrap();
+    let mut agency = HostAgency::new(&[], &[]);
+    let mut narrative = StoryNarrative::default();
+    for tick in 1..=3 {
+        comp.step_tick(&mut world, Some(&mut agency), Some(&mut narrative), &obs, tick, 100).unwrap();
     }
-    recording.decisions = recorded_agency.into_decisions();
-
-    // Replay into a second isolated branch cloned from source_world.
-    let mut replay_branch = source_world.branch();
-    let reports = Composition::replay(&recording, &slots, &mut replay_branch, None)
-        .unwrap()
-        .expect("branch replay must match recorded hashes");
-    assert_eq!(reports.len(), 2);
-    assert_eq!(replay_branch.state_hash(), run_branch.state_hash());
-
-    // Source world is untouched.
-    assert_eq!(source_world.state_hash(), source_hash_before);
-    assert_eq!(source_world.tick, 0);
-    assert!(source_world.events.is_empty());
+    let at_start = world.branch();
+    let mut record = comp.begin_run(&world, versions(), Value::Null).unwrap();
+    assert_eq!((record.start.world_frontier.tick, record.start.world_hash.as_str()), (3, at_start.state_hash().as_str()));
+    let mut reports = Vec::new();
+    for tick in 4..=6 {
+        reports.push(comp.step_tick_recorded(None, &mut world, Some(&mut agency), Some(&mut narrative), &obs, tick, 100, &mut record).unwrap());
+    }
+    let mut branch = at_start.branch();
+    let replayed = Composition::replay(&record, &slots(), &mut branch, None, &versions(), &Value::Null).unwrap().unwrap();
+    assert_eq!(replayed, reports);
+    assert_eq!(branch, world);
+    // From the world's beginning instead, the replay does not start.
+    let d = Composition::replay(&record, &slots(), &mut BranchableWorld::new("world:1"), None, &versions(), &Value::Null).unwrap().expect_err("not where the record began");
+    assert_eq!((d.report.tick, d.report.component.as_str()), (3, "world"));
 }

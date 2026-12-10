@@ -69,7 +69,7 @@ pub enum ClockMode {
     Observed,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ServiceDescriptor {
     pub instance_id: String,
     pub engine_type: String,
@@ -317,6 +317,11 @@ impl Journal {
     /// The journal `scope` ([`journal`]) of the authority `source`, keeping every event until a retention is set.
     pub fn new(source: &str, scope: &str) -> Self {
         Journal { source: source.into(), scope: scope.into(), head: 0, tick: 0, events: Default::default(), retention: usize::MAX }
+    }
+
+    /// How many events the journal keeps at most ([`set_retention`](Self::set_retention)).
+    pub fn retention(&self) -> usize {
+        self.retention
     }
 
     /// Keeps at most the last `events` events from now on. At least one is kept.
