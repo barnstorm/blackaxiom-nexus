@@ -2571,3 +2571,25 @@ fn i12_a_request_outstanding_at_the_world_is_not_routed_again_while_the_narrativ
     assert_eq!(narrative.results[0].1.get("status").and_then(Value::as_str), Some("completed"));
     assert!(narrative.open.is_empty() && outstanding(&comp).is_empty());
 }
+
+#[test]
+fn a_wake_owed_to_a_tick_that_fails_is_still_owed_at_the_next() {
+    // NX-02.T2: "A change that requires an earlier evaluation wakes the affected component according to the policy."
+    // I-08: a tick that fails before the world commits leaves nothing of itself. A wake is spent by the tick that
+    // commits it: the agency woken for a tick the world fails runs again when that tick is stepped again, and its
+    // decisions commit then; after that, its interval governs.
+    let obs = Observer::unrestricted("coord");
+    let mut world = ExternalWorld::new("ext:world");
+    world.fail_on_tick = Some(1);
+    let mut comp = Composition::new("sess:wf", &full_slots(), &[&world]).unwrap();
+    comp.set_schedule(nexus::ScheduledPart::Agency, nexus::PartSchedule::every(5).unwrap());
+    let mut agency = MockAgency::new();
+    comp.wake(nexus::ScheduledPart::Agency, "threat");
+    comp.step_tick(&mut world, Some(&mut agency), None, &obs, 1, 100).unwrap_err();
+    assert_eq!(agency.aborted, vec!["sess:wf:tx:1".to_string()], "the woken agency ran, and its decisions were discarded with the tick");
+    world.fail_on_tick = None;
+    comp.step_tick(&mut world, Some(&mut agency), None, &obs, 1, 100).unwrap();
+    assert_eq!(agency.committed, vec!["seen_0_at_1".to_string()], "the wake was still owed: the agency runs at the tick stepped again");
+    comp.step_tick(&mut world, Some(&mut agency), None, &obs, 2, 100).unwrap();
+    assert_eq!(agency.committed.len(), 1, "spent once committed: at tick 2 its interval governs");
+}
