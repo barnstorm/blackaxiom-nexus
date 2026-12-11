@@ -347,7 +347,7 @@ animus `0d230fa`, omen `f3b1f19`, oracle `ff06cc4`, scribe `3952a64`, host `7159
   section 31 (SC-03); the history inspector (SC-04); forms for every EDICT, ANIMUS and OMEN definition and Addendum 01's
   general-purpose state (SC-01). **Settlement** holds the cross-engine proofs of OR-04, ED-03, AN-01, AN-07 and OM-04.
 
-**Still open after BA-CAR-001** (12 of 41 records; each record names its findings and what closes it):
+**Still open after BA-CAR-001** (13 of 41 records, OM-04 among them on the regression below; each record names its findings and what closes it):
 
 - Approval only, no code: the budgets in `BUDGETS.md` for ED-01.T1, ED-02.T4, ED-04.T3, OM-03.T3 and SYS-09 (GEN-08:
   all are measured and met, none is approved, two were set after implementation), and SCRIBE specification section 31
@@ -361,15 +361,18 @@ animus `0d230fa`, omen `f3b1f19`, oracle `ff06cc4`, scribe `3952a64`, host `7159
   scheduling from the record instead of checking it, and the host keeps a second recorder beside NEXUS's (NX-03, SYS-08;
   a departure from rules 2 and 3, below).
 - A regression found by the final run (`baseline/run_runs.sh`, 2026-12-10): 12 of Corvasse's 52 proof runs fail (40 pass;
-  149 of 168 expectations), all of them the weekly gallows: no `corvasse:hanged` event is committed. The narrative's weekly
-  request (`corvasse:hang_stranger`, naming the Commission's individual as `actor_id`) is never completed, and the
-  Commission actor's own `action:hang` is answered `PRECONDITION_FAILED`; a host-submitted `corvasse:hang` still
-  commits. The package and the bundle content are unchanged, so the change is at run time. The likeliest place is host
-  `0383f75` with nexus `75a5b74` (the actors' world entities registered as identities, and a host decision point no
-  longer holding the actors' decisions), which changes how B6 classes a request naming that individual (NEXUS 14); not
-  bisected. The game copy's `arcs_live_test` fails the same way ("the hanging is remembered"); its other six tests pass,
-  and Corvasse parity over 20 seeds is unchanged (PARITY OK, 54 against 45). Every test suite passes; alife's 7 runs and
-  35 expectations pass.
+  149 of 168 expectations), all of them the weekly gallows: no `corvasse:hanged` event is committed. The game copy's
+  `arcs_live_test` fails the same way; its other six tests pass, Corvasse parity over 20 seeds is unchanged (PARITY OK, 54
+  against 45), and every test suite passes. Bisected over the 301 commits since phase 13b
+  (`baseline/bisect-car001-gallows/`): the first bad commit is omen `dd0c9d9` (OM-04.T2), which puts a pending request's
+  `actor_id` at the top level. NEXUS B6 then classes Corvasse's weekly `corvasse:hang_stranger`, which names
+  `individual:jessen`, as a NEXUS 14 motivation request and asks the agency's decision authority; ANIMUS refuses it
+  (`NO_DECISION_HANDLER` with no decision point, as in `scribe run`), and nothing reaches the world. Before it, the request
+  went to the world as an opportunity. The behaviour is NEXUS 14's; what is missing is a way to say it in content and a
+  warning when content cannot run as written: `scribe validate` passes the request, no migration note exists (GEN-06), and
+  nothing outside NEXUS's own `ownership` can register a graph as an actor's execution authority (NEXUS 14: "Direct
+  execution requires assigned authority and an executor"), so the direct-execution class cannot be authored or set by a
+  host. OM-04 is open on it in the closure records.
 
 **Specified and not built.**
 
