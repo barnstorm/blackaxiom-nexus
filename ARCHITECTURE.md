@@ -347,22 +347,36 @@ animus `0d230fa`, omen `f3b1f19`, oracle `ff06cc4`, scribe `3952a64`, host `7159
   section 31 (SC-03); the history inspector (SC-04); forms for every EDICT, ANIMUS and OMEN definition and Addendum 01's
   general-purpose state (SC-01). **Settlement** holds the cross-engine proofs of OR-04, ED-03, AN-01, AN-07 and OM-04.
 
-**Still open after BA-CAR-001** (13 of 41 records, OM-04 among them on the regression below; each record names its findings and what closes it):
+**Still open after BA-CAR-001.** The closure records list 13 of 41 records open after verify round 3 (each record names
+its findings and what closes it). Since then (fix round 4, D10 and verify round 5, 2026-12-10):
 
-- Approval only, no code: the budgets in `BUDGETS.md` for ED-01.T1, ED-02.T4, ED-04.T3, OM-03.T3 and SYS-09 (GEN-08:
-  all are measured and met, none is approved, two were set after implementation), and SCRIBE specification section 31
-  (SC-03, class E).
-- Code: a host-submitted actor intent loses its `expected_revisions` in ANIMUS's `Provider::submit` (AN-02.T3);
-  ORACLE's `transfer_lease` cancels the subject's jobs in every scope (OR-02.T3); a historical query whose
-  reconstruction starts at a recorded checkpoint reads a partial journal and can panic, and the invariant interval fails
-  such a reconstruction (ED-04.T1); EDICT's built-in belief and goal actions declare no `authority`, and no committed
-  host test shows a claimed actor's writes reaching the world (NX-01.T2); the host keeps a second recorder beside
-  NEXUS's (NX-03, SYS-08; a departure from rules 2 and 3, below). NEXUS's halves were corrected in fix round 4: the
-  coordinator checkpoint keeps the identities and operation scopes B3 fences by (nexus `03ba5e4`), a wake is spent only
-  by the evaluation it asks for, the narrative's by an epoch that succeeds (nexus `50f589d`), and a host's replay
-  (`replay_begin`, `Replay::step`) compares the scheduling the host gives again with the record's and reports a
-  difference as the first divergence, so the host can rebuild its recorder on it (nexus `768a6da`).
-- A regression found by the final run (`baseline/run_runs.sh`, 2026-12-10): 12 of Corvasse's 52 proof runs fail (40 pass;
+- **Approved (D10, `BA-CAR-001-decisions.md`).** Bill approved the budgets in `BUDGETS.md` for ED-01.T1, ED-02.T4,
+  ED-04.T3, OM-03.T3 and SYS-09 as recorded, on 2026-12-10, with an optimization for later (Taskwarrior task
+  "BA-CAR-001 budgets optimization"); and SCRIBE specification section 31 (SC-03, class E) as written at scribe
+  `5013db6` and later. The approvals came after implementation, and D10 says so. None of these awaits approval now.
+- **Code closed in fix round 4.** Verify round 5 found every animus, oracle, edict and scribe criterion MET, AN-02.T3,
+  OR-02.T3 and ED-04.T1 among them. NX-01.T2's other parts are done: EDICT's commands declare the state families they
+  write, `core:set_belief` and `core:set_beliefs` `agent.beliefs` and `core:set_goal` `agent.goals` (edict `0186fd7`),
+  and a committed host test shows a claimed actor's belief and goal writes reaching the world while its actions stay
+  held for the host, under both routes (host `a92f7b1`, `tests/claim_and_epoch.rs`). The coordinator checkpoint keeps
+  the identities and operation scopes B3 fences by (nexus `03ba5e4`); a wake is spent only by the evaluation it asks
+  for, the narrative's by an epoch that succeeds (nexus `50f589d`); a host's replay compares the scheduling it gives
+  again with the record's and reports a difference as the first divergence (nexus `768a6da`).
+- **The host's recorder is NEXUS's** (host `1b32cd0`, NX-03, SYS-08). `start_recording` begins NEXUS's `RunRecord`
+  (`Composition::begin_run_with`), every host call goes into it with `Composition::input_recorded` and every step with
+  `Composition::step_tick_recorded`; `replay_recording` replays it on the session's own composition with
+  `replay_begin`, `Replay::host_input`, `Replay::step` and `finish`, so every divergence is NEXUS's, by NEXUS's
+  component names. The session keeps beside each step only what is its own: the narrative's hash, the events each
+  journal gained, the world's answers to its commands, what each part was shown, and the answers its chooser, promotion
+  callback and decision providers gave. `compare_recordings` (SC-04.T2's library call) compares two NEXUS records with
+  those observations; NEXUS has no record comparison, so it is not a second copy (whether it moves to NEXUS is the
+  host's open question). The second recorder's own tick records and comparison are gone.
+- **Fixed in this round, awaiting verification.** An execution assignment keyed by an actor's world entity (as content
+  keys it) did not fence the agency's intent naming the actor by its agent id at B3, so the world committed it, and a
+  holder graph's request naming the agent id was put to the decision authority at B6 (verify round 5, NX-01.T2). B3 and
+  B6 now find an authority by any of the actor's names, and two holders under an actor's two names are refused (nexus
+  `fea759b`).
+- **Open: the Corvasse regression** (`baseline/run_runs.sh`, 2026-12-10): 12 of Corvasse's 52 proof runs fail (40 pass;
   149 of 168 expectations), all of them the weekly gallows: no `corvasse:hanged` event is committed. The game copy's
   `arcs_live_test` fails the same way; its other six tests pass, Corvasse parity over 20 seeds is unchanged (PARITY OK, 54
   against 45), and every test suite passes. Bisected over the 301 commits since phase 13b
@@ -370,22 +384,25 @@ animus `0d230fa`, omen `f3b1f19`, oracle `ff06cc4`, scribe `3952a64`, host `7159
   `actor_id` at the top level. NEXUS B6 then classes Corvasse's weekly `corvasse:hang_stranger`, which names
   `individual:jessen`, as a NEXUS 14 motivation request and asks the agency's decision authority; ANIMUS refuses it
   (`NO_DECISION_HANDLER` with no decision point, as in `scribe run`), and nothing reaches the world. Before it, the request
-  went to the world as an opportunity. The behaviour is NEXUS 14's; what is missing is a way to say it in content and a
-  warning when content cannot run as written: `scribe validate` passes the request and no migration note exists (GEN-06).
-  OM-04 is open on it in the closure records. NEXUS's part is in place since fix round 4: the assignment NEXUS 14 asks
-  for ("Direct execution requires assigned authority and an executor") is part of the public contract, as a grant in the
+  went to the world as an opportunity. The behaviour is NEXUS 14's. The assignment NEXUS 14 asks for ("Direct execution
+  requires assigned authority and an executor") is part of the public contract since fix round 4, as a grant in the
   one authority map (NEXUS 7: ownership "of each mutable field family and operation type"): execution authority over an
-  operation type, for an actor or for any, held by a graph. A host declares it with
+  operation type, for an actor or for any, held by a graph (nexus `f059d0d`). A host declares it with
   `Composition::assign_execution_authority` (and ends it with `release_execution_authority`); content declares it in the
   shared vocabulary, as an `authority_scope` symbol with `authority: "execution"`, `holder` (the graph id its requests
-  carry), `operations` (action symbols) and optionally `actors`, which `Composition::declare_operations` registers. B6
-  sends that graph's request for that operation and actor straight to the world; B3 refuses the agency's own intent of
-  it for that actor; the actor's other actions stay its decision authority's; the grant is in the coordinator's
-  checkpoint. The **migration** for content written before omen `dd0c9d9`: a graph whose world-action request names an
-  actor and must happen whatever the actor decides declares that assignment for its graph id and operation (for
-  Corvasse, `corvasse:hang_stranger` for `individual:jessen`); without it the request is put to the actor's decision
-  authority. Still to do: SCRIBE authors and validates the symbol, and the host passes the vocabulary to
-  `declare_operations` in every profile (the host and SCRIBE lanes).
+  carry), `operations` (action symbols) and optionally `actors` (by agent id or world entity), which
+  `Composition::declare_operations` registers. B6 sends that graph's request for that operation and actor straight to
+  the world; B3 refuses the agency's own intent of it for that actor; the actor's other actions stay its decision
+  authority's; the grant is in the coordinator's checkpoint. The host's `Session::open` declares the export's symbol file
+  with the world's commands (host `bce9b82`), and SCRIBE authors the assignment in the narrative view's progression form,
+  with an Assign button for each uncovered request that names an actor (scribe `0868db0`). The **migration** for content
+  written before omen `dd0c9d9`: a graph whose world-action request names an actor and must happen whatever the actor
+  decides declares that assignment for its graph id and operation (for Corvasse, `corvasse:hang_stranger` for
+  `individual:jessen`); without it the request is put to the actor's decision authority. What still stops the runs
+  (verify round 5, OM-04.T1 and SYS-05): EDICT's `World::describe` registers as action schemas only its built-in
+  commands and `core:emit`, not its content's actions, so B6 refuses a narrative request for a content action
+  (`corvasse:hang_stranger` is one) `UNKNOWN_REFERENCE`; that is EDICT's to fix, with a host test for SYS-05. Then
+  Corvasse's content declares the assignment (D10: the orchestrator, at Bill's request).
 
 **Specified and not built.**
 
@@ -451,10 +468,11 @@ checkpoint and SCRIBE's replay inspector: the closure records say which, and the
   The legacy copy rule was released with link (2026-12-04): the session's promotions put what a new actor starts
   knowing to the world as its beliefs, and nothing is copied into the kernel.
 - Second copies of shared things (rule 2): ORACLE's own message envelope; EDICT's two stores for one relationship;
-  the host library's own recorder (`blackaxiom-host/src/session/recording.rs`: `start_recording`, `replay_recording`,
-  `compare_recordings`) beside NEXUS's record and replay, which it does not call (BA-CAR-001 NX-03 and SYS-08 findings;
-  its own text says so); ANIMUS's older `TradeCoordinator` beside its negotiation ledger (used only by
-  `tests/animus_acceptance.rs`).
+  ANIMUS's older `TradeCoordinator` beside its negotiation ledger (used only by `tests/animus_acceptance.rs`).
+  (Removed on 2026-12-10, host `1b32cd0`: the host library's own recorder beside NEXUS's record and replay. The
+  session's `start_recording` and `replay_recording` are built on NEXUS's `begin_run_with`, `input_recorded`,
+  `step_tick_recorded`, `replay_begin` and `Replay`; beside them it keeps its own observations and answers, and
+  `compare_recordings` compares two NEXUS records with them.)
   (Removed on 2026-12-03: ANIMUS's own lease and ANIMUS's and OMEN's own world-event types, now NEXUS's. Earlier, in
   Phase 1: EDICT's duplicate `DOMAIN_COMMANDS` list and repeated capability string literals in OMEN and SCRIBE.)
 - OMEN's state query ignores the observer. On `vision`, OMEN implements and advertises checkpoint restore.
