@@ -1255,7 +1255,9 @@ impl Composition {
     /// What decides which part takes part in a step, as it stands (NEXUS §19: "scheduling order"): the clock's
     /// owner, the intervals, the wakes owed, the scopes suspended, the coordinator's limits, the authority map with the
     /// families each operation type writes and the actors' identities (what B3 fences by), and the journals'
-    /// retention. All of it is the host's to set between steps; a replay sets it again from the record.
+    /// retention. All of it is the host's to set between steps. The record-driven replay ([`replay_with`]
+    /// (Self::replay_with)) sets it again from the record; a host replaying its own record gives it again itself, and
+    /// the replay compares it with the record's ([`Replay::step`]).
     fn scheduling(&self) -> Value {
         let count = |n: usize| Value::from(n.min(i64::MAX as usize) as i64);
         Value::map([
@@ -1336,7 +1338,41 @@ impl Composition {
         Ok(pending_wakes)
     }
 
-    /// Sets what [`scheduling`](Self::scheduling) wrote (a replay, NEXUS §19).
+    /// The first difference between the scheduling a recorded step holds and this composition's (a host's replay, NEXUS
+    /// 19: "Report the first divergent component, frontier, event, and input"), as a divergence of component
+    /// `scheduling` at `entry`, its input named by the field and, for a field kept by part, actor or operation, by
+    /// that key (`wakes agency`, `schedules narrative`, `identities entity:1`): expected the record's value, actual
+    /// this composition's, each canonical JSON (`null` where one has none). Only the fields the record holds are
+    /// compared (a record made before a field was kept says nothing of it); the observer the agency declares is the
+    /// agency's, not the host's, and is not compared.
+    fn scheduling_divergence<W>(&self, recorded: &Value, tick: Tick, entry: usize, world: &W) -> Result<Option<Divergence>>
+    where
+        W: Provider + ?Sized,
+    {
+        let actual = self.scheduling();
+        let Some(expected) = recorded.as_map() else {
+            return Err(NexusError::new(ErrorCode::InvalidSchema, "a recorded step's scheduling is an object"));
+        };
+        for (field, want) in expected.iter().filter(|(k, _)| k.as_str() != AGENCY_OBSERVER) {
+            let have = actual.get(field).cloned().unwrap_or(Value::Null);
+            if *want == have {
+                continue;
+            }
+            let (input, want, have) = match (want.as_map(), have.as_map()) {
+                (Some(w), Some(h)) => {
+                    let keys: BTreeSet<&String> = w.keys().chain(h.keys()).collect();
+                    let key = keys.into_iter().find(|k| w.get(*k) != h.get(*k)).expect("two maps that differ differ at a key");
+                    (format!("{field} {key}"), w.get(key).cloned().unwrap_or(Value::Null), h.get(key).cloned().unwrap_or(Value::Null))
+                }
+                _ => (field.clone(), want.clone(), have),
+            };
+            let report = DivergenceReport { tick, component: "scheduling".into(), expected: json::encode(&want), actual: json::encode(&have), first_differing_event: None, first_differing_receipt: None };
+            return Ok(Some(Divergence { report, entry: Some(entry), expected_frontier: None, actual_frontier: Some(world.get_frontier(journal::WORLD)?), input: Some(input) }));
+        }
+        Ok(None)
+    }
+
+    /// Sets what [`scheduling`](Self::scheduling) wrote (the record-driven replay, NEXUS §19).
     fn apply_scheduling(&mut self, v: &Value) -> Result<()> {
         let invalid = |m: &str| NexusError::new(ErrorCode::InvalidSchema, format!("a recorded step's scheduling: {m}"));
         let clock_owner = match v.get("clock_owner") {
@@ -1630,6 +1666,8 @@ impl Composition {
             Ok(r) => r,
             Err(d) => return Ok(Err(d)),
         };
+        // No host gives the scheduling again here: each step takes the record's.
+        replay.scheduling_from_record = true;
         let mut reports = Vec::new();
         while let Some((_, entry)) = replay.peek() {
             match entry {
@@ -1719,6 +1757,8 @@ impl Composition {
     /// checkpoint, NEXUS 18), with live dispatch disabled (NEXUS 19, I-18): the host drives the replay entry by entry
     /// on its own parts ([`Replay`]), so a host session's record, with the host's own inputs between steps, is
     /// replayed by the one replay NEXUS has ([`replay_with`](Self::replay_with) is this, on a composition of its own).
+    /// The host gives its scheduling inputs again too (intervals, wakes, suspensions, hand-overs, identities), and each
+    /// step compares them with the record's ([`Replay::step`]).
     ///
     /// Refused (`IncompatibleVersion`) as `replay_with` refuses: other components, engine types or versions, or content
     /// versions than the record's. Returns the [`Replay`], or the first [`Divergence`] where the run does not stand where
@@ -1764,7 +1804,13 @@ impl Composition {
         if *random_state != record.random_state {
             return Ok(Err(at_start("random_state", json::hash(&record.random_state), json::hash(random_state), None, Some("random_state".into()))));
         }
-        Ok(Ok(Replay { record, next: 0, collector: ReplayCollector::from_recording(&record.recording), narrative: ReplayNarrative::new(record.narrative_answers.clone()) }))
+        Ok(Ok(Replay {
+            record,
+            next: 0,
+            collector: ReplayCollector::from_recording(&record.recording),
+            narrative: ReplayNarrative::new(record.narrative_answers.clone()),
+            scheduling_from_record: false,
+        }))
     }
 
     /// Gives a recorded host input again and compares its result with the record's (a replay, NEXUS §19).
@@ -2701,6 +2747,9 @@ pub struct Replay<'r> {
     next: usize,
     collector: ReplayCollector,
     narrative: ReplayNarrative,
+    /// Whether each step takes the recorded scheduling (the record-driven replay, with no host to give it), or the
+    /// host gives its own and the step compares it with the record's (a host's replay).
+    scheduling_from_record: bool,
 }
 
 impl<'r> Replay<'r> {
@@ -2787,8 +2836,13 @@ impl<'r> Replay<'r> {
         Ok(None)
     }
 
-    /// Replays the next entry, a step, on `comp`: in the recorded caller's name, with the recorded target, budget,
-    /// observer and scheduling; the agency is `agency` (a branch of the run's, deciding again, its providers answered
+    /// Replays the next entry, a step, on `comp`: in the recorded caller's name, with the recorded target, budget and
+    /// observer. The scheduling (the intervals, the wakes owed, the suspended scopes, the limits, the authority map, the
+    /// operation scopes, the identities, the decision observer, the retention) is the host's to give again before the
+    /// step, as it gave it in the run: the step first compares it with the record's and, where it differs, steps
+    /// nothing and returns the first difference as the divergence (component `scheduling`, the input naming the field
+    /// and the part: a wake left out or one the run did not have is `wakes agency`), with an error result. (The
+    /// record-driven replay, [`Composition::replay_with`], sets the record's scheduling instead.) The agency is `agency` (a branch of the run's, deciding again, its providers answered
     /// through `answers` from [`RunRecord::external_answers`]) or, with none, the record's answers; the narrative is
     /// `narrative` or the record's; the executors' answers are the record's. Returns the step's result and the first
     /// divergence, in the order [`Composition::replay_with`] gives. `PreconditionFailed` where the next entry is not a
@@ -2810,7 +2864,15 @@ impl<'r> Replay<'r> {
             _ => return Err(self.not_next("a step")),
         };
         self.next += 1;
-        comp.apply_scheduling(&step.scheduling)?;
+        if self.scheduling_from_record {
+            comp.apply_scheduling(&step.scheduling)?;
+        } else if let Some(d) = comp.scheduling_divergence(&step.scheduling, step.target_tick, index, &*world)? {
+            let not_stepped = NexusError::new(
+                ErrorCode::PreconditionFailed,
+                format!("the step to tick {} is not replayed: the host's scheduling differs from the record's at {}", step.target_tick, d.input.as_deref().unwrap_or("scheduling")),
+            );
+            return Ok(ReplayedStep { result: Err(not_stepped), divergence: Some(d) });
+        }
         self.collector.declared = step.scheduling.get(AGENCY_OBSERVER).map(Observer::from_value).transpose()?;
         let (live_agency, live_narrative) = (agency.is_some(), narrative.is_some());
         let mut trace = StepTrace::default();

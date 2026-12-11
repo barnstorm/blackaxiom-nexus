@@ -1071,3 +1071,123 @@ fn nx03_a_host_replays_its_own_record_step_by_step_on_its_composition_giving_its
     assert_eq!(e.code, ErrorCode::Unsupported, "{e:?}");
     assert!(e.message.contains("report_outcome"), "{}", e.message);
 }
+
+/// Replays `record` on the host's own composition step by step with the record's agency answers, the host giving its
+/// own scheduling again before each step (`schedule(comp, target_tick)`), as a host session does. Returns the reports,
+/// or the first divergence.
+fn host_replay_scheduled(
+    record: &RunRecord,
+    comp: &mut Composition,
+    world: &mut BranchableWorld,
+    mut schedule: impl FnMut(&mut Composition, Tick),
+) -> std::result::Result<Vec<TickReport>, Divergence> {
+    let mut replay = comp.replay_begin(record, world, None, &versions(), &Value::Null).unwrap()?;
+    let mut reports = Vec::new();
+    while let Some((_, entry)) = replay.peek() {
+        match entry {
+            RunEntry::Step(s) => {
+                schedule(comp, s.target_tick);
+                let step = replay.step(comp, world, None, None, None).unwrap();
+                if let Some(d) = step.divergence {
+                    assert!(step.result.is_err(), "a step whose scheduling diverged is not stepped");
+                    return Err(d);
+                }
+                reports.push(step.result.expect("a committed step"));
+            }
+            RunEntry::Input(_) => {
+                if let Some(d) = replay.input(comp, world).unwrap() {
+                    return Err(d);
+                }
+            }
+        }
+    }
+    match replay.finish(comp, None).unwrap() {
+        Some(d) => Err(d),
+        None => Ok(reports),
+    }
+}
+
+#[test]
+fn nx03_a_host_replay_reports_a_scheduling_input_the_host_left_out_or_added_as_the_first_divergence() {
+    // NX-03 correction: "Record nondeterministic inputs that affect replay"; NEXUS 19: "Record accepted inputs ... and
+    // scheduling order ... Report the first divergent component, frontier, event, and input". A host that replays its
+    // own record on its own composition (`replay_begin`, `Replay::step`) gives its scheduling inputs again itself (its
+    // intervals, its wakes): the replay compares what the host set with what the record holds before each step and
+    // reports a wake left out, or one the run did not have, as the first divergence at that step, naming the
+    // scheduling and the part, without stepping. The record-driven replay (`replay_with`, `replay`) sets the
+    // scheduling from the record, as before.
+    let obs = Observer::unrestricted("coord");
+    let mut world = BranchableWorld::new("world:1");
+    let mut comp = Composition::new("sess:sched", &slots(), &[&world]).unwrap();
+    comp.coordinator.register_clock("host:clock");
+    comp.set_schedule(ScheduledPart::Agency, PartSchedule::every(10).unwrap());
+    let mut agency = ProviderAgency::new();
+    comp.step_tick_as("host:clock", &mut world, Some(&mut agency), None, &obs, 1, 100).unwrap();
+    let (start_world, start_coordinator) = (world.branch(), comp.checkpoint());
+    let mut record = comp.begin_run(&world, versions(), Value::Null).unwrap();
+    let mut reports = Vec::new();
+    for tick in 2..=4 {
+        if tick == 3 {
+            comp.wake(ScheduledPart::Agency, "host:look");
+        }
+        reports.push(comp.step_tick_recorded(Some("host:clock"), &mut world, Some(&mut agency), None, &obs, tick, 100, &mut record).unwrap());
+    }
+    let agency_runs: Vec<Tick> = record
+        .entries
+        .iter()
+        .filter_map(|e| match e {
+            RunEntry::Step(s) if matches!(s.outcome, StepOutcome::Committed { agency_ran: true, .. }) => Some(s.target_tick),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(agency_runs, vec![3], "the woken agency ran at tick 3 only");
+
+    let restored = || {
+        let mut c = Composition::new("sess:sched", &slots(), &[&start_world]).unwrap();
+        c.restore(&start_coordinator).unwrap();
+        c
+    };
+    let step_index = |target: Tick| record.entries.iter().position(|e| matches!(e, RunEntry::Step(s) if s.target_tick == target)).unwrap();
+    let interval = |c: &mut Composition| c.set_schedule(ScheduledPart::Agency, PartSchedule::every(10).unwrap());
+
+    // The host gives its scheduling as the run had it: the replay follows the record.
+    let replayed = host_replay_scheduled(&record, &mut restored(), &mut start_world.branch(), |c, t| {
+        interval(c);
+        if t == 3 {
+            c.wake(ScheduledPart::Agency, "host:look");
+        }
+    });
+    assert_eq!(replayed.map_err(|d| d.report), Ok(reports.clone()), "a faithful host replay");
+
+    // The host leaves out the wake it gave before tick 3: the first divergence is at that step, the scheduling's wakes,
+    // the agency's.
+    let mut world_b = start_world.branch();
+    let d = host_replay_scheduled(&record, &mut restored(), &mut world_b, |c, _| interval(c)).expect_err("a wake left out diverges");
+    assert_eq!((d.entry, d.report.tick, d.report.component.as_str(), d.input.as_deref()), (Some(step_index(3)), 3, "scheduling", Some("wakes agency")), "{d:?}");
+    assert_eq!(d.report.expected, nexus::json::encode(&Value::List(vec!["host:look".into()])));
+    assert_eq!(d.report.actual, nexus::json::encode(&Value::Null), "the replaying host owed the agency no wake");
+    assert_eq!(world_b.tick, 2, "the diverging step was not stepped");
+
+    // The host gives the wake, and an extra one before tick 4 that the run did not have: the first divergence is there.
+    let d = host_replay_scheduled(&record, &mut restored(), &mut start_world.branch(), |c, t| {
+        interval(c);
+        if t == 3 {
+            c.wake(ScheduledPart::Agency, "host:look");
+        }
+        if t == 4 {
+            c.wake(ScheduledPart::Agency, "host:extra");
+        }
+    })
+    .expect_err("a wake the run did not have diverges");
+    assert_eq!((d.entry, d.report.tick, d.report.component.as_str(), d.input.as_deref()), (Some(step_index(4)), 4, "scheduling", Some("wakes agency")), "{d:?}");
+    assert_eq!(d.report.actual, nexus::json::encode(&Value::List(vec!["host:extra".into()])));
+
+    // A host that does not set its interval again (the host's configuration, not in the coordinator's checkpoint)
+    // diverges at the first step, at the agency's interval.
+    let d = host_replay_scheduled(&record, &mut restored(), &mut start_world.branch(), |_, _| {}).expect_err("an interval left out diverges");
+    assert_eq!((d.entry, d.report.component.as_str(), d.input.as_deref()), (Some(step_index(2)), "scheduling", Some("schedules agency")), "{d:?}");
+
+    // The record-driven replay sets the scheduling from the record: no host gives it, and it follows the record.
+    let replayed = Composition::replay(&record, &slots(), &mut start_world.branch(), None, &versions(), &Value::Null).unwrap();
+    assert_eq!(replayed.map_err(|d| d.report), Ok(reports), "the record-driven replay sets the recorded scheduling");
+}
