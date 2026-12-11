@@ -289,12 +289,13 @@ pub struct Composition {
     decision_observer: Option<Observer>,
     /// The state families each operation type writes, as the shared vocabulary's action signatures name them (their
     /// `authority`; NEXUS 7: "Register ownership of each mutable field family and operation type"; NEXUS 15). What B3
-    /// judges an intent by: a write of agency's decision state, or an action an executor carries out. Configuration,
-    /// declared by the host ([`declare_operations`](Self::declare_operations)) and declared again after a restore.
+    /// judges an intent by: a write of agency's decision state, or an action an executor carries out. Declared by the
+    /// host ([`declare_operations`](Self::declare_operations)) and kept in the coordinator's checkpoint with the
+    /// hand-overs it fences, so a restored composition fences the same (NX-01.T2).
     operation_scopes: BTreeMap<String, Vec<String>>,
     /// Each actor's world entity, as the host knows its identity map (the symbol file's `bindings`): world entity ->
     /// actor. An intent that names the actor by its world entity is judged as the actor's ([`register_identity`]
-    /// (Self::register_identity)). Configuration, registered again by the host after a restore.
+    /// (Self::register_identity)). Kept in the coordinator's checkpoint, as the operation scopes are.
     identities: BTreeMap<String, String>,
 }
 
@@ -813,7 +814,8 @@ impl Composition {
     /// the narrative requests outstanding at the world with their operation ids, the final receipts owed to the
     /// agency, the transaction counter with the coordinator's record (tick, barrier, transaction decisions), and
     /// the authority map as registered (decision controllers included, AUTH-005), the coordinator's and the
-    /// presentation journal as kept (NEXUS §10), and the wakes owed (NX-02). The parts' intervals are the host's
+    /// presentation journal as kept (NEXUS §10), the wakes owed (NX-02), and what B3 fences by: the families each
+    /// operation type writes and the actors' identities (NX-01.T2). The parts' intervals are the host's
     /// configuration, set again by the host after a restore, as the slots are. Its engine version is this crate's. A host adds it to its
     /// [`CoordinatedCheckpoint`](crate::CoordinatedCheckpoint) beside the engines' components.
     pub fn checkpoint(&self) -> Value {
@@ -843,6 +845,8 @@ impl Composition {
             ("wakes", self.wakes_value()),
             ("agency_executors", Value::List(self.agency_executors.iter().map(|s| s.as_str().into()).collect())),
             ("owed_commits", Value::List(self.owed_commits.iter().map(|s| s.as_str().into()).collect())),
+            ("operation_scopes", self.operation_scopes_value()),
+            ("identities", self.identities_value()),
         ]);
         ComponentCheckpoint {
             instance_id: self.coordinator.session_id.clone(),
@@ -941,6 +945,17 @@ impl Composition {
             Some(Value::List(_)) => str_list(p, "owed_commits")?,
             _ => Vec::new(),
         };
+        // What B3 fences by (NX-01.T2): the families each operation type writes and the actors' identities, kept with
+        // the hand-overs they fence, so that a restored composition refuses what the saved one refused. A checkpoint
+        // written before they were kept has none: the composition keeps what its host declared before the restore.
+        let operation_scopes = match p.get("operation_scopes") {
+            None | Some(Value::Null) => None,
+            Some(o) => Some(Self::operation_scopes_from(o)?),
+        };
+        let identities = match p.get("identities") {
+            None | Some(Value::Null) => None,
+            Some(i) => Some(Self::identities_from(i)?),
+        };
         let journaled_suspended: BTreeSet<String> = match p.get("journaled_suspended") {
             Some(Value::List(_)) => str_list(p, "journaled_suspended")?.into_iter().collect(),
             _ => coordinator.suspended_scopes().map(str::to_string).collect(),
@@ -950,6 +965,12 @@ impl Composition {
         self.journaled_suspended = journaled_suspended;
         self.agency_executors = agency_executors;
         self.owed_commits = owed_commits;
+        if let Some(operation_scopes) = operation_scopes {
+            self.operation_scopes = operation_scopes;
+        }
+        if let Some(identities) = identities {
+            self.identities = identities;
+        }
         if let Some(wakes) = wakes {
             self.pending_wakes = wakes;
         }
@@ -1237,12 +1258,40 @@ impl Composition {
             ("ownership", self.ownership.to_value()),
             ("journal_retention", count(self.coordinator_journal.retention())),
             ("decision_observer", self.decision_observer.as_ref().map(Observer::to_value).unwrap_or(Value::Null)),
-            (
-                "operation_scopes",
-                Value::Map(self.operation_scopes.iter().map(|(op, scopes)| (op.clone(), Value::List(scopes.iter().map(|s| s.as_str().into()).collect()))).collect()),
-            ),
-            ("identities", Value::Map(self.identities.iter().map(|(entity, actor)| (entity.clone(), actor.as_str().into())).collect())),
+            ("operation_scopes", self.operation_scopes_value()),
+            ("identities", self.identities_value()),
         ])
+    }
+
+    /// The state families each operation type writes, by operation type.
+    fn operation_scopes_value(&self) -> Value {
+        Value::Map(self.operation_scopes.iter().map(|(op, scopes)| (op.clone(), Value::List(scopes.iter().map(|s| s.as_str().into()).collect()))).collect())
+    }
+
+    /// The actors' identities: world entity -> actor.
+    fn identities_value(&self) -> Value {
+        Value::Map(self.identities.iter().map(|(entity, actor)| (entity.clone(), actor.as_str().into())).collect())
+    }
+
+    /// Reads what [`operation_scopes_value`](Self::operation_scopes_value) wrote.
+    fn operation_scopes_from(v: &Value) -> Result<BTreeMap<String, Vec<String>>> {
+        let invalid = |m: &str| NexusError::new(ErrorCode::InvalidSchema, format!("operation_scopes: {m}"));
+        let mut operation_scopes = BTreeMap::new();
+        for (op, scopes) in v.as_map().ok_or_else(|| invalid("an object by operation type"))? {
+            let list = scopes.as_list().ok_or_else(|| invalid("an operation's scopes are a list"))?;
+            operation_scopes.insert(op.clone(), list.iter().map(|s| s.as_str().map(str::to_string).ok_or_else(|| invalid("a scope is text"))).collect::<Result<Vec<_>>>()?);
+        }
+        Ok(operation_scopes)
+    }
+
+    /// Reads what [`identities_value`](Self::identities_value) wrote.
+    fn identities_from(v: &Value) -> Result<BTreeMap<String, String>> {
+        let invalid = |m: &str| NexusError::new(ErrorCode::InvalidSchema, format!("identities: {m}"));
+        let mut identities = BTreeMap::new();
+        for (entity, actor) in v.as_map().ok_or_else(|| invalid("an object by world entity"))? {
+            identities.insert(entity.clone(), actor.as_str().ok_or_else(|| invalid("an identity's actor is text"))?.to_string());
+        }
+        Ok(identities)
     }
 
     /// The parts' intervals, by part name.
@@ -1299,15 +1348,14 @@ impl Composition {
             Some(o) => Some(Observer::from_value(o)?),
         };
         // A record made before the operations and the identities were kept has none.
-        let mut operation_scopes = BTreeMap::new();
-        for (op, scopes) in v.get("operation_scopes").and_then(Value::as_map).into_iter().flatten() {
-            let list = scopes.as_list().ok_or_else(|| invalid("an operation's scopes are a list"))?;
-            operation_scopes.insert(op.clone(), list.iter().map(|s| s.as_str().map(str::to_string).ok_or_else(|| invalid("a scope is text"))).collect::<Result<Vec<_>>>()?);
-        }
-        let mut identities = BTreeMap::new();
-        for (entity, actor) in v.get("identities").and_then(Value::as_map).into_iter().flatten() {
-            identities.insert(entity.clone(), actor.as_str().ok_or_else(|| invalid("an identity's actor is text"))?.to_string());
-        }
+        let operation_scopes = match v.get("operation_scopes") {
+            None | Some(Value::Null) => BTreeMap::new(),
+            Some(o) => Self::operation_scopes_from(o)?,
+        };
+        let identities = match v.get("identities") {
+            None | Some(Value::Null) => BTreeMap::new(),
+            Some(i) => Self::identities_from(i)?,
+        };
         self.set_journal_retention(retention)?;
         self.coordinator.set_clock_owner(clock_owner);
         self.agency_schedule = agency_schedule;

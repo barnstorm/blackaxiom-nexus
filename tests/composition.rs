@@ -3394,3 +3394,57 @@ fn nx01_t2_execution_authority_is_judged_by_what_the_intent_writes_and_by_the_ac
     assert_eq!(comp.register_identity("actor:9", "entity:1").unwrap_err().code, ErrorCode::DuplicateConflict);
     assert_eq!(comp.register_identity("", "entity:3").unwrap_err().code, ErrorCode::InvalidSchema);
 }
+
+#[test]
+fn nx01_t2_the_identities_and_operation_scopes_b3_fences_by_survive_the_coordinator_checkpoint() {
+    // NX-01.T2: "An unauthorized or rejected intent does not mutate the world. The caller receives a defined outcome";
+    // GEN-05: restoration causes no unauthorized change; NEXUS 18: "On restore ... restore cursors and barriers, then
+    // enable dispatch". What B3 judges an intent by (the actor whichever identifier names it, and the families each
+    // operation type writes) is kept in the coordinator's checkpoint with the hand-over it fences, so a restored
+    // composition, whose host registers and declares nothing again, refuses the same action and lets the same write
+    // through.
+    let slots = Slots { clock: "host:clock".into(), world: Some("ext:world".into()), agency: Some("agency:1".into()), ..Slots::default() };
+    let obs = Observer::unrestricted("coord");
+    let mut world = ExternalWorld::new("ext:world");
+    let mut comp = Composition::new("sess:ids", &slots, &[&world]).unwrap();
+    comp.register_decision_controller("actor:1", "agency:1").unwrap();
+    comp.declare_operations(&operations_vocabulary()).unwrap();
+    comp.register_identity("actor:1", "entity:1").unwrap();
+    let mut executors = HandoffAgency { leases: LeaseManager::new(), checkpoints: Vec::new(), supports: 1 };
+    executors.leases.grant("actor:1", "executor:default").unwrap();
+    comp.hand_off(&mut executors, handoff("host:claim:1", "executor:default", "host:view", 1, 2, 1)).unwrap();
+    let mut agency = ScriptedAgency::default();
+    agency.script.insert(1, vec![of_type("op:before", "example:act", "entity:1", None)]);
+    let rep = comp.step_tick(&mut world, Some(&mut agency), None, &obs, 1, 100).unwrap();
+    assert_eq!((rep.submitted_receipts[0].status, rep.submitted_receipts[0].code), (Status::Rejected, Some(ErrorCode::NotAuthorised)), "refused before the checkpoint");
+
+    let saved = comp.checkpoint();
+    let payload = saved.get("payload").expect("a component's payload");
+    assert_eq!(payload.get("identities").and_then(|i| i.get("entity:1")).and_then(Value::as_str), Some("actor:1"), "the identity map is in the checkpoint");
+    assert_eq!(
+        payload.get("operation_scopes").and_then(|o| o.get("example:set_belief")),
+        Some(&Value::List(vec![family::BELIEFS.into()])),
+        "the operation scopes are in the checkpoint"
+    );
+
+    // Restored into a new composition: nothing is registered or declared again.
+    let mut restored = Composition::new("sess:ids", &slots, &[&world]).unwrap();
+    restored.restore(&saved).unwrap();
+    agency.script.insert(
+        2,
+        vec![of_type("op:after_entity", "example:act", "entity:1", None), of_type("op:after_id", "example:act", "actor:1", Some(2)), of_type("op:belief", "example:set_belief", "entity:1", None)],
+    );
+    let intents_before = world.intents.len();
+    let rep = restored.step_tick(&mut world, Some(&mut agency), None, &obs, 2, 100).unwrap();
+    let by_op: BTreeMap<&str, (Status, Option<ErrorCode>)> = rep.submitted_receipts.iter().map(|r| (r.operation_id.as_str(), (r.status, r.code))).collect();
+    assert_eq!(by_op["op:after_entity"], (Status::Rejected, Some(ErrorCode::NotAuthorised)), "the action naming the world entity is refused after the restore");
+    assert_eq!(by_op["op:after_id"], (Status::Rejected, Some(ErrorCode::NotAuthorised)));
+    assert_eq!(by_op["op:belief"], (Status::Completed, None), "the belief write, a declared write of decision state, still reaches the world");
+    assert_eq!(world.intents[intents_before..].iter().map(|i| i.operation_id.as_str()).collect::<Vec<_>>(), vec!["op:belief"], "world.submit is never called for the actions");
+    assert!(world.status("op:after_entity").is_err(), "the world holds no record of the refused action");
+    assert!(agency.outcomes.iter().any(|r| r.operation_id == "op:after_entity" && r.code == Some(ErrorCode::NotAuthorised)), "the agency is told");
+
+    // Registering the same again after a restore changes nothing; another pair is refused as before.
+    restored.register_identity("actor:1", "entity:1").unwrap();
+    assert_eq!(restored.register_identity("actor:2", "entity:1").unwrap_err().code, ErrorCode::DuplicateConflict, "the restored identity map holds entity:1");
+}
