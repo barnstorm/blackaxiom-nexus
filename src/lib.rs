@@ -25,7 +25,7 @@ pub use id::{Cursor, Frontier, QualifiedId, RecordRef, Revision, Tick};
 pub use ownership::{Authority, Grant, OwnershipMap, Slots};
 pub use message::{Envelope, Event, Intent, ProtocolVersion, Receipt, Status, PROTOCOL};
 pub use provider::{cap, journal, EventFilter, Journal, Lease, LeaseManager, LocalBus, Observer, Profile, ProfileKind, Provider, Registry, ServiceDescriptor};
-pub use compose::{Composition, PartSchedule, Presentation, ScheduledPart, TickReport};
+pub use compose::{Composition, PartSchedule, Presentation, Replay, ReplayedStep, ScheduledPart, TickReport};
 pub use contract::{ActivityHandoff, Advance, Checkpoint, DecisionCollector, HandoffRequest, InterventionClass, InterventionDecision, NarrativeRequest, NarrativeRunner, PendingRequest, Reservation, ReservationProvider, Transfer, TransferLeg};
 pub use query::{Balance, BalanceQuery, Fact, SharedQuery};
 pub use value::{Value, FIXED_SCALE};

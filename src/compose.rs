@@ -5,6 +5,7 @@
 
 use crate::contract::{request_target, ActivityHandoff, Advance, Checkpoint, DecisionCollector, HandoffRequest, InterventionClass, InterventionDecision, NarrativeRequest, NarrativeRunner, PendingRequest};
 use crate::contract::{INPUT_RECORD_TASK_RESULT, WITHDRAW_REASON};
+use crate::record::ExternalAnswers;
 use crate::record::{
     composite_hash, error_from_value, input, result_value, Divergence, DivergenceReport, RecordedCollector, RecordedInput, RecordedIntent, RecordedNarrative,
     RecordedNarrativeInput, RecordedStep, Recording, ReplayCollector, ReplayMismatch, ReplayNarrative, ReplayParts, RunEntry, RunRecord, RunStart, StepOutcome, TickRecord,
@@ -1389,7 +1390,7 @@ impl Composition {
         if let Some(p) = partition {
             args.insert("partition".into(), p.into());
         }
-        record.entries.push(RunEntry::Input(RecordedInput { call: input::SUBMIT.into(), args: Value::Map(args), result: result_value(&r, Receipt::to_value), world_hash: Some(world.state_hash()) }));
+        record.entries.push(RunEntry::Input(RecordedInput { call: input::SUBMIT.into(), args: Value::Map(args), result: result_value(&r, Receipt::to_value), world_hash: Some(world.state_hash()), component_hashes: BTreeMap::new() }));
         r
     }
 
@@ -1398,7 +1399,7 @@ impl Composition {
     pub fn hand_off_recorded(&mut self, executors: &mut dyn ActivityHandoff, req: HandoffRequest, record: &mut RunRecord) -> Result<Receipt> {
         let args = req.to_value();
         let r = self.hand_off(executors, req);
-        record.entries.push(RunEntry::Input(RecordedInput { call: input::HAND_OFF.into(), args, result: result_value(&r, Receipt::to_value), world_hash: None }));
+        record.entries.push(RunEntry::Input(RecordedInput { call: input::HAND_OFF.into(), args, result: result_value(&r, Receipt::to_value), world_hash: None, component_hashes: BTreeMap::new() }));
         r
     }
 
@@ -1407,7 +1408,7 @@ impl Composition {
     pub fn present_recorded(&mut self, issuer: &str, shown: Presentation, record: &mut RunRecord) -> Result<Event> {
         let args = Value::map([("issuer", issuer.into()), ("shown", shown.to_value())]);
         let r = self.record_presentation(issuer, shown);
-        record.entries.push(RunEntry::Input(RecordedInput { call: input::PRESENTATION.into(), args, result: result_value(&r, Event::to_value), world_hash: None }));
+        record.entries.push(RunEntry::Input(RecordedInput { call: input::PRESENTATION.into(), args, result: result_value(&r, Event::to_value), world_hash: None, component_hashes: BTreeMap::new() }));
         r
     }
 
@@ -1554,8 +1555,65 @@ impl Composition {
     {
         let session_id = record.recording.session_id.clone();
         let mut comp = Composition::new(&session_id, slots, &[&*world])?;
+        // An input the host gave one of its own parts is the host's to give again: with no host here, such a record is
+        // refused before anything runs. The host replays it on its own composition (`replay_begin`, `Replay::host_input`).
+        let host_input = record.entries.iter().enumerate().find_map(|(n, e)| match e {
+            RunEntry::Input(i) if !input::is_composition_input(&i.call) => Some((n, i.call.clone())),
+            _ => None,
+        });
+        if let Some((index, call)) = host_input {
+            return Err(NexusError::new(
+                ErrorCode::Unsupported,
+                format!("entry {index} is the host's own input {call:?}: only the host gives it again, replaying on its own composition (Composition::replay_begin, Replay::host_input)"),
+            ));
+        }
+        comp.check_record_components(record, &*world, content_versions)?;
+        comp.restore(&record.start.coordinator)?;
+        let mut replay = match comp.replay_begin(record, &*world, parts.agency.as_deref(), content_versions, random_state)? {
+            Ok(r) => r,
+            Err(d) => return Ok(Err(d)),
+        };
+        let mut reports = Vec::new();
+        while let Some((_, entry)) = replay.peek() {
+            match entry {
+                RunEntry::Input(_) => {
+                    if let Some(d) = replay.input(&mut comp, world)? {
+                        return Ok(Err(d));
+                    }
+                }
+                RunEntry::Step(_) => {
+                    let ag: Option<&mut dyn DecisionCollector> = match parts.agency.as_mut() {
+                        Some(a) => Some(&mut **a),
+                        None => None,
+                    };
+                    let nar: Option<&mut dyn NarrativeRunner> = match parts.narrative.as_mut() {
+                        Some(n) => Some(&mut **n),
+                        None => None,
+                    };
+                    let step = replay.step(&mut comp, world, ag, nar, parts.answers)?;
+                    if let Some(d) = step.divergence {
+                        return Ok(Err(d));
+                    }
+                    if let Ok(report) = step.result {
+                        reports.push(report);
+                    }
+                }
+            }
+        }
+        match replay.finish(&comp, parts.answers)? {
+            Some(d) => Ok(Err(d)),
+            None => Ok(Ok(reports)),
+        }
+    }
+
+    /// Refuses a record made with other components than `world` and this composition's coordinator, or of other engine
+    /// types or versions, or with other content versions (`IncompatibleVersion`, NEXUS §6, §15; I-22).
+    fn check_record_components<W>(&self, record: &RunRecord, world: &W, content_versions: &BTreeMap<String, String>) -> Result<()>
+    where
+        W: Provider + ?Sized,
+    {
         let incompatible = |m: String| NexusError::new(ErrorCode::IncompatibleVersion, m);
-        let present = [world.describe(), comp.describe()];
+        let present = [world.describe(), self.describe()];
         if record.components.len() != present.len() {
             return Err(incompatible(format!("the record was made with the components {:?}", record.components.keys().collect::<Vec<_>>())));
         }
@@ -1568,94 +1626,88 @@ impl Composition {
             }
         }
         let mut versions = content_versions.clone();
-        versions.insert(session_id.clone(), comp.content_hash.clone());
+        versions.insert(self.coordinator.session_id.clone(), self.content_hash.clone());
         if versions != record.recording.content_versions {
             return Err(incompatible(format!("the content versions are {versions:?}; the record's are {:?}", record.recording.content_versions)));
         }
-        comp.restore(&record.start.coordinator)?;
+        Ok(())
+    }
 
+    /// Adds to `record` an input the host gave one of its own parts between steps (NEXUS 19: "Record accepted inputs
+    /// ... external outcomes"): an outcome it reports, a narrative input, a cohort change, an observation demand,
+    /// post-tick work, anything but the composition's own inputs (`submit`, `hand_off`, `presentation`, which their own
+    /// recorded calls add). `call` names it, `args` and `result` are as the host gives them, and the world's state hash
+    /// and the agency's ([`DecisionCollector::state_hash`]) after it are kept with it, so that a replay in which the
+    /// host gives it again ([`Replay::host_input`]) finds a changed input where it happened. Refused (`InvalidSchema`),
+    /// with nothing added: an empty name or one of the composition's own.
+    pub fn input_recorded<W>(&self, call: &str, args: Value, result: Value, world: &W, agency: Option<&dyn DecisionCollector>, record: &mut RunRecord) -> Result<()>
+    where
+        W: Provider + Checkpoint + ?Sized,
+    {
+        if call.is_empty() || input::is_composition_input(call) {
+            return Err(NexusError::new(
+                ErrorCode::InvalidSchema,
+                format!("a host's own input has a name of its own: {call:?} is empty or one of the composition's inputs, which their own recorded calls add"),
+            ));
+        }
+        let mut component_hashes = BTreeMap::new();
+        if let Some(h) = agency.and_then(|a| a.state_hash()) {
+            component_hashes.insert("agency".to_string(), h);
+        }
+        record.entries.push(RunEntry::Input(RecordedInput { call: call.into(), args, result, world_hash: Some(world.state_hash()), component_hashes }));
+        Ok(())
+    }
+
+    /// Begins replaying `record` on this composition, which a host restored where the record began (its coordinated
+    /// checkpoint, NEXUS 18), with live dispatch disabled (NEXUS 19, I-18): the host drives the replay entry by entry
+    /// on its own parts ([`Replay`]), so a host session's record, with the host's own inputs between steps, is
+    /// replayed by the one replay NEXUS has ([`replay_with`](Self::replay_with) is this, on a composition of its own).
+    ///
+    /// Refused (`IncompatibleVersion`) as `replay_with` refuses: other components, engine types or versions, or content
+    /// versions than the record's. Returns the [`Replay`], or the first [`Divergence`] where the run does not stand where
+    /// the record began, in this order: the coordinator (its checkpoint's state hash), the world (frontier and state
+    /// hash), the agency (its state hash, when `agency` is given and the record kept one), the random state.
+    pub fn replay_begin<'r, W>(
+        &self,
+        record: &'r RunRecord,
+        world: &W,
+        agency: Option<&dyn DecisionCollector>,
+        content_versions: &BTreeMap<String, String>,
+        random_state: &Value,
+    ) -> Result<std::result::Result<Replay<'r>, Divergence>>
+    where
+        W: Provider + Checkpoint + ?Sized,
+    {
+        self.check_record_components(record, world, content_versions)?;
         let start_tick = record.start.world_frontier.tick;
+        let at_start = |component: &str, expected: String, actual: String, actual_frontier: Option<Frontier>, input: Option<String>| Divergence {
+            report: DivergenceReport { tick: start_tick, component: component.into(), expected, actual, first_differing_event: None, first_differing_receipt: None },
+            entry: None,
+            expected_frontier: if component == "world" { Some(record.start.world_frontier.clone()) } else { None },
+            actual_frontier,
+            input,
+        };
+        let expected = record.start.coordinator.get("state_hash").and_then(Value::as_str).unwrap_or_default().to_string();
+        let actual = self.coordinator_hash();
+        if actual != expected {
+            return Ok(Err(at_start("coordinator", expected, actual, None, None)));
+        }
         let frontier = world.get_frontier(journal::WORLD)?;
         let hash = world.state_hash();
         if frontier != record.start.world_frontier || hash != record.start.world_hash {
-            let report = DivergenceReport { tick: start_tick, component: "world".into(), expected: record.start.world_hash.clone(), actual: hash, first_differing_event: None, first_differing_receipt: None };
-            return Ok(Err(Divergence { report, entry: None, expected_frontier: Some(record.start.world_frontier.clone()), actual_frontier: Some(frontier), input: None }));
+            return Ok(Err(at_start("world", record.start.world_hash.clone(), hash, Some(frontier), None)));
         }
         // The agency that decides again starts where the record began (NEXUS 18: restore every component, then replay).
-        if let (Some(live), Some(expected)) = (parts.agency.as_deref(), &record.start.agency_hash) {
+        if let (Some(live), Some(expected)) = (agency, &record.start.agency_hash) {
             let actual = live.state_hash().unwrap_or_default();
             if &actual != expected {
-                let report = DivergenceReport { tick: start_tick, component: "agency".into(), expected: expected.clone(), actual, first_differing_event: None, first_differing_receipt: None };
-                return Ok(Err(Divergence { report, entry: None, expected_frontier: None, actual_frontier: Some(frontier), input: None }));
+                return Ok(Err(at_start("agency", expected.clone(), actual, Some(frontier), None)));
             }
         }
         if *random_state != record.random_state {
-            let report = DivergenceReport {
-                tick: start_tick,
-                component: "random_state".into(),
-                expected: json::hash(&record.random_state),
-                actual: json::hash(random_state),
-                first_differing_event: None,
-                first_differing_receipt: None,
-            };
-            return Ok(Err(Divergence { report, entry: None, expected_frontier: None, actual_frontier: None, input: Some("random_state".into()) }));
+            return Ok(Err(at_start("random_state", json::hash(&record.random_state), json::hash(random_state), None, Some("random_state".into()))));
         }
-
-        // A provider's question the record does not answer, as a divergence of that provider.
-        let external = |m: ReplayMismatch, tick: Tick, entry: Option<usize>| -> Divergence {
-            let report = DivergenceReport { tick, component: m.actual_call.clone(), expected: m.expected, actual: m.actual, first_differing_event: None, first_differing_receipt: None };
-            Divergence { report, entry, expected_frontier: None, actual_frontier: None, input: Some(m.actual_call) }
-        };
-        let live_agency = parts.agency.is_some();
-        let mut agency = ReplayCollector::from_recording(&record.recording);
-        let mut recorded_narrative = ReplayNarrative::new(record.narrative_answers.clone());
-        let mut reports = Vec::new();
-        for (index, entry) in record.entries.iter().enumerate() {
-            match entry {
-                RunEntry::Input(given) => {
-                    if let Some(d) = comp.replay_input(index, given, world)? {
-                        return Ok(Err(d));
-                    }
-                }
-                RunEntry::Step(step) => {
-                    comp.apply_scheduling(&step.scheduling)?;
-                    agency.declared = step.scheduling.get(AGENCY_OBSERVER).map(Observer::from_value).transpose()?;
-                    let mut trace = StepTrace::default();
-                    let result = {
-                        let ag: Option<&mut dyn DecisionCollector> = match (step.with_agency, parts.agency.as_mut()) {
-                            (false, _) => None,
-                            (true, Some(a)) => Some(&mut **a),
-                            (true, None) => Some(&mut agency),
-                        };
-                        let nar: Option<&mut dyn NarrativeRunner> = match (step.with_narrative, parts.narrative.as_mut()) {
-                            (false, _) => None,
-                            (true, Some(n)) => Some(&mut **n),
-                            (true, None) => Some(&mut recorded_narrative),
-                        };
-                        comp.step_tick_inner(step.caller.as_deref(), world, ag, nar, &step.observer, step.target_tick, step.budget, &mut trace)
-                    };
-                    // A provider asked a question the record does not answer: the replay has left the record there.
-                    if let Some(m) = parts.answers.and_then(|a| a.last_mismatch()) {
-                        return Ok(Err(external(m, step.target_tick, Some(index))));
-                    }
-                    let narrative_mismatch = if parts.narrative.is_some() { None } else { recorded_narrative.last_mismatch() };
-                    let agency_mismatch = if live_agency { None } else { agency.last_mismatch() };
-                    let agency_hash = parts.agency.as_deref().and_then(|a| a.state_hash());
-                    if let Some(d) = comp.compare_step(record, index, step, &result, &trace, world, agency_mismatch, narrative_mismatch, agency_hash)? {
-                        return Ok(Err(d));
-                    }
-                    if let Ok(report) = result {
-                        reports.push(report);
-                    }
-                }
-            }
-        }
-        // A recorded provider answer nobody asked for: the replay decided with fewer questions than the run.
-        if let Some(left) = parts.answers.and_then(|a| a.unasked()) {
-            let m = ReplayMismatch { index: 0, expected_call: left.call.clone(), actual_call: left.call.clone(), expected: left.request_hash.clone(), actual: "<not asked>".into() };
-            return Ok(Err(external(m, comp.coordinator.tick(), None)));
-        }
-        Ok(Ok(reports))
+        Ok(Ok(Replay { record, next: 0, collector: ReplayCollector::from_recording(&record.recording), narrative: ReplayNarrative::new(record.narrative_answers.clone()) }))
     }
 
     /// Gives a recorded host input again and compares its result with the record's (a replay, NEXUS §19).
@@ -2551,6 +2603,192 @@ fn first_difference(expected: &[String], actual: &[String]) -> Option<String> {
         }
     }
     None
+}
+
+/// A provider's question the record does not answer, as a divergence of that provider (NEXUS 19).
+fn external_divergence(m: ReplayMismatch, tick: Tick, entry: Option<usize>) -> Divergence {
+    let report = DivergenceReport { tick, component: m.actual_call.clone(), expected: m.expected, actual: m.actual, first_differing_event: None, first_differing_receipt: None };
+    Divergence { report, entry, expected_frontier: None, actual_frontier: None, input: Some(m.actual_call) }
+}
+
+/// The name a divergence gives a host's input: its call, and the operation it concerns where its arguments name one.
+fn input_label(call: &str, args: &Value) -> String {
+    match args.get("operation_id").and_then(Value::as_str) {
+        Some(op) => format!("{call} {op}"),
+        None => call.to_string(),
+    }
+}
+
+/// What one replayed step came to ([`Replay::step`]): the step's own result, as `step_tick` gives it (a step the
+/// record holds as failed fails again), and the first divergence from the record, if the step left it.
+#[derive(Debug)]
+pub struct ReplayedStep {
+    pub result: Result<TickReport>,
+    pub divergence: Option<Divergence>,
+}
+
+/// A replay of a [`RunRecord`] on a host's own composition, entry by entry (NEXUS 19, I-18), begun with
+/// [`Composition::replay_begin`]. The host looks at the next entry ([`peek`](Self::peek)) and gives it again: one of
+/// the composition's own inputs with [`input`](Self::input), an input the host gave one of its own parts by doing it
+/// again itself and saying what came of it with [`host_input`](Self::host_input), a step with [`step`](Self::step),
+/// which runs the parts the host passes (a live agency answered by its providers from the record) and answers the rest
+/// from the record, and returns the step's report with the first divergence. [`finish`](Self::finish) checks that the
+/// whole record was replayed and every recorded provider answer asked. A host passes its agency at every step or at
+/// none, and the same for the narrative: the record's answers are given in order.
+pub struct Replay<'r> {
+    record: &'r RunRecord,
+    next: usize,
+    collector: ReplayCollector,
+    narrative: ReplayNarrative,
+}
+
+impl<'r> Replay<'r> {
+    /// The next entry to give again, with its position in the record, or none at the end.
+    pub fn peek(&self) -> Option<(usize, &'r RunEntry)> {
+        self.record.entries.get(self.next).map(|e| (self.next, e))
+    }
+
+    fn not_next(&self, wanted: &str) -> NexusError {
+        let found = match self.record.entries.get(self.next) {
+            Some(RunEntry::Input(i)) => format!("the input {:?}", i.call),
+            Some(RunEntry::Step(s)) => format!("the step to tick {}", s.target_tick),
+            None => "the end of the record".to_string(),
+        };
+        NexusError::new(ErrorCode::PreconditionFailed, format!("entry {} is {found}, not {wanted}", self.next))
+    }
+
+    /// Gives the next entry, one of the composition's own inputs (a host intent, a hand-over, a presentation), again on
+    /// `comp` and compares its result, and the world's state after it, with the record's. `PreconditionFailed` where the
+    /// next entry is not one.
+    pub fn input<W>(&mut self, comp: &mut Composition, world: &mut W) -> Result<Option<Divergence>>
+    where
+        W: Provider + Checkpoint,
+    {
+        match self.record.entries.get(self.next) {
+            Some(RunEntry::Input(given)) if input::is_composition_input(&given.call) => {
+                let index = self.next;
+                self.next += 1;
+                comp.replay_input(index, given, world)
+            }
+            _ => Err(self.not_next("one of the composition's own inputs")),
+        }
+    }
+
+    /// Takes the host's word for an input it gave one of its own parts again (the next entry, recorded with
+    /// [`Composition::input_recorded`]): its name `call`, its `args` and what came of it, `result`. The first
+    /// divergence, named by the input, where the host gave another input than the record's here (component `input`:
+    /// another name, or other arguments), where its result differs (`host`), or where the world's or the agency's state
+    /// after it differs from the record's (`world`, `agency`; `agency` is the one the host's input reached, when the
+    /// record kept its hash).
+    pub fn host_input<W>(&mut self, comp: &Composition, call: &str, args: &Value, result: Value, world: &W, agency: Option<&dyn DecisionCollector>) -> Result<Option<Divergence>>
+    where
+        W: Provider + Checkpoint + ?Sized,
+    {
+        let index = self.next;
+        let label = input_label(call, args);
+        let diverge = |component: &str, expected: String, actual: String| -> Result<Option<Divergence>> {
+            let report = DivergenceReport { tick: comp.coordinator.tick(), component: component.into(), expected, actual, first_differing_event: None, first_differing_receipt: None };
+            Ok(Some(Divergence { report, entry: Some(index), expected_frontier: None, actual_frontier: Some(world.get_frontier(journal::WORLD)?), input: Some(label.clone()) }))
+        };
+        let given = match self.record.entries.get(index) {
+            Some(RunEntry::Input(given)) if given.call == call && !input::is_composition_input(call) => given,
+            other => {
+                let expected = match other {
+                    Some(RunEntry::Input(i)) => i.call.clone(),
+                    Some(RunEntry::Step(s)) => format!("step_tick {}", s.target_tick),
+                    None => "<the end of the record>".to_string(),
+                };
+                return diverge("input", expected, call.to_string());
+            }
+        };
+        self.next += 1;
+        if *args != given.args {
+            return diverge("input", json::hash(&given.args), json::hash(args));
+        }
+        if result != given.result {
+            return diverge("host", json::encode(&given.result), json::encode(&result));
+        }
+        if let Some(expected) = &given.world_hash {
+            let actual = world.state_hash();
+            if &actual != expected {
+                return diverge("world", expected.clone(), actual);
+            }
+        }
+        for (component, expected) in &given.component_hashes {
+            let actual = match component.as_str() {
+                "agency" => agency.and_then(|a| a.state_hash()).unwrap_or_default(),
+                _ => String::new(),
+            };
+            if &actual != expected {
+                return diverge(component, expected.clone(), actual);
+            }
+        }
+        Ok(None)
+    }
+
+    /// Replays the next entry, a step, on `comp`: in the recorded caller's name, with the recorded target, budget,
+    /// observer and scheduling; the agency is `agency` (a branch of the run's, deciding again, its providers answered
+    /// through `answers` from [`RunRecord::external_answers`]) or, with none, the record's answers; the narrative is
+    /// `narrative` or the record's; the executors' answers are the record's. Returns the step's result and the first
+    /// divergence, in the order [`Composition::replay_with`] gives. `PreconditionFailed` where the next entry is not a
+    /// step.
+    pub fn step<W>(
+        &mut self,
+        comp: &mut Composition,
+        world: &mut W,
+        mut agency: Option<&mut dyn DecisionCollector>,
+        mut narrative: Option<&mut dyn NarrativeRunner>,
+        answers: Option<&ExternalAnswers>,
+    ) -> Result<ReplayedStep>
+    where
+        W: Provider + Advance + Checkpoint,
+    {
+        let index = self.next;
+        let step = match self.record.entries.get(index) {
+            Some(RunEntry::Step(step)) => step,
+            _ => return Err(self.not_next("a step")),
+        };
+        self.next += 1;
+        comp.apply_scheduling(&step.scheduling)?;
+        self.collector.declared = step.scheduling.get(AGENCY_OBSERVER).map(Observer::from_value).transpose()?;
+        let (live_agency, live_narrative) = (agency.is_some(), narrative.is_some());
+        let mut trace = StepTrace::default();
+        let result = {
+            let ag: Option<&mut dyn DecisionCollector> = match (step.with_agency, agency.as_mut()) {
+                (false, _) => None,
+                (true, Some(a)) => Some(&mut **a),
+                (true, None) => Some(&mut self.collector),
+            };
+            let nar: Option<&mut dyn NarrativeRunner> = match (step.with_narrative, narrative.as_mut()) {
+                (false, _) => None,
+                (true, Some(n)) => Some(&mut **n),
+                (true, None) => Some(&mut self.narrative),
+            };
+            comp.step_tick_inner(step.caller.as_deref(), world, ag, nar, &step.observer, step.target_tick, step.budget, &mut trace)
+        };
+        // A provider asked a question the record does not answer: the replay has left the record there.
+        if let Some(m) = answers.and_then(|a| a.last_mismatch()) {
+            return Ok(ReplayedStep { result, divergence: Some(external_divergence(m, step.target_tick, Some(index))) });
+        }
+        let narrative_mismatch = if live_narrative { None } else { self.narrative.last_mismatch() };
+        let agency_mismatch = if live_agency { None } else { self.collector.last_mismatch() };
+        let agency_hash = agency.as_deref().and_then(|a| a.state_hash());
+        let divergence = comp.compare_step(self.record, index, step, &result, &trace, world, agency_mismatch, narrative_mismatch, agency_hash)?;
+        Ok(ReplayedStep { result, divergence })
+    }
+
+    /// Ends the replay: `PreconditionFailed` where entries are left to give again; otherwise the divergence of a
+    /// recorded provider answer nobody asked for (the replay decided with fewer questions than the run), or none.
+    pub fn finish(self, comp: &Composition, answers: Option<&ExternalAnswers>) -> Result<Option<Divergence>> {
+        if self.next < self.record.entries.len() {
+            return Err(self.not_next("the end of the record"));
+        }
+        if let Some(left) = answers.and_then(|a| a.unasked()) {
+            let m = ReplayMismatch { index: 0, expected_call: left.call.clone(), actual_call: left.call.clone(), expected: left.request_hash.clone(), actual: "<not asked>".into() };
+            return Ok(Some(external_divergence(m, comp.coordinator.tick(), None)));
+        }
+        Ok(None)
+    }
 }
 
 /// The composition is the provider of the two journals it keeps (NEXUS §10): the coordinator's and the presentation

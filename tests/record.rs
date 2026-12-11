@@ -920,3 +920,154 @@ fn nx01_t2_the_operations_and_identities_b3_fences_by_are_kept_with_each_step_an
     let d = Composition::replay(&bare, &slots(), &mut start.branch(), None, &versions(), &Value::Null).unwrap().expect_err("a replay that fences otherwise diverges");
     assert_eq!((d.report.tick, d.report.component.as_str()), (1, "world"), "{d:?}");
 }
+
+/// A host's own input to its agency between steps (an outcome the host reports, as a host session's
+/// `report_outcome`): the agency takes it into its state, and its next decision depends on it. Returns the result the
+/// host records.
+fn report_to(agency: &mut ProviderAgency, args: &Value) -> Value {
+    let op = args.get("operation_id").and_then(Value::as_str).unwrap_or_default();
+    let status = args.get("status").and_then(Value::as_str).unwrap_or_default();
+    agency.seen.push(format!("report:{op}:{status}"));
+    Value::map([("ok", Value::map([("accepted", true.into())]))])
+}
+
+/// Replays `record` on the host's own composition, step by step, as a host session does: the host gives its own
+/// inputs again itself, NEXUS gives its own, and each step is replayed with the real agency answered from the record.
+/// Returns the reports, or the first divergence.
+fn host_replay(record: &RunRecord, comp: &mut Composition, world: &mut BranchableWorld, agency: &mut ProviderAgency) -> std::result::Result<Vec<TickReport>, Divergence> {
+    agency.answers = nexus::record::ExternalAnswers::replaying(&record.external_answers);
+    let answers = agency.answers.clone();
+    let mut replay = comp.replay_begin(record, world, Some(&*agency), &versions(), &Value::Null).unwrap()?;
+    let mut reports = Vec::new();
+    while let Some((_, entry)) = replay.peek() {
+        match entry {
+            RunEntry::Input(i) if i.call == "report_outcome" => {
+                let result = report_to(agency, &i.args);
+                if let Some(d) = replay.host_input(comp, "report_outcome", &i.args, result, world, Some(&*agency)).unwrap() {
+                    return Err(d);
+                }
+            }
+            RunEntry::Input(_) => {
+                if let Some(d) = replay.input(comp, world).unwrap() {
+                    return Err(d);
+                }
+            }
+            RunEntry::Step(_) => {
+                let step = replay.step(comp, world, Some(&mut *agency), None, Some(&answers)).unwrap();
+                if let Some(d) = step.divergence {
+                    return Err(d);
+                }
+                reports.push(step.result.expect("a committed step"));
+            }
+        }
+    }
+    match replay.finish(comp, Some(&answers)).unwrap() {
+        Some(d) => Err(d),
+        None => Ok(reports),
+    }
+}
+
+#[test]
+fn nx03_a_host_replays_its_own_record_step_by_step_on_its_composition_giving_its_own_inputs_again() {
+    // NX-03 correction: "Record nondeterministic inputs that affect replay"; NEXUS 19: "Record accepted inputs, provider
+    // observations, external outcomes ... Replay with live dispatch disabled. Report the first divergent component,
+    // frontier, event, and input". One replay, NEXUS's, serves a host session: the host records its own inputs to its
+    // parts between steps (here an outcome it reports to its agency) with `input_recorded`, beside NEXUS's own (a host
+    // intent), and replays on its own composition, restored where the record began, step by step: it gives its own
+    // inputs again itself (`Replay::host_input`), NEXUS gives its own (`Replay::input`), and each `Replay::step` runs
+    // the real agency again and returns the step's report with the first divergence. The replay ends at identical
+    // component hashes; a changed host input is the first divergence, named.
+    let obs = Observer::unrestricted("coord");
+    let mut world = BranchableWorld::new("world:1");
+    let mut comp = Composition::new("sess:host", &slots(), &[&world]).unwrap();
+    comp.coordinator.register_clock("host:clock");
+    let mut agency = ProviderAgency::new();
+    let mut narrative = StoryNarrative::default();
+    for tick in 1..=3 {
+        comp.step_tick_as("host:clock", &mut world, Some(&mut agency), Some(&mut narrative), &obs, tick, 100).unwrap();
+    }
+    agency.answers = nexus::record::ExternalAnswers::recording();
+    let (start_world, start_agency, start_coordinator) = (world.branch(), agency.clone(), comp.checkpoint());
+    let mut record = comp.begin_run_with(&world, Some(&agency), versions(), Value::Null).unwrap();
+    let mut reports = Vec::new();
+    let (mut after_report, mut world_after_report) = (None, None);
+    for tick in 4..=7 {
+        if tick == 5 {
+            let args = Value::map([("operation_id", "host:task:5".into()), ("status", "completed".into())]);
+            let result = report_to(&mut agency, &args);
+            comp.input_recorded("report_outcome", args, result, &world, Some(&agency), &mut record).unwrap();
+            after_report = agency.state_hash();
+            world_after_report = Some(world.state_hash());
+        }
+        if tick == 6 {
+            comp.submit_recorded("host:1", family::POSITION, None, &mut world, &host_intent("host:cmd:6", "example:host_move"), &mut record).unwrap();
+        }
+        reports.push(comp.step_tick_recorded(Some("host:clock"), &mut world, Some(&mut agency), Some(&mut narrative), &obs, tick, 100, &mut record).unwrap());
+    }
+    record.external_answers = agency.answers.recorded();
+    let live_in_run = agency.live_calls.get();
+    let host_input = record.entries.iter().position(|e| matches!(e, RunEntry::Input(i) if i.call == "report_outcome")).expect("the host's input is in the record");
+    match &record.entries[host_input] {
+        RunEntry::Input(i) => {
+            assert!(after_report.is_some());
+            assert_eq!(i.component_hashes.get("agency"), after_report.as_ref(), "the agency's state after the input is kept with it");
+            assert!(world_after_report.is_some());
+            assert_eq!(i.world_hash, world_after_report, "the world's hash after the input is kept with it");
+        }
+        other => panic!("{other:?}"),
+    }
+    assert_eq!(RunRecord::from_value(&record.to_value()).unwrap(), record, "the record is data and reads back as itself");
+    // A host input is named once: NEXUS's own names are refused for it.
+    for reserved in ["submit", "hand_off", "presentation", ""] {
+        let e = comp.input_recorded(reserved, Value::Null, Value::Null, &world, None, &mut record.clone()).unwrap_err();
+        assert_eq!(e.code, ErrorCode::InvalidSchema, "{reserved:?}");
+    }
+
+    // The host's own composition, restored where the record began (as a session load restores it).
+    let restored = || {
+        let mut c = Composition::new("sess:host", &slots(), &[&start_world]).unwrap();
+        c.restore(&start_coordinator).unwrap();
+        c
+    };
+    let (mut comp_b, mut world_b, mut agency_b) = (restored(), start_world.branch(), start_agency.clone());
+    let replayed = host_replay(&record, &mut comp_b, &mut world_b, &mut agency_b).expect("the replay follows the record");
+    assert_eq!(replayed, reports, "each step's report is the run's");
+    assert_eq!(world_b, world, "the same world");
+    assert_eq!(agency_b.state_hash(), agency.state_hash(), "the same agency");
+    assert_eq!(comp_b.checkpoint().get("state_hash"), comp.checkpoint().get("state_hash"), "the same coordinator");
+    assert_eq!(agency.live_calls.get(), live_in_run, "no decision provider was called live");
+
+    // The host's input changed in the record: the replay gives it again as recorded now, and the first divergence is
+    // at that input, in the agency, named.
+    let mut changed = record.clone();
+    if let RunEntry::Input(i) = &mut changed.entries[host_input] {
+        i.args = Value::map([("operation_id", "host:task:5".into()), ("status", "failed".into())]);
+    }
+    let d = host_replay(&changed, &mut restored(), &mut start_world.branch(), &mut start_agency.clone()).expect_err("a changed host input diverges");
+    assert_eq!((d.entry, d.report.component.as_str(), d.input.as_deref()), (Some(host_input), "agency", Some("report_outcome host:task:5")), "{d:?}");
+    assert_eq!(d.report.tick, 4, "where the coordinator stood");
+
+    // A host that gives another input than the record's at that point diverges there too.
+    let mut replay = restored();
+    let mut agency_c = start_agency.clone();
+    agency_c.answers = nexus::record::ExternalAnswers::replaying(&record.external_answers);
+    let mut world_c = start_world.branch();
+    let mut r = replay.replay_begin(&record, &world_c, Some(&agency_c), &versions(), &Value::Null).unwrap().unwrap();
+    let answers = agency_c.answers.clone();
+    let step = r.step(&mut replay, &mut world_c, Some(&mut agency_c), None, Some(&answers)).unwrap();
+    assert!(step.divergence.is_none() && step.result.is_ok());
+    let d = r.host_input(&replay, "observation_demand", &Value::Null, Value::Null, &world_c, Some(&agency_c)).unwrap().expect("another input than the record's");
+    assert_eq!((d.entry, d.report.component.as_str(), d.input.as_deref()), (Some(host_input), "input", Some("observation_demand")), "{d:?}");
+
+    // A composition that does not stand where the record began does not start.
+    let mut elsewhere = restored();
+    elsewhere.wake(ScheduledPart::Agency, "elsewhere");
+    let d = elsewhere.replay_begin(&record, &start_world, Some(&start_agency), &versions(), &Value::Null).unwrap().err().expect("another coordinator");
+    assert_eq!((d.entry, d.report.component.as_str()), (None, "coordinator"));
+
+    // NEXUS's replay of a whole record, with no host to give the host's own inputs, refuses it before running anything.
+    let parts = nexus::record::ReplayParts { agency: None, narrative: None, answers: None };
+    let e = Composition::replay_with(&record, &slots(), &mut start_world.branch(), parts, &versions(), &Value::Null).unwrap_err();
+    assert_eq!(e.code, ErrorCode::Unsupported, "{e:?}");
+    assert!(e.message.contains("report_outcome"), "{}", e.message);
+}

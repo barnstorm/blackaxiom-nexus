@@ -900,17 +900,24 @@ pub struct RunStart {
     pub agency_hash: Option<String>,
 }
 
-/// An input the host gave between ticks (NEXUS §19: accepted inputs), with its result. `call` is `submit` (an
-/// intent of the host's own: `issuer`, `state_family`, `partition`, `intent`), `hand_off` (the hand-over request) or
-/// `presentation` (`issuer`, `shown`); `result` is `{ok: ..}` (the receipt, or the event committed) or `{error: ..}`.
+/// An input the host gave between ticks (NEXUS §19: accepted inputs), with its result. `call` is one of the
+/// composition's own inputs, `submit` (an intent of the host's own: `issuer`, `state_family`, `partition`, `intent`),
+/// `hand_off` (the hand-over request) or `presentation` (`issuer`, `shown`), whose `result` is `{ok: ..}` (the receipt,
+/// or the event committed) or `{error: ..}`; or any other name, an input the host gave one of its own parts (an
+/// outcome it reports, a narrative input, a cohort change, an observation demand, post-tick work: recorded with
+/// [`Composition::input_recorded`](crate::Composition::input_recorded)), with the arguments and the result as the host
+/// gives them, which the host gives again in a replay ([`Replay::host_input`](crate::compose::Replay::host_input)).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RecordedInput {
     pub call: String,
     pub args: Value,
     pub result: Value,
-    /// The world's canonical state hash after the input, where it was taken (a host's intent): a replay that gives the
-    /// input again compares it, so a changed input is the divergence where it happened.
+    /// The world's canonical state hash after the input, where it was taken (a host's intent, a host's own input): a
+    /// replay that gives the input again compares it, so a changed input is the divergence where it happened.
     pub world_hash: Option<String>,
+    /// The canonical hash of each other component the input reached, after it, by name (`agency`: its
+    /// [`DecisionCollector::state_hash`](crate::DecisionCollector::state_hash)), compared the same way.
+    pub component_hashes: BTreeMap<String, String>,
 }
 
 /// The inputs a record keeps, by name.
@@ -918,6 +925,12 @@ pub mod input {
     pub const SUBMIT: &str = "submit";
     pub const HAND_OFF: &str = "hand_off";
     pub const PRESENTATION: &str = "presentation";
+
+    /// Whether `call` is one of the composition's own inputs, which it gives again itself in a replay; any other is the
+    /// host's.
+    pub fn is_composition_input(call: &str) -> bool {
+        matches!(call, SUBMIT | HAND_OFF | PRESENTATION)
+    }
 }
 
 /// How a recorded step ended.
@@ -976,6 +989,9 @@ impl RunEntry {
                 if let Some(h) = &i.world_hash {
                     m.insert("world_hash".into(), h.as_str().into());
                 }
+                if !i.component_hashes.is_empty() {
+                    m.insert("component_hashes".into(), strings(&i.component_hashes));
+                }
                 Value::Map(m)
             }
             RunEntry::Step(s) => {
@@ -1026,6 +1042,7 @@ impl RunEntry {
                 args: req(v, "args")?.clone(),
                 result: req(v, "result")?.clone(),
                 world_hash: v.get("world_hash").and_then(Value::as_str).map(str::to_string),
+                component_hashes: if v.get("component_hashes").is_some() { string_map(v, "component_hashes")? } else { BTreeMap::new() },
             })),
             "step" => {
                 let flag = |v: &Value, key: &str| v.get(key).and_then(Value::as_bool).ok_or_else(|| invalid(format!("{key} must be true or false")));
