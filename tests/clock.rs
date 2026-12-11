@@ -954,3 +954,123 @@ fn a_wake_waits_for_a_tick_its_part_takes_part_in_and_is_spent_there() {
     assert!(wakes_owed(&comp).is_empty(), "nothing is owed");
     assert_eq!(woken_in_journal(&comp), vec![("narrative".to_string(), 3), ("agency".to_string(), 4)], "each wake journaled once, at the tick it took effect");
 }
+
+/// A narrative whose epoch fails at the ticks in `fail_at` (a provider failure at B5), and which records the ticks its
+/// epoch ran at.
+struct FailingEpochNarrative {
+    fail_at: BTreeSet<Tick>,
+    epochs: Vec<Tick>,
+}
+
+impl NarrativeRunner for FailingEpochNarrative {
+    fn run_epoch(&mut self, world: &dyn Provider, _observer: &Observer, _budget: usize) -> Result<Value> {
+        let tick = world.get_frontier(nexus::journal::WORLD)?.tick;
+        if self.fail_at.contains(&tick) {
+            return Err(NexusError::new(ErrorCode::ProviderUnavailable, format!("the narrative is unavailable at tick {tick}")));
+        }
+        self.epochs.push(tick);
+        Ok(Value::map([("tick", tick.into())]))
+    }
+    fn pending_requests(&self) -> Vec<Value> {
+        Vec::new()
+    }
+    fn submit_narrative_input(&mut self, op_id: &str, _input_type: &str, _payload: Value) -> Result<Receipt> {
+        Ok(Receipt::new(op_id, Status::Completed))
+    }
+}
+
+/// An agency that decides at every tick it runs and whose commit fails at the ticks in `fail_commit_at`.
+struct CommitFailingAgency {
+    fail_commit_at: BTreeSet<Tick>,
+    ran_ticks: Vec<Tick>,
+    deciding: Option<Tick>,
+}
+
+impl DecisionCollector for CommitFailingAgency {
+    fn collect_decisions(&mut self, _tx_id: &str, tick: Tick, _world: &dyn Provider, _observer: &Observer, _budget: usize) -> Result<Vec<Intent>> {
+        self.ran_ticks.push(tick);
+        self.deciding = Some(tick);
+        Ok(Vec::new())
+    }
+    fn commit_decisions(&mut self, _tx_id: &str) -> Result<()> {
+        match self.deciding.take() {
+            Some(t) if self.fail_commit_at.remove(&t) => Err(NexusError::new(ErrorCode::ProviderUnavailable, format!("the agency's commit fails at tick {t}"))),
+            _ => Ok(()),
+        }
+    }
+    fn abort_decisions(&mut self, _tx_id: &str) -> Result<()> {
+        self.deciding = None;
+        Ok(())
+    }
+    fn observe_events(&mut self, _events: &[Event]) -> Result<()> {
+        Ok(())
+    }
+    fn apply_outcome(&mut self, _receipt: &Receipt) -> Result<()> {
+        Ok(())
+    }
+}
+
+#[test]
+fn a_wake_is_spent_only_by_the_evaluation_it_asked_for_and_one_that_fails_leaves_it_owed() {
+    // NX-02.T2: "A change that requires an earlier evaluation wakes the affected component according to the policy";
+    // GEN-05; NEXUS 18 (the phase continuation). The wake asks for an evaluation of its part: the narrative's is its epoch
+    // at B5, the agency's its decisions at B2. A tick that commits the world but whose narrative epoch fails, or that
+    // fails before the narrative's B5 is reached, has not evaluated the narrative: its wake stays owed (in the
+    // coordinator's checkpoint, with no `part_woken` journaled) and is spent, once, at the first tick its epoch
+    // succeeds.
+    let slots = Slots {
+        clock: "host:clock".into(),
+        world: Some("world:1".into()),
+        agency: Some("agency:1".into()),
+        narrative: Some("narrative:1".into()),
+        ..Slots::default()
+    };
+    let obs = Observer::unrestricted("coord");
+    let mut world = ClockWorld::new("world:1");
+    let mut comp = Composition::new("sess:b5", &slots, &[&world]).unwrap();
+    comp.set_schedule(ScheduledPart::Narrative, PartSchedule::every(10).unwrap());
+    let mut narrative = FailingEpochNarrative { fail_at: BTreeSet::from([2]), epochs: Vec::new() };
+    comp.step_tick(&mut world, None, Some(&mut narrative), &obs, 1, 100).unwrap();
+    assert!(narrative.epochs.is_empty(), "the narrative is not due before tick 10");
+
+    // Tick 2: the narrative is woken and passed; the world commits tick 2, and the narrative's epoch fails at B5.
+    comp.wake(ScheduledPart::Narrative, "host:look");
+    let e = comp.step_tick(&mut world, None, Some(&mut narrative), &obs, 2, 100).unwrap_err();
+    assert_eq!(e.code, ErrorCode::ProviderUnavailable);
+    assert_eq!(world.get_frontier(nexus::journal::WORLD).unwrap().tick, 2, "the world committed tick 2");
+    assert_eq!(wakes_owed(&comp).get("narrative"), Some(&Value::List(vec!["host:look".into()])), "the wake is still owed: {:?}", wakes_owed(&comp));
+    assert!(woken_in_journal(&comp).is_empty(), "the journal does not say the narrative was woken: {:?}", woken_in_journal(&comp));
+
+    // It is still owed across the coordinator's checkpoint.
+    let saved = comp.checkpoint();
+    let mut comp = Composition::new("sess:b5", &slots, &[&world]).unwrap();
+    comp.set_schedule(ScheduledPart::Narrative, PartSchedule::every(10).unwrap());
+    comp.restore(&saved).unwrap();
+
+    // Tick 3: the epoch succeeds, the wake is spent there, once; tick 4: the interval governs again.
+    for t in 3..=4 {
+        comp.step_tick(&mut world, None, Some(&mut narrative), &obs, t, 100).unwrap();
+    }
+    assert_eq!(narrative.epochs, vec![3], "the woken narrative is evaluated at tick 3 and not at 4");
+    assert!(wakes_owed(&comp).is_empty(), "nothing is owed");
+    assert_eq!(woken_in_journal(&comp), vec![("narrative".to_string(), 3)], "journaled once, at the tick its evaluation happened");
+
+    // A tick that fails after the world committed and before the narrative's B5 (the agency's commit fails at B3): the
+    // agency was evaluated at B2, so its wake is spent; the narrative was not, so its wake stays owed until tick 6.
+    let mut agency = CommitFailingAgency { fail_commit_at: BTreeSet::from([5]), ran_ticks: Vec::new(), deciding: None };
+    comp.set_schedule(ScheduledPart::Agency, PartSchedule::every(10).unwrap());
+    comp.wake(ScheduledPart::Agency, "host:agency");
+    comp.wake(ScheduledPart::Narrative, "host:again");
+    let e = comp.step_tick(&mut world, Some(&mut agency), Some(&mut narrative), &obs, 5, 100).unwrap_err();
+    assert_eq!(e.code, ErrorCode::ProviderUnavailable);
+    assert_eq!(agency.ran_ticks, vec![5], "the agency was evaluated at B2");
+    assert_eq!(narrative.epochs, vec![3], "the narrative was not evaluated at tick 5");
+    let owed = wakes_owed(&comp);
+    assert_eq!(owed.keys().cloned().collect::<Vec<_>>(), vec!["narrative".to_string()], "only the narrative's wake is owed: {owed:?}");
+    assert_eq!(woken_in_journal(&comp), vec![("narrative".to_string(), 3), ("agency".to_string(), 5)]);
+    comp.step_tick(&mut world, Some(&mut agency), Some(&mut narrative), &obs, 6, 100).unwrap();
+    assert_eq!(narrative.epochs, vec![3, 6], "the narrative's wake is spent at tick 6, its first evaluation since");
+    assert_eq!(agency.ran_ticks, vec![5], "the agency's wake was spent at tick 5, once");
+    assert!(wakes_owed(&comp).is_empty());
+    assert_eq!(woken_in_journal(&comp), vec![("narrative".to_string(), 3), ("agency".to_string(), 5), ("narrative".to_string(), 6)]);
+}

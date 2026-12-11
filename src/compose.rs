@@ -396,15 +396,24 @@ impl Composition {
     }
 
     /// Requests an early evaluation of `part` on the next tick it takes part in, regardless of its [`PartSchedule`]
-    /// (NX-02.T2). The wake is spent, and journaled `coordinator.part_woken`, by the tick that commits with the part
-    /// taking part: a tick the host steps without the part (not passed, or the agency's scope suspended) or one that
-    /// fails leaves it owed. A reason already waiting for the part is not added twice.
+    /// (NX-02.T2). The wake is spent, and journaled `coordinator.part_woken`, by the evaluation it asks for: the agency's
+    /// decisions at B2 of a tick the world commits, the narrative's epoch at B5 when it succeeds. A tick the host steps
+    /// without the part (not passed, or the agency's scope suspended), one that fails before that evaluation, and a
+    /// narrative epoch that fails leave it owed. A reason already waiting for the part is not added twice.
     pub fn wake(&mut self, part: ScheduledPart, reason: impl Into<String>) {
         let reason = reason.into();
         let reasons = self.pending_wakes.entry(part).or_default();
         if !reasons.contains(&reason) {
             reasons.push(reason);
         }
+    }
+
+    /// Spends the wake owed to `part` (NX-02.T2): the evaluation it asked for happened at `tick`. Journaled
+    /// `coordinator.part_woken` with its reasons.
+    fn spend_wake(&mut self, part: ScheduledPart, reasons: &[String], tick: Tick, tx_id: &str) {
+        self.pending_wakes.remove(&part);
+        let said = Value::map([("part", part.as_str().into()), ("reasons", Value::List(reasons.iter().map(|r| r.as_str().into()).collect()))]);
+        self.journal(tick, event::PART_WOKEN, tx_id, Vec::new(), said);
     }
 
     /// Keeps at most the last `events` events in each of the composition's own journals from now on (NEXUS §20:
@@ -2177,13 +2186,10 @@ impl Composition {
                 ]);
                 self.journal(target_tick, event::TICK_COMMITTED, &tx_id, Vec::new(), said);
                 trace.world_frontier = Some(f.clone());
-                // The wakes this tick took effect for are spent (NX-02.T2).
-                for (part, reasons) in [(ScheduledPart::Agency, &agency_wake), (ScheduledPart::Narrative, &narrative_wake)] {
-                    if let Some(reasons) = reasons {
-                        self.pending_wakes.remove(&part);
-                        let said = Value::map([("part", part.as_str().into()), ("reasons", Value::List(reasons.iter().map(|r| r.as_str().into()).collect()))]);
-                        self.journal(target_tick, event::PART_WOKEN, &tx_id, Vec::new(), said);
-                    }
+                // A wake is spent by the evaluation it asked for (NX-02.T2): the agency's, its decisions at B2, which
+                // this commit stands for; the narrative's is spent at B5, by an epoch that succeeds.
+                if let Some(reasons) = &agency_wake {
+                    self.spend_wake(ScheduledPart::Agency, reasons, target_tick, &tx_id);
                 }
                 // A receipt that is not terminal is progress, not the outcome (NEXUS §9): a world that resolves
                 // intents inside its tick answers `queued`, and the final receipt is read at the next B4.
@@ -2385,7 +2391,14 @@ impl Composition {
         let suspended_before_epoch = self.narrative_suspended();
         let narrative_epoch = match narrative.as_deref_mut().filter(|_| narrative_due) {
             Some(nar) => match nar.run_epoch(world, observer, budget) {
-                Ok(epoch) => Some(epoch),
+                Ok(epoch) => {
+                    // The narrative was evaluated: its wake is spent here, and only here (NX-02.T2). An epoch that fails,
+                    // or a tick that fails before B5, leaves it owed.
+                    if let Some(reasons) = &narrative_wake {
+                        self.spend_wake(ScheduledPart::Narrative, reasons, target_tick, &tx_id);
+                    }
+                    Some(epoch)
+                }
                 // A suspended narrative's failing epoch is contained (I-23): the scope stays suspended, B6 is
                 // skipped for it, and the others complete their tick.
                 Err(_) if suspended_before_epoch => None,
