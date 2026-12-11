@@ -375,8 +375,10 @@ impl Composition {
         }
     }
 
-    /// Requests an early evaluation of `part` on the next tick regardless of its [`PartSchedule`] (NX-02.T2). A reason
-    /// already waiting for the part is not added twice.
+    /// Requests an early evaluation of `part` on the next tick it takes part in, regardless of its [`PartSchedule`]
+    /// (NX-02.T2). The wake is spent, and journaled `coordinator.part_woken`, by the tick that commits with the part
+    /// taking part: a tick the host steps without the part (not passed, or the agency's scope suspended) or one that
+    /// fails leaves it owed. A reason already waiting for the part is not added twice.
     pub fn wake(&mut self, part: ScheduledPart, reason: impl Into<String>) {
         let reason = reason.into();
         let reasons = self.pending_wakes.entry(part).or_default();
@@ -1828,14 +1830,16 @@ impl Composition {
         // for an agency whose scope is suspended waits with its inputs: it takes effect at the first tick the agency
         // takes part in.
         let agency_suspended = self.agency_suspended();
-        // A wake is taken when the tick commits: one owed to a tick that fails is still owed at the next.
-        let agency_wake = if agency_suspended { None } else { self.pending_wakes.get(&ScheduledPart::Agency).cloned() };
+        // A wake is taken when the tick commits: one owed to a tick that fails is still owed at the next. It is taken
+        // only by a tick its part takes part in (NX-02.T2: the wake asks an evaluation of the part): one the host steps
+        // without the part (not passed) evaluates nothing of it, and the wake waits for the first tick that does.
+        let agency_wake = if agency_suspended || agency.is_none() { None } else { self.pending_wakes.get(&ScheduledPart::Agency).cloned() };
         let agency_woken = agency_wake.is_some();
         let agency_due = agency_woken
             || self.agency_schedule.as_ref().map_or(true, |s| s.is_due_in_range(prev_tick, target_tick, self.agency_tick_unit));
         let agency_active = !agency_suspended && agency_due;
 
-        let narrative_wake = self.pending_wakes.get(&ScheduledPart::Narrative).cloned();
+        let narrative_wake = if narrative.is_none() { None } else { self.pending_wakes.get(&ScheduledPart::Narrative).cloned() };
         let narrative_woken = narrative_wake.is_some();
         let narrative_due = narrative_woken
             || self.narrative_schedule.as_ref().map_or(true, |s| s.is_due_in_range(prev_tick, target_tick, self.narrative_tick_unit));

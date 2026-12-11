@@ -883,3 +883,74 @@ fn advance_to_steps_the_world_one_of_its_ticks_at_a_time_and_equals_stepping_by_
         assert_eq!(strip(&comp2), strip(&comp1), "the composition stands where stepping by ones leaves it");
     }
 }
+
+/// The wakes the coordinator's checkpoint holds, by part name.
+fn wakes_owed(comp: &Composition) -> BTreeMap<String, Value> {
+    comp.checkpoint().get("payload").and_then(|p| p.get("wakes")).and_then(Value::as_map).cloned().unwrap_or_default()
+}
+
+/// The parts the coordinator's journal says were woken, each with the tick it says.
+fn woken_in_journal(comp: &Composition) -> Vec<(String, Tick)> {
+    Provider::read_events(comp, nexus::journal::COORDINATOR, 0, None, &nexus::EventFilter::any(), &Observer::unrestricted("inspector"), 10_000)
+        .unwrap()
+        .events
+        .iter()
+        .filter(|e| e.event_type == nexus::coordinator::event::PART_WOKEN)
+        .map(|e| (e.payload.get("part").and_then(Value::as_str).unwrap_or_default().to_string(), e.tick))
+        .collect()
+}
+
+#[test]
+fn a_wake_waits_for_a_tick_its_part_takes_part_in_and_is_spent_there() {
+    // NX-02.T2: "A change that requires an earlier evaluation wakes the affected component according to the policy."
+    // `Composition::wake` asks an early evaluation of the part. A tick the host steps without that part (it holds the
+    // part out: not passed to `step_tick`) evaluates nothing of it, so the wake is not spent there: it stays owed, in
+    // the coordinator's checkpoint, the journal says no part was woken, and the wake is spent at the first tick the
+    // part takes part in, which runs it before its interval.
+    let slots = Slots {
+        clock: "host:clock".into(),
+        world: Some("world:1".into()),
+        agency: Some("agency:1".into()),
+        narrative: Some("narrative:1".into()),
+        ..Slots::default()
+    };
+    let obs = Observer::unrestricted("coord");
+    let mut world = ClockWorld::new("world:1");
+    let mut comp = Composition::new("sess:wait", &slots, &[&world]).unwrap();
+    comp.set_schedule(ScheduledPart::Agency, PartSchedule::every(10).unwrap());
+    comp.set_schedule(ScheduledPart::Narrative, PartSchedule::every(10).unwrap());
+    let (mut agency, mut narrative) = (TrackingAgency::new(), TrackingNarrative::new());
+    comp.step_tick(&mut world, Some(&mut agency), Some(&mut narrative), &obs, 1, 100).unwrap();
+    assert!(agency.ran_ticks.is_empty() && narrative.ran_ticks.is_empty(), "neither part is due before tick 10");
+
+    comp.wake(ScheduledPart::Agency, "host:look");
+    comp.wake(ScheduledPart::Narrative, "host:story");
+    // Tick 2: the host holds both parts out.
+    comp.step_tick(&mut world, None, None, &obs, 2, 100).unwrap();
+    let owed = wakes_owed(&comp);
+    assert_eq!(owed.get("agency"), Some(&Value::List(vec!["host:look".into()])), "the agency's wake is still owed: {owed:?}");
+    assert_eq!(owed.get("narrative"), Some(&Value::List(vec!["host:story".into()])), "the narrative's wake is still owed: {owed:?}");
+    assert!(woken_in_journal(&comp).is_empty(), "no part was woken, and the journal says none was: {:?}", woken_in_journal(&comp));
+
+    // Tick 3: the narrative takes part, the agency is still held out: only the narrative's wake is spent.
+    comp.step_tick(&mut world, None, Some(&mut narrative), &obs, 3, 100).unwrap();
+    assert_eq!(narrative.ran_ticks, vec![3], "the woken narrative runs at the first tick it takes part in");
+    assert_eq!(wakes_owed(&comp).keys().cloned().collect::<Vec<_>>(), vec!["agency".to_string()], "the narrative's wake is spent, the agency's still owed");
+    assert_eq!(woken_in_journal(&comp), vec![("narrative".to_string(), 3)]);
+
+    // The wake still owed survives the coordinator's checkpoint.
+    let saved = comp.checkpoint();
+    let mut comp = Composition::new("sess:wait", &slots, &[&world]).unwrap();
+    comp.set_schedule(ScheduledPart::Agency, PartSchedule::every(10).unwrap());
+    comp.set_schedule(ScheduledPart::Narrative, PartSchedule::every(10).unwrap());
+    comp.restore(&saved).unwrap();
+
+    // Tick 4: the agency takes part and runs, woken; tick 5: its interval governs again.
+    for t in 4..=5 {
+        comp.step_tick(&mut world, Some(&mut agency), Some(&mut narrative), &obs, t, 100).unwrap();
+    }
+    assert_eq!(agency.ran_ticks, vec![4], "the agency runs at tick 4, the first tick it takes part in, and not at 5");
+    assert_eq!(narrative.ran_ticks, vec![3], "the narrative's wake was spent once");
+    assert!(wakes_owed(&comp).is_empty(), "nothing is owed");
+    assert_eq!(woken_in_journal(&comp), vec![("narrative".to_string(), 3), ("agency".to_string(), 4)], "each wake journaled once, at the tick it took effect");
+}
