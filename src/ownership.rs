@@ -123,7 +123,7 @@ impl Authority {
         Authority::ALL.into_iter().find(|a| a.as_str() == s)
     }
 
-    fn exclusive(self) -> bool {
+    pub(crate) fn exclusive(self) -> bool {
         self != Authority::Read
     }
 }

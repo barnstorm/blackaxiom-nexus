@@ -3649,3 +3649,133 @@ fn nexus14_while_a_graph_holds_an_operation_for_an_actor_the_agency_s_own_intent
     assert_eq!(by_op["op:hang_other"], (Status::Completed, None), "actor:2's is not the graph's");
     assert_eq!(world.intents.iter().map(|i| i.operation_id.as_str()).collect::<Vec<_>>(), vec!["op:act", "op:belief", "op:hang_other"]);
 }
+
+#[test]
+fn nexus14_an_assignment_for_either_of_an_actor_s_names_fences_and_routes_by_both() {
+    // NX-01.T2: "An unauthorized or rejected intent does not mutate the world. The caller receives a defined outcome."
+    // AUTH-005: one controller per agent and scope; NEXUS 7 ("Register ownership of each mutable field family and
+    // operation type ... Separate ... decision authority, and execution authority"); NEXUS 13 ("Preserve entity
+    // identity"); NEXUS 14 ("Direct execution requires assigned authority and an executor"). An actor goes by two names,
+    // its agent id and its world entity (`register_identity`). Content names an actor in an assignment by its world
+    // entity (`individual:jessen`), the agency names it by its agent id. Whichever name the assignment is keyed by, and
+    // whether it was made by the host or by content, before or after the identity was registered, or before a checkpoint
+    // the composition was restored from: the agency's intent of the operation is refused NOT_AUTHORISED by either name
+    // and never reaches the world, and the holder graph's request naming the actor by either name is executed directly.
+    #[derive(Clone, Copy, Debug)]
+    enum By {
+        Host,
+        Content,
+    }
+    let b3_slots = Slots { clock: "host:clock".into(), world: Some("ext:world".into()), agency: Some("agency:1".into()), ..Slots::default() };
+    let b6_slots = Slots { narrative: Some("narrative:1".into()), ..b3_slots.clone() };
+    let build = |session: &str, slots: &Slots, key: &str, by: By, identity_first: bool| {
+        let mut comp = Composition::new(session, slots, &[&ExternalWorld::new("ext:world")]).unwrap();
+        comp.register_decision_controller("actor:1", "agency:1").unwrap();
+        if identity_first {
+            comp.register_identity("actor:1", "entity:1").unwrap();
+        }
+        match by {
+            By::Content => {
+                let mut grant = gallows_grant();
+                if let Value::Map(m) = &mut grant {
+                    m.insert("actors".into(), Value::List(vec![key.into()]));
+                }
+                comp.declare_operations(&direct_execution_vocabulary(grant)).unwrap();
+            }
+            By::Host => {
+                comp.declare_operations(&direct_execution_vocabulary(Value::map([]))).unwrap();
+                comp.assign_execution_authority("example:hang", Some(key), "graph:gallows").unwrap();
+            }
+        }
+        if !identity_first {
+            comp.register_identity("actor:1", "entity:1").unwrap();
+        }
+        comp
+    };
+    let restored = |comp: &Composition, session: &str, slots: &Slots| {
+        let saved = comp.checkpoint();
+        let mut fresh = Composition::new(session, slots, &[&ExternalWorld::new("ext:world")]).unwrap();
+        fresh.restore(&saved).unwrap();
+        fresh
+    };
+    // B3: the agency's intents of the assigned operation, by either name, are refused; its other action is not.
+    let fence = |mut comp: Composition, case: &str| {
+        let mut world = ExternalWorld::new("ext:world");
+        let mut agency = ScriptedAgency::default();
+        agency.script.insert(
+            1,
+            vec![of_type("op:hang_by_id", "example:hang", "actor:1", None), of_type("op:hang_by_entity", "example:hang", "entity:1", None), of_type("op:other", "example:act", "actor:1", None)],
+        );
+        let rep = comp.step_tick(&mut world, Some(&mut agency), None, &Observer::unrestricted("coord"), 1, 100).unwrap();
+        let by_op: BTreeMap<&str, (Status, Option<ErrorCode>)> = rep.submitted_receipts.iter().map(|r| (r.operation_id.as_str(), (r.status, r.code))).collect();
+        assert_eq!(by_op["op:hang_by_id"], (Status::Rejected, Some(ErrorCode::NotAuthorised)), "{case}: the intent naming the agent id");
+        assert_eq!(by_op["op:hang_by_entity"], (Status::Rejected, Some(ErrorCode::NotAuthorised)), "{case}: the intent naming the world entity");
+        assert!(rep.submitted_receipts.iter().filter(|r| r.operation_id.starts_with("op:hang")).all(|r| r.message.contains("graph:gallows")), "{case}: each refusal names the holder");
+        assert_eq!(by_op["op:other"], (Status::Completed, None), "{case}: the actor's other action stays the agency's");
+        assert_eq!(world.intents.iter().map(|i| i.operation_id.as_str()).collect::<Vec<_>>(), vec!["op:other"], "{case}: world.submit is never called for the refused");
+        assert!(world.status("op:hang_by_id").is_err() && world.status("op:hang_by_entity").is_err(), "{case}: the world holds no record of them");
+        assert!(
+            agency.outcomes.iter().filter(|r| r.code == Some(ErrorCode::NotAuthorised)).map(|r| r.operation_id.as_str()).collect::<BTreeSet<_>>()
+                == BTreeSet::from(["op:hang_by_id", "op:hang_by_entity"]),
+            "{case}: the agency is told of both refusals"
+        );
+    };
+    // B6: the holder graph's requests naming the actor by either name go to the world; another graph's is asked.
+    let route = |mut comp: Composition, session: &str, case: &str| {
+        let (rep, asked, intents) = route_once(
+            &mut comp,
+            vec![
+                graph_request("req:by_id", "graph:gallows", "example:hang", "actor:1"),
+                graph_request("req:by_entity", "graph:gallows", "example:hang", "entity:1"),
+                graph_request("req:other_graph", "graph:other", "example:hang", "actor:1"),
+            ],
+        );
+        assert_eq!(asked, vec!["req:other_graph".to_string()], "{case}: only another graph's request is put to the decision authority");
+        assert_eq!(
+            intents.iter().map(|i| i.operation_id.clone()).collect::<Vec<_>>(),
+            vec![format!("{session}:request:req:by_id"), format!("{session}:request:req:by_entity")],
+            "{case}: both of the holder's requests are executed directly"
+        );
+        assert_eq!((routing(&rep, "req:by_id"), routing(&rep, "req:by_entity")), ("completed".into(), "completed".into()), "{case}");
+        assert_eq!(routing(&rep, "req:other_graph"), "refused:NO_DECISION_HANDLER".into(), "{case}");
+    };
+    for key in ["entity:1", "actor:1"] {
+        for by in [By::Host, By::Content] {
+            for identity_first in [true, false] {
+                let case = format!("assignment for {key} by {by:?}, identity registered {}", if identity_first { "first" } else { "after" });
+                fence(build("sess:b3", &b3_slots, key, by, identity_first), &case);
+                route(build("sess:b6", &b6_slots, key, by, identity_first), "sess:b6", &case);
+                let restored_case = format!("{case}, after a checkpoint restore");
+                fence(restored(&build("sess:b3", &b3_slots, key, by, identity_first), "sess:b3", &b3_slots), &restored_case);
+                route(restored(&build("sess:b6", &b6_slots, key, by, identity_first), "sess:b6", &b6_slots), "sess:b6", &restored_case);
+            }
+        }
+    }
+
+    // One holder per operation and actor, whichever name each assignment uses (AUTH-005, I-05): two holders of one
+    // operation for one actor by its two names are refused, by the host, by content, and by an identity that would join
+    // them; a refusal changes nothing.
+    let mut comp = build("sess:clash", &b3_slots, "entity:1", By::Host, true);
+    assert_eq!(comp.assign_execution_authority("example:hang", Some("actor:1"), "graph:rival").unwrap_err().code, ErrorCode::DuplicateConflict, "the host, by the other name");
+    assert_eq!(comp.ownership.owner("example:hang", Authority::Execution, Some("actor:1")), None, "nothing registered for actor:1");
+    let mut rival = gallows_grant();
+    if let Value::Map(m) = &mut rival {
+        m.insert("holder".into(), "graph:rival".into());
+    }
+    assert_eq!(comp.declare_operations(&direct_execution_vocabulary(rival)).unwrap_err().code, ErrorCode::DuplicateConflict, "content, by the other name");
+    assert_eq!(comp.ownership.owner("example:hang", Authority::Execution, Some("actor:1")), None, "nothing declared");
+    comp.assign_execution_authority("example:hang", Some("actor:1"), "graph:gallows").unwrap();
+    let mut comp = Composition::new("sess:join", &b3_slots, &[&ExternalWorld::new("ext:world")]).unwrap();
+    comp.assign_execution_authority("example:hang", Some("entity:1"), "graph:gallows").unwrap();
+    comp.assign_execution_authority("example:hang", Some("actor:1"), "graph:rival").unwrap();
+    assert_eq!(comp.register_identity("actor:1", "entity:1").unwrap_err().code, ErrorCode::DuplicateConflict, "an identity that joins two holders of one operation");
+    assert!(comp.register_identity("actor:2", "entity:2").is_ok(), "another identity is not refused");
+    fence_refusal_left_nothing(&comp);
+}
+
+/// After `register_identity` refused to join two holders, `entity:1` is no actor's: the map holds only `entity:2`.
+fn fence_refusal_left_nothing(comp: &Composition) {
+    let saved = comp.checkpoint();
+    let ids = saved.get("payload").and_then(|p| p.get("identities")).cloned().unwrap_or(Value::Null);
+    assert_eq!(ids, Value::map([("entity:2", "actor:2".into())]), "the refused identity is not registered");
+}

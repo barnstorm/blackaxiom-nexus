@@ -297,6 +297,9 @@ pub struct Composition {
     /// actor. An intent that names the actor by its world entity is judged as the actor's ([`register_identity`]
     /// (Self::register_identity)). Kept in the coordinator's checkpoint, as the operation scopes are.
     identities: BTreeMap<String, String>,
+    /// The same map the other way, actor -> world entity, so that an authority keyed by an actor's world entity is
+    /// found for an intent or a request that names the actor by its agent id. Derived from `identities`, never saved.
+    entities: BTreeMap<String, String>,
 }
 
 impl Composition {
@@ -383,6 +386,7 @@ impl Composition {
             decision_observer: None,
             operation_scopes: BTreeMap::new(),
             identities: BTreeMap::new(),
+            entities: BTreeMap::new(),
         })
     }
 
@@ -648,6 +652,7 @@ impl Composition {
                 Self::assign_into(&mut ownership, &operation, actor.as_deref(), &holder)?;
             }
         }
+        Self::check_names_agree(&ownership, &self.identities)?;
         let mut declared = Vec::new();
         for symbol in vocabulary.of_kind(SymbolKind::Action) {
             let scopes = match symbol.definition.get("authority") {
@@ -737,9 +742,15 @@ impl Composition {
     /// ([`hand_off`](Self::hand_off)). Content declares the same in the shared vocabulary
     /// ([`declare_operations`](Self::declare_operations)). The same assignment again changes nothing. Refused, with
     /// nothing changed: an empty name or a state family as the operation (`InvalidSchema`), and another holder of an
-    /// overlapping assignment (`DuplicateConflict`; for any actor overlaps for each).
+    /// overlapping assignment (`DuplicateConflict`; for any actor overlaps for each, and an actor's agent id overlaps its
+    /// registered world entity). The actor may be named by its agent id or its world entity ([`register_identity`]
+    /// (Self::register_identity)): the assignment covers the actor by both names, whichever it is keyed by.
     pub fn assign_execution_authority(&mut self, operation: &str, actor: Option<&str>, holder: &str) -> Result<()> {
-        Self::assign_into(&mut self.ownership, operation, actor, holder)
+        let mut ownership = self.ownership.clone();
+        Self::assign_into(&mut ownership, operation, actor, holder)?;
+        Self::check_names_agree(&ownership, &self.identities)?;
+        self.ownership = ownership;
+        Ok(())
     }
 
     /// Ends an assignment made by [`assign_execution_authority`](Self::assign_execution_authority) or declared by content,
@@ -757,21 +768,69 @@ impl Composition {
         if graph.is_empty() {
             return false;
         }
-        let actor = self.identities.get(named).map_or(named, String::as_str);
-        [named, actor].into_iter().any(|a| {
-            self.ownership.owner(family::DECISIONS, Authority::Execution, Some(a)) == Some(graph) || self.ownership.owner(action_type, Authority::Execution, Some(a)) == Some(graph)
-        })
+        let (_, names) = self.names_of(named);
+        self.held_by(family::DECISIONS, Authority::Execution, &names) == Some(graph) || self.held_by(action_type, Authority::Execution, &names) == Some(graph)
     }
 
-    /// Who holds the execution authority over `action_type` for the actor named, by either name, where it is assigned.
-    fn operation_executor(&self, named: &str, actor: &str, action_type: &str) -> Option<&str> {
-        self.ownership.owner(action_type, Authority::Execution, Some(actor)).or_else(|| self.ownership.owner(action_type, Authority::Execution, Some(named)))
+    /// The actor a name stands for, and every name it goes by: its agent id, its registered world entity, and the name
+    /// given (NEXUS 13: "Preserve entity identity"). `named` may be either; an unregistered name is an actor's own and
+    /// its only name.
+    fn names_of<'a>(&'a self, named: &'a str) -> (&'a str, Vec<&'a str>) {
+        let actor = self.identities.get(named).map_or(named, String::as_str);
+        let mut names = vec![actor];
+        if let Some(entity) = self.entities.get(actor) {
+            names.push(entity.as_str());
+        }
+        if !names.contains(&named) {
+            names.push(named);
+        }
+        (actor, names)
+    }
+
+    /// Who holds `authority` over `family` (a state family or an operation type) for the actor that goes by `names`,
+    /// whichever of its names the grant is keyed by, or for any actor. Two holders for one actor by its two names are
+    /// refused where they would meet ([`check_names_agree`](Self::check_names_agree)), so the first found is the holder.
+    fn held_by<'a>(&'a self, family: &str, authority: Authority, names: &[&str]) -> Option<&'a str> {
+        names.iter().find_map(|a| self.ownership.owner(family, authority, Some(a)))
+    }
+
+    /// Refuses (`DuplicateConflict`, AUTH-005, I-05) an authority map in which one actor's exclusive authority over one
+    /// family or operation type is held by two holders under its two names, given the identities `identities` (world
+    /// entity -> actor). Run before an assignment, a declaration or an identity takes effect.
+    fn check_names_agree(ownership: &OwnershipMap, identities: &BTreeMap<String, String>) -> Result<()> {
+        let grants: Vec<_> = ownership.grants().filter(|g| g.authority.exclusive() && g.partition.is_some()).collect();
+        for g in &grants {
+            let entity = g.partition.as_deref().unwrap_or_default();
+            let Some(actor) = identities.get(entity) else { continue };
+            if let Some(other) = grants.iter().find(|o| o.family == g.family && o.authority == g.authority && o.partition.as_deref() == Some(actor.as_str()) && o.owner != g.owner) {
+                return Err(NexusError::new(
+                    ErrorCode::DuplicateConflict,
+                    format!(
+                        "{} authority over {} for {actor} is {}'s by its agent id and {}'s by its world entity {entity}: one holder per actor (AUTH-005)",
+                        g.authority.as_str(),
+                        g.family,
+                        other.owner,
+                        g.owner
+                    ),
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    /// Sets the identity map (world entity -> actor) and the map the other way.
+    fn set_identities(&mut self, identities: BTreeMap<String, String>) {
+        self.entities = identities.iter().map(|(entity, actor)| (actor.clone(), entity.clone())).collect();
+        self.identities = identities;
     }
 
     /// Registers that `actor_id` is the world entity `entity` (the host's identity map: the symbol file's `bindings`),
     /// so that B3 judges an intent naming the entity as the actor's (NEXUS 7: one controller per agent, whichever
-    /// identifier names it; NEXUS 13: "Preserve entity identity"). The same pair again changes nothing; an actor or an
-    /// entity already registered with another is refused (`DuplicateConflict`), an empty name (`InvalidSchema`).
+    /// identifier names it; NEXUS 13: "Preserve entity identity"), and so that an authority keyed by either name (a
+    /// hand-over, a decision controller, an execution assignment) is found for an intent or a request naming the other.
+    /// The same pair again changes nothing; refused (`DuplicateConflict`), with nothing registered: an actor or an
+    /// entity already registered with another, and a pair that would join two holders of one exclusive authority (one
+    /// keyed by the agent id, the other by the entity; AUTH-005). An empty name is refused (`InvalidSchema`).
     pub fn register_identity(&mut self, actor_id: &str, entity: &str) -> Result<()> {
         if actor_id.is_empty() || entity.is_empty() {
             return Err(NexusError::new(ErrorCode::InvalidSchema, "an identity names an actor and its world entity"));
@@ -782,7 +841,10 @@ impl Composition {
         if let Some((held, _)) = self.identities.iter().find(|(e, a)| a.as_str() == actor_id && e.as_str() != entity) {
             return Err(NexusError::new(ErrorCode::DuplicateConflict, format!("actor {actor_id} is world entity {held}, not {entity}")));
         }
-        self.identities.insert(entity.to_string(), actor_id.to_string());
+        let mut identities = self.identities.clone();
+        identities.insert(entity.to_string(), actor_id.to_string());
+        Self::check_names_agree(&self.ownership, &identities)?;
+        self.set_identities(identities);
         Ok(())
     }
 
@@ -811,9 +873,9 @@ impl Composition {
     /// updates"). An intent that names no actor is the world's to judge.
     fn unauthorised(&self, intent: &Intent) -> Option<NexusError> {
         let named = intent.actor_ref.as_deref()?;
-        let actor = self.identities.get(named).map_or(named, String::as_str);
+        let (actor, names) = self.names_of(named);
         let agency = self.agency_scope.as_deref();
-        if let Some(controller) = self.ownership.owner(family::DECISIONS, Authority::Decision, Some(actor)) {
+        if let Some(controller) = self.held_by(family::DECISIONS, Authority::Decision, &names) {
             if Some(controller) != agency {
                 return Some(NexusError::new(
                     ErrorCode::NotAuthorised,
@@ -823,7 +885,7 @@ impl Composition {
         }
         // An operation whose execution authority for this actor is assigned to another (a graph that carries it out
         // itself, NEXUS 14) is that holder's: the agency's intent of it is not carried out (AUTH-001, AUTH-005).
-        if let Some(holder) = self.operation_executor(named, actor, &intent.action_type) {
+        if let Some(holder) = self.held_by(&intent.action_type, Authority::Execution, &names) {
             if Some(holder) != agency && !self.agency_executors.contains(holder) {
                 return Some(NexusError::new(
                     ErrorCode::NotAuthorised,
@@ -834,7 +896,7 @@ impl Composition {
         if self.writes_decision_state(&intent.action_type) {
             return None;
         }
-        if let Some(executor) = self.ownership.owner(family::DECISIONS, Authority::Execution, Some(actor)) {
+        if let Some(executor) = self.held_by(family::DECISIONS, Authority::Execution, &names) {
             if Some(executor) != agency && !self.agency_executors.contains(executor) {
                 return Some(NexusError::new(
                     ErrorCode::NotAuthorised,
@@ -1109,7 +1171,7 @@ impl Composition {
             self.operation_scopes = operation_scopes;
         }
         if let Some(identities) = identities {
-            self.identities = identities;
+            self.set_identities(identities);
         }
         if let Some(wakes) = wakes {
             self.pending_wakes = wakes;
@@ -1548,7 +1610,7 @@ impl Composition {
         self.coordinator.limits.max_queue_depth = max_queue_depth;
         self.ownership = ownership;
         self.operation_scopes = operation_scopes;
-        self.identities = identities;
+        self.set_identities(identities);
         match decision_observer {
             Some(o) => self.set_decision_observer(o)?,
             None => self.decision_observer = None,
