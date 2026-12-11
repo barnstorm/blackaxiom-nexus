@@ -823,3 +823,100 @@ fn nx03_a_replay_from_a_mid_run_checkpoint_runs_the_real_agency_again_with_the_p
     let d = replay_live(&fewer, &mut start_world.branch(), &mut start_agency.clone()).unwrap().expect_err("an answer missing from the record");
     assert_eq!((d.report.tick, d.report.component.as_str()), (7, "provider:planner"), "{d:?}");
 }
+
+/// An agency that names its actor by the actor's world entity (a host's `performs` route): each tick a write of the
+/// actor's belief and an action.
+struct EntityAgency;
+
+impl DecisionCollector for EntityAgency {
+    fn collect_decisions(&mut self, tx_id: &str, tick: Tick, _world: &dyn Provider, _observer: &Observer, _budget: usize) -> Result<Vec<Intent>> {
+        let tx = tx_id.rsplit(':').next().unwrap_or(tx_id).to_string();
+        let intent = |n: &str, action: &str| Intent {
+            operation_id: format!("op:{tx}:{n}"),
+            issuer_id: "agency:1".into(),
+            actor_ref: Some("entity:1".into()),
+            action_type: action.into(),
+            schema_version: 1,
+            effective_tick: Some(tick),
+            expected_revisions: BTreeMap::new(),
+            execution_epoch: Some(1),
+            parameters: Value::map([("tick", tick.into())]),
+        };
+        Ok(vec![intent("belief", "example:set_belief"), intent("act", "example:act")])
+    }
+    fn commit_decisions(&mut self, _tx_id: &str) -> Result<()> {
+        Ok(())
+    }
+    fn abort_decisions(&mut self, _tx_id: &str) -> Result<()> {
+        Ok(())
+    }
+    fn observe_events(&mut self, _events: &[Event]) -> Result<()> {
+        Ok(())
+    }
+    fn apply_outcome(&mut self, _receipt: &Receipt) -> Result<()> {
+        Ok(())
+    }
+}
+
+#[test]
+fn nx01_t2_the_operations_and_identities_b3_fences_by_are_kept_with_each_step_and_a_replay_fences_the_same() {
+    // NX-01.T2 with NEXUS 19 ("Record ... scheduling order"): what B3 judges an intent by (the state family each
+    // operation type writes, the actors' identities) is the host's configuration, kept with each recorded step, so a
+    // replay into a fresh composition refuses and commits what the run did. A record without it replays otherwise, and
+    // the first divergence says so.
+    let obs = Observer::unrestricted("coord");
+    let mut world = BranchableWorld::new("world:1");
+    let start = world.branch();
+    let mut comp = Composition::new("sess:fence", &slots(), &[&world]).unwrap();
+    comp.register_decision_controller("actor:1", "agency:1").unwrap();
+    let mut vocabulary = nexus::builtin_vocabulary();
+    for (action, scope) in [("example:set_belief", family::BELIEFS), ("example:act", family::ENTITIES)] {
+        vocabulary.define(nexus::Symbol::new(nexus::SymbolKind::Action, action, "example:world", "1", Value::map([("authority", scope.into())])).unwrap()).unwrap();
+    }
+    comp.declare_operations(&vocabulary).unwrap();
+    comp.register_identity("actor:1", "entity:1").unwrap();
+    let mut record = comp.begin_run(&world, versions(), Value::Null).unwrap();
+    let claim = HandoffRequest {
+        actor_id: "actor:1".into(),
+        operation_id: "host:claim:1".into(),
+        from_executor: "executor:default".into(),
+        to_executor: "host:view".into(),
+        revoked_epoch: 1,
+        granted_epoch: 2,
+        checkpoint_version: 1,
+        checkpoint: Value::map([]),
+        resource_claims: Vec::new(),
+    };
+    comp.hand_off_recorded(&mut Executors { calls: 0 }, claim, &mut record).unwrap();
+    let mut reports = Vec::new();
+    for tick in 1..=2 {
+        reports.push(comp.step_tick_recorded(None, &mut world, Some(&mut EntityAgency), None, &obs, tick, 100, &mut record).unwrap());
+    }
+    for (t, rep) in reports.iter().enumerate() {
+        let by_op: BTreeMap<&str, (Status, Option<ErrorCode>)> = rep.submitted_receipts.iter().map(|r| (r.operation_id.as_str(), (r.status, r.code))).collect();
+        assert_eq!(by_op[format!("op:{}:belief", t + 1).as_str()], (Status::Completed, None), "the belief write reaches the world");
+        assert_eq!(by_op[format!("op:{}:act", t + 1).as_str()], (Status::Rejected, Some(ErrorCode::NotAuthorised)), "the action is the executor's");
+    }
+    let scheduling = match &record.entries[1] {
+        RunEntry::Step(s) => s.scheduling.clone(),
+        other => panic!("{other:?}"),
+    };
+    assert_eq!(scheduling.get("identities").and_then(|i| i.get("entity:1")).and_then(Value::as_str), Some("actor:1"));
+    assert!(scheduling.get("operation_scopes").and_then(|o| o.get("example:set_belief")).is_some());
+
+    let replayed = Composition::replay(&record, &slots(), &mut start.branch(), None, &versions(), &Value::Null).unwrap();
+    assert_eq!(replayed.map_err(|d| d.report), Ok(reports), "the replay refuses and commits what the run did");
+
+    // A record whose steps lack what B3 fences by: the replay's B3 takes the belief write for an action, and diverges.
+    let mut bare = record.clone();
+    for entry in &mut bare.entries {
+        if let RunEntry::Step(s) = entry {
+            if let Value::Map(m) = &mut s.scheduling {
+                m.remove("operation_scopes");
+                m.remove("identities");
+            }
+        }
+    }
+    let d = Composition::replay(&bare, &slots(), &mut start.branch(), None, &versions(), &Value::Null).unwrap().expect_err("a replay that fences otherwise diverges");
+    assert_eq!((d.report.tick, d.report.component.as_str()), (1, "world"), "{d:?}");
+}

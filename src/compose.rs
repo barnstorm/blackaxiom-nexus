@@ -17,6 +17,7 @@ use crate::message::{req, req_int, req_str, str_list, Event, Intent, Receipt, St
 use crate::ownership::{family, Authority, OwnershipMap, Slots};
 use crate::provider::{cap, journal, ClockMode, EventFilter, EventPage, Journal, Observer, ProjectionPage, Provider, ServiceDescriptor, INSPECTION};
 use crate::value::Value;
+use crate::vocabulary::{SymbolKind, Vocabulary};
 use std::collections::{BTreeMap, BTreeSet};
 
 /// The reason the composition gives when it asks the world to cancel an intent it submitted this tick: the tick
@@ -285,6 +286,15 @@ pub struct Composition {
     /// The observer the agency reads through, as the host registered it (NEXUS 8, 15): never unrestricted. None: the
     /// agency's own id and no policy. Configuration, like the intervals: set again by the host after a restore.
     decision_observer: Option<Observer>,
+    /// The state families each operation type writes, as the shared vocabulary's action signatures name them (their
+    /// `authority`; NEXUS 7: "Register ownership of each mutable field family and operation type"; NEXUS 15). What B3
+    /// judges an intent by: a write of agency's decision state, or an action an executor carries out. Configuration,
+    /// declared by the host ([`declare_operations`](Self::declare_operations)) and declared again after a restore.
+    operation_scopes: BTreeMap<String, Vec<String>>,
+    /// Each actor's world entity, as the host knows its identity map (the symbol file's `bindings`): world entity ->
+    /// actor. An intent that names the actor by its world entity is judged as the actor's ([`register_identity`]
+    /// (Self::register_identity)). Configuration, registered again by the host after a restore.
+    identities: BTreeMap<String, String>,
 }
 
 impl Composition {
@@ -369,6 +379,8 @@ impl Composition {
             agency_executors: BTreeSet::new(),
             owed_commits: Vec::new(),
             decision_observer: None,
+            operation_scopes: BTreeMap::new(),
+            identities: BTreeMap::new(),
         })
     }
 
@@ -600,6 +612,51 @@ impl Composition {
         Ok(base.reading_for(actors))
     }
 
+    /// Declares, from the shared vocabulary (NEXUS 15: the registry's action signatures and authority scopes), which
+    /// state family each operation type writes: an `action` symbol's `authority` (a family name, or a list of them).
+    /// B3 judges an intent by it (NEXUS 7: "Register ownership of each mutable field family and operation type"): an
+    /// operation type every one of whose families is persistent decision state the world holds for agency
+    /// ([`family::AGENCY_UPDATES`]: beliefs and goals) is a write of the agency's decision state, which needs decision
+    /// authority over the actor only; any other operation type naming an actor, one the vocabulary gives no
+    /// `authority` included, is an action an executor carries out. Declaring again adds and replaces by name; an
+    /// `authority` that is not a family name or a list of them is refused (`InvalidSchema`) with nothing declared.
+    pub fn declare_operations(&mut self, vocabulary: &Vocabulary) -> Result<()> {
+        let mut declared = Vec::new();
+        for symbol in vocabulary.of_kind(SymbolKind::Action) {
+            let scopes = match symbol.definition.get("authority") {
+                None | Some(Value::Null) => continue,
+                Some(Value::Str(s)) if !s.is_empty() => vec![s.clone()],
+                Some(Value::List(l)) if !l.is_empty() && l.iter().all(|x| x.as_str().is_some_and(|s| !s.is_empty())) => {
+                    l.iter().filter_map(Value::as_str).map(str::to_string).collect()
+                }
+                Some(_) => {
+                    return Err(NexusError::new(ErrorCode::InvalidSchema, format!("action {}: `authority` names a state family or a list of them", symbol.id)));
+                }
+            };
+            declared.push((symbol.id.clone(), scopes));
+        }
+        self.operation_scopes.extend(declared);
+        Ok(())
+    }
+
+    /// Registers that `actor_id` is the world entity `entity` (the host's identity map: the symbol file's `bindings`),
+    /// so that B3 judges an intent naming the entity as the actor's (NEXUS 7: one controller per agent, whichever
+    /// identifier names it; NEXUS 13: "Preserve entity identity"). The same pair again changes nothing; an actor or an
+    /// entity already registered with another is refused (`DuplicateConflict`), an empty name (`InvalidSchema`).
+    pub fn register_identity(&mut self, actor_id: &str, entity: &str) -> Result<()> {
+        if actor_id.is_empty() || entity.is_empty() {
+            return Err(NexusError::new(ErrorCode::InvalidSchema, "an identity names an actor and its world entity"));
+        }
+        if let Some(held) = self.identities.get(entity).filter(|a| a.as_str() != actor_id) {
+            return Err(NexusError::new(ErrorCode::DuplicateConflict, format!("world entity {entity} is actor {held}'s, not {actor_id}'s")));
+        }
+        if let Some((held, _)) = self.identities.iter().find(|(e, a)| a.as_str() == actor_id && e.as_str() != entity) {
+            return Err(NexusError::new(ErrorCode::DuplicateConflict, format!("actor {actor_id} is world entity {held}, not {entity}")));
+        }
+        self.identities.insert(entity.to_string(), actor_id.to_string());
+        Ok(())
+    }
+
     /// Names an executor that carries out the agency's own actions (NEXUS 13: an abstract executor of the agency's),
     /// so that an actor handed to it is the agency's to act for at B3. The first hand-over of an actor nobody had taken
     /// over teaches the composition the executor it was handed from in the same way; this names one before that.
@@ -607,14 +664,25 @@ impl Composition {
         self.agency_executors.insert(executor.to_string());
     }
 
+    /// Whether an operation type is a write of the agency's decision state to the world that holds it: the vocabulary
+    /// declares that it writes only families of [`family::AGENCY_UPDATES`] ([`declare_operations`]
+    /// (Self::declare_operations)). An operation type the vocabulary gives no family is not.
+    fn writes_decision_state(&self, action_type: &str) -> bool {
+        self.operation_scopes.get(action_type).is_some_and(|scopes| !scopes.is_empty() && scopes.iter().all(|s| family::AGENCY_UPDATES.contains(&s.as_str())))
+    }
+
     /// Why an intent the agency returned at B2 is not the agency's to submit, or none (NEXUS 7, 9; AUTH-001, AUTH-005,
-    /// AUTH-006): it names an actor whose decision controller is registered and is not the agency; or it is an action
-    /// carried out under an execution epoch for an actor whose execution authority a hand-over gave to an executor
-    /// that is not the agency's own. An intent with no execution epoch is carried out by no executor (a write of the
-    /// agency's decision state to the world that owns it, such as a belief or a goal) and needs decision authority
-    /// only. An intent that names no actor is the world's to judge.
+    /// AUTH-006). The actor is the one the intent names, by its agent id or by its world entity ([`register_identity`]
+    /// (Self::register_identity)). The intent is refused when the actor's decision controller is registered and is not
+    /// the agency; or when it is an action an executor carries out (any operation type but a write of the agency's
+    /// decision state, [`writes_decision_state`](Self::writes_decision_state)) for an actor whose execution authority a
+    /// hand-over gave to an executor that is not the agency's own, whatever execution epoch it carries or none: the
+    /// epoch is the issuer's lease, not what the intent is. A write of the actor's beliefs or goals to the world that
+    /// holds them needs decision authority only (NEXUS 7: "Persistent beliefs and goals: PWSE, with authorized A-Life
+    /// updates"). An intent that names no actor is the world's to judge.
     fn unauthorised(&self, intent: &Intent) -> Option<NexusError> {
-        let actor = intent.actor_ref.as_deref()?;
+        let named = intent.actor_ref.as_deref()?;
+        let actor = self.identities.get(named).map_or(named, String::as_str);
         let agency = self.agency_scope.as_deref();
         if let Some(controller) = self.ownership.owner(family::DECISIONS, Authority::Decision, Some(actor)) {
             if Some(controller) != agency {
@@ -624,14 +692,18 @@ impl Composition {
                 ));
             }
         }
-        if intent.execution_epoch.is_some() {
-            if let Some(executor) = self.ownership.owner(family::DECISIONS, Authority::Execution, Some(actor)) {
-                if Some(executor) != agency && !self.agency_executors.contains(executor) {
-                    return Some(NexusError::new(
-                        ErrorCode::NotAuthorised,
-                        format!("execution authority over {actor} was handed to {executor}: the agency's action for it is not carried out (NEXUS 13, AUTH-006)"),
-                    ));
-                }
+        if self.writes_decision_state(&intent.action_type) {
+            return None;
+        }
+        if let Some(executor) = self.ownership.owner(family::DECISIONS, Authority::Execution, Some(actor)) {
+            if Some(executor) != agency && !self.agency_executors.contains(executor) {
+                return Some(NexusError::new(
+                    ErrorCode::NotAuthorised,
+                    format!(
+                        "execution authority over {actor} was handed to {executor}: the agency's action {} for it is not carried out (NEXUS 13, AUTH-006)",
+                        intent.action_type
+                    ),
+                ));
             }
         }
         None
@@ -1150,8 +1222,9 @@ impl Composition {
     }
 
     /// What decides which part takes part in a step, as it stands (NEXUS §19: "scheduling order"): the clock's
-    /// owner, the intervals, the wakes owed, the scopes suspended, the coordinator's limits, the authority map and the
-    /// journals' retention. All of it is the host's to set between steps; a replay sets it again from the record.
+    /// owner, the intervals, the wakes owed, the scopes suspended, the coordinator's limits, the authority map with the
+    /// families each operation type writes and the actors' identities (what B3 fences by), and the journals'
+    /// retention. All of it is the host's to set between steps; a replay sets it again from the record.
     fn scheduling(&self) -> Value {
         let count = |n: usize| Value::from(n.min(i64::MAX as usize) as i64);
         Value::map([
@@ -1163,6 +1236,11 @@ impl Composition {
             ("ownership", self.ownership.to_value()),
             ("journal_retention", count(self.coordinator_journal.retention())),
             ("decision_observer", self.decision_observer.as_ref().map(Observer::to_value).unwrap_or(Value::Null)),
+            (
+                "operation_scopes",
+                Value::Map(self.operation_scopes.iter().map(|(op, scopes)| (op.clone(), Value::List(scopes.iter().map(|s| s.as_str().into()).collect()))).collect()),
+            ),
+            ("identities", Value::Map(self.identities.iter().map(|(entity, actor)| (entity.clone(), actor.as_str().into())).collect())),
         ])
     }
 
@@ -1219,6 +1297,16 @@ impl Composition {
             None | Some(Value::Null) => None,
             Some(o) => Some(Observer::from_value(o)?),
         };
+        // A record made before the operations and the identities were kept has none.
+        let mut operation_scopes = BTreeMap::new();
+        for (op, scopes) in v.get("operation_scopes").and_then(Value::as_map).into_iter().flatten() {
+            let list = scopes.as_list().ok_or_else(|| invalid("an operation's scopes are a list"))?;
+            operation_scopes.insert(op.clone(), list.iter().map(|s| s.as_str().map(str::to_string).ok_or_else(|| invalid("a scope is text"))).collect::<Result<Vec<_>>>()?);
+        }
+        let mut identities = BTreeMap::new();
+        for (entity, actor) in v.get("identities").and_then(Value::as_map).into_iter().flatten() {
+            identities.insert(entity.clone(), actor.as_str().ok_or_else(|| invalid("an identity's actor is text"))?.to_string());
+        }
         self.set_journal_retention(retention)?;
         self.coordinator.set_clock_owner(clock_owner);
         self.agency_schedule = agency_schedule;
@@ -1234,6 +1322,8 @@ impl Composition {
         self.coordinator.limits.max_in_flight = max_in_flight;
         self.coordinator.limits.max_queue_depth = max_queue_depth;
         self.ownership = ownership;
+        self.operation_scopes = operation_scopes;
+        self.identities = identities;
         match decision_observer {
             Some(o) => self.set_decision_observer(o)?,
             None => self.decision_observer = None,

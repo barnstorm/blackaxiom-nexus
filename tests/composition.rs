@@ -2630,17 +2630,38 @@ impl DecisionCollector for ScriptedAgency {
 }
 
 fn act(op: &str, actor: &str, epoch: Option<u64>) -> Intent {
+    of_type(op, "example:act", actor, epoch)
+}
+
+/// An intent of the agency's of `action_type`, naming `actor`, under `epoch` or none.
+fn of_type(op: &str, action_type: &str, actor: &str, epoch: Option<u64>) -> Intent {
     Intent {
         operation_id: op.into(),
         issuer_id: "agency:1".into(),
         actor_ref: Some(actor.into()),
-        action_type: "example:act".into(),
+        action_type: action_type.into(),
         schema_version: 1,
         effective_tick: None,
         expected_revisions: Default::default(),
         execution_epoch: epoch,
         parameters: Value::map([("by", actor.into())]),
     }
+}
+
+/// The shared vocabulary of the test's world: each action with the authority scope (the state family) it writes, as an
+/// action signature names it (NEXUS 15). `example:set_belief` and `example:set_goal` write the persistent beliefs and
+/// goals the world holds for agency (NEXUS 7: "PWSE, with authorized A-Life updates"); `example:act` changes the
+/// world's entities, an action an executor carries out; `example:wave` declares no scope.
+fn operations_vocabulary() -> nexus::Vocabulary {
+    let mut v = nexus::builtin_vocabulary();
+    for (action, scope) in [("example:set_belief", Some(family::BELIEFS)), ("example:set_goal", Some(family::GOALS)), ("example:act", Some(family::ENTITIES)), ("example:wave", None)] {
+        let definition = match scope {
+            Some(s) => Value::map([("authority", s.into())]),
+            None => Value::map([]),
+        };
+        v.define(nexus::Symbol::new(nexus::SymbolKind::Action, action, "example:world", "1", definition).unwrap()).unwrap();
+    }
+    v
 }
 
 #[test]
@@ -2680,6 +2701,7 @@ fn nx01_t2_an_intent_for_an_actor_another_controller_holds_is_refused_at_b3_and_
     let mut world = ExternalWorld::new("ext:world");
     let mut comp = Composition::new("sess:auth2", &slots, &[&world]).unwrap();
     comp.register_decision_controller("actor:1", "agency:1").unwrap();
+    comp.declare_operations(&operations_vocabulary()).unwrap();
     let mut executors = HandoffAgency { leases: LeaseManager::new(), checkpoints: Vec::new(), supports: 1 };
     executors.leases.grant("actor:1", "executor:default").unwrap();
     let mut agency = ScriptedAgency::default();
@@ -2689,9 +2711,9 @@ fn nx01_t2_an_intent_for_an_actor_another_controller_holds_is_refused_at_b3_and_
     assert_eq!(rep.submitted_receipts[0].status, Status::Completed);
     comp.hand_off(&mut executors, handoff("host:claim:1", "executor:default", "host:view", 1, 2, 1)).unwrap();
     // After it the agency returns an action for actor:1 (at the old epoch and at the new one): neither is the agency's
-    // to have carried out. A write of the agency's own decision state for actor:1 (no execution epoch: carried out by
-    // no executor) still goes to the world, as decision authority over actor:1 is still the agency's.
-    agency.script.insert(2, vec![act("op:b", "actor:1", Some(1)), act("op:c", "actor:1", Some(2)), act("op:d", "actor:1", None)]);
+    // to have carried out. A write of the agency's own decision state for actor:1 (a belief: carried out by no
+    // executor) still goes to the world, as decision authority over actor:1 is still the agency's.
+    agency.script.insert(2, vec![act("op:b", "actor:1", Some(1)), act("op:c", "actor:1", Some(2)), of_type("op:d", "example:set_belief", "actor:1", None)]);
     let (events_before, intents_before) = (world.events.len(), world.intents.len());
     let rep = comp.step_tick(&mut world, Some(&mut agency), None, &obs, 2, 100).unwrap();
     let by_op: BTreeMap<&str, (Status, Option<ErrorCode>)> = rep.submitted_receipts.iter().map(|r| (r.operation_id.as_str(), (r.status, r.code))).collect();
@@ -2711,6 +2733,7 @@ fn nx01_t2_an_intent_for_an_actor_another_controller_holds_is_refused_at_b3_and_
     let saved = comp.checkpoint();
     let mut restored = Composition::new("sess:auth2", &slots, &[&world]).unwrap();
     restored.restore(&saved).unwrap();
+    restored.declare_operations(&operations_vocabulary()).unwrap();
     agency.script.insert(4, vec![act("op:f", "actor:1", Some(4))]);
     let rep = restored.step_tick(&mut world, Some(&mut agency), None, &obs, 4, 100).unwrap();
     assert_eq!((rep.submitted_receipts[0].status, rep.submitted_receipts[0].code), (Status::Rejected, Some(ErrorCode::NotAuthorised)));
@@ -3276,4 +3299,98 @@ fn nx03_t4_receipts_the_composition_made_itself_reach_the_agency_once_after_a_fa
         comp.step_tick(&mut world, Some(&mut agency), None, &obs, 3, 100).unwrap();
         assert_eq!(agency.outcomes.len(), 3, "{label}: nothing is applied twice");
     }
+}
+
+#[test]
+fn nx01_t2_execution_authority_is_judged_by_what_the_intent_writes_and_by_the_actor_whichever_identifier_names_it() {
+    // NX-01.T2: "An unauthorized or rejected intent does not mutate the world. The caller receives a defined outcome."
+    // NEXUS 7: "Register ownership of each mutable field family and operation type ... Separate write authority, read
+    // authority, decision authority, and execution authority"; "Persistent beliefs and goals: PWSE, with authorized
+    // A-Life updates"; AUTH-006. The execution epoch on an intent says nothing of what it is (a world may carry its own
+    // decision lease in that field): the composition judges an intent by the state family its operation type writes,
+    // as the shared vocabulary's action signature names it (NEXUS 15). A write of the persistent beliefs or goals the
+    // world holds for agency needs decision authority only; any other intent naming an actor, an operation type that
+    // declares no scope included, is an action an executor carries out and needs execution authority, epoch or none.
+    // The actor is the same whether the intent names it by its agent id or by its world entity, as the host registers
+    // the identity.
+    let slots = Slots { clock: "host:clock".into(), world: Some("ext:world".into()), agency: Some("agency:1".into()), ..Slots::default() };
+    let obs = Observer::unrestricted("coord");
+    for by_entity in [false, true] {
+        let label = format!("named by its world entity {by_entity}");
+        let name = if by_entity { "entity:1" } else { "actor:1" };
+        let mut world = ExternalWorld::new("ext:world");
+        let mut comp = Composition::new("sess:kind", &slots, &[&world]).unwrap();
+        comp.register_decision_controller("actor:1", "agency:1").unwrap();
+        comp.register_decision_controller("actor:2", "host:1").unwrap();
+        comp.declare_operations(&operations_vocabulary()).unwrap();
+        comp.register_identity("actor:1", "entity:1").unwrap();
+        comp.register_identity("actor:2", "entity:2").unwrap();
+        let mut executors = HandoffAgency { leases: LeaseManager::new(), checkpoints: Vec::new(), supports: 1 };
+        executors.leases.grant("actor:1", "executor:default").unwrap();
+        // Tick 1: actor:1 is carried out by the agency's own executor; its actions, under an epoch or none, commit.
+        let mut agency = ScriptedAgency::default();
+        agency.script.insert(1, vec![of_type("op:1a", "example:act", name, None), of_type("op:1b", "example:wave", name, Some(1))]);
+        let rep = comp.step_tick(&mut world, Some(&mut agency), None, &obs, 1, 100).unwrap();
+        assert!(rep.submitted_receipts.iter().all(|r| r.status == Status::Completed), "{label}: {:?}", rep.submitted_receipts);
+        // The host takes actor:1's activity over.
+        comp.hand_off(&mut executors, handoff("host:claim:1", "executor:default", "host:view", 1, 2, 1)).unwrap();
+        // Tick 2: the agency's actions for actor:1 are refused whatever epoch they carry, a declared world action and one
+        // whose type declares no scope alike; its belief and goal writes, under the decision lease's epoch or none, go to
+        // the world. An intent for actor:2, whose decision controller is host:1, is refused by either name.
+        agency.script.insert(
+            2,
+            vec![
+                of_type("op:act", "example:act", name, None),
+                of_type("op:act_epoch", "example:act", name, Some(7)),
+                of_type("op:wave", "example:wave", name, None),
+                of_type("op:belief", "example:set_belief", name, Some(1)),
+                of_type("op:goal", "example:set_goal", name, Some(1)),
+                of_type("op:belief_bare", "example:set_belief", name, None),
+                of_type("op:other", "example:set_belief", if by_entity { "entity:2" } else { "actor:2" }, None),
+            ],
+        );
+        let (intents_before, events_before) = (world.intents.len(), world.events.len());
+        let rep = comp.step_tick(&mut world, Some(&mut agency), None, &obs, 2, 100).unwrap();
+        let by_op: BTreeMap<&str, (Status, Option<ErrorCode>)> = rep.submitted_receipts.iter().map(|r| (r.operation_id.as_str(), (r.status, r.code))).collect();
+        for op in ["op:act", "op:act_epoch", "op:wave", "op:other"] {
+            assert_eq!(by_op[op], (Status::Rejected, Some(ErrorCode::NotAuthorised)), "{label}: {op} is refused");
+        }
+        for op in ["op:belief", "op:goal", "op:belief_bare"] {
+            assert_eq!(by_op[op], (Status::Completed, None), "{label}: {op} is the agency's decision state, written to the world");
+        }
+        let reached: Vec<&str> = world.intents[intents_before..].iter().map(|i| i.operation_id.as_str()).collect();
+        assert_eq!(reached, vec!["op:belief", "op:goal", "op:belief_bare"], "{label}: world.submit is never called for a refused intent");
+        assert_eq!(world.events.len(), events_before + 3, "{label}: only the three writes are committed");
+        let told: Vec<&str> = agency.outcomes.iter().filter(|r| r.code == Some(ErrorCode::NotAuthorised)).map(|r| r.operation_id.as_str()).collect();
+        assert_eq!(told, vec!["op:act", "op:act_epoch", "op:wave", "op:other"], "{label}: the agency is told of each refusal once");
+        let refused = rep.submitted_receipts.iter().find(|r| r.operation_id == "op:act").unwrap();
+        assert!(refused.message.contains("actor:1") && refused.message.contains("host:view"), "{label}: the receipt names the actor and who carries it out: {}", refused.message);
+        // Handed back to the agency's own executor, actor:1's actions are the agency's again, by either name.
+        comp.hand_off(&mut executors, handoff("host:release:1", "host:view", "executor:default", 2, 3, 1)).unwrap();
+        agency.script.insert(3, vec![of_type("op:3", "example:act", name, None)]);
+        let rep = comp.step_tick(&mut world, Some(&mut agency), None, &obs, 3, 100).unwrap();
+        assert_eq!(rep.submitted_receipts[0].status, Status::Completed, "{label}");
+    }
+
+    // Without the operations declared, the composition cannot tell a write from an action: every intent naming an actor
+    // handed to another executor is taken as an action and refused (it fails closed).
+    let mut world = ExternalWorld::new("ext:world");
+    let mut comp = Composition::new("sess:undeclared", &slots, &[&world]).unwrap();
+    comp.register_decision_controller("actor:1", "agency:1").unwrap();
+    let mut executors = HandoffAgency { leases: LeaseManager::new(), checkpoints: Vec::new(), supports: 1 };
+    executors.leases.grant("actor:1", "executor:default").unwrap();
+    comp.hand_off(&mut executors, handoff("host:claim:1", "executor:default", "host:view", 1, 2, 1)).unwrap();
+    let mut agency = ScriptedAgency::default();
+    agency.script.insert(1, vec![of_type("op:b", "example:set_belief", "actor:1", None)]);
+    let rep = comp.step_tick(&mut world, Some(&mut agency), None, &obs, 1, 100).unwrap();
+    assert_eq!((rep.submitted_receipts[0].status, rep.submitted_receipts[0].code), (Status::Rejected, Some(ErrorCode::NotAuthorised)));
+    assert!(world.intents.is_empty());
+
+    // One identity per actor and per entity.
+    let mut comp = Composition::new("sess:ids", &slots, &[&world]).unwrap();
+    comp.register_identity("actor:1", "entity:1").unwrap();
+    comp.register_identity("actor:1", "entity:1").unwrap();
+    assert_eq!(comp.register_identity("actor:1", "entity:9").unwrap_err().code, ErrorCode::DuplicateConflict);
+    assert_eq!(comp.register_identity("actor:9", "entity:1").unwrap_err().code, ErrorCode::DuplicateConflict);
+    assert_eq!(comp.register_identity("", "entity:3").unwrap_err().code, ErrorCode::InvalidSchema);
 }

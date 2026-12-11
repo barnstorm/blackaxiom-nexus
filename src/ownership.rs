@@ -49,6 +49,11 @@ pub mod family {
     pub const TIME: &str = "time.logical";
     pub const RECEIPTS: &str = "coordination.receipts";
 
+    /// The families the world holds for agency in the integrated profile, which agency changes by authorized updates
+    /// (NEXUS 7: "Persistent beliefs and goals | PWSE, with authorized A-Life updates"): an operation that writes only
+    /// these is a write of an actor's decision state, not an action an executor carries out (`compose`, B3).
+    pub const AGENCY_UPDATES: [&str; 2] = [BELIEFS, GOALS];
+
     pub const ALL: [&str; 25] = [
         ENTITIES,
         RESOURCES,
