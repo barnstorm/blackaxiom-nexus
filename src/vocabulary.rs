@@ -186,6 +186,8 @@ const DEFINITION_REFS: &[(SymbolKind, &str, SymbolKind)] = &[
     (SymbolKind::Action, "result", SymbolKind::ResultType),
     (SymbolKind::Action, "authority", SymbolKind::AuthorityScope),
     (SymbolKind::Action, "capabilities", SymbolKind::Capability),
+    // An authority scope that assigns execution authority names the operation types it assigns (NEXUS 14).
+    (SymbolKind::AuthorityScope, "operations", SymbolKind::Action),
     (SymbolKind::TimeType, "unit", SymbolKind::Unit),
     (SymbolKind::Transition, "of", SymbolKind::EntityType),
 ];

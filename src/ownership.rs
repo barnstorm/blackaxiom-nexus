@@ -7,6 +7,11 @@
 //!
 //! The family names are shared: every part uses the same name for the same kind of state, so an overlap can be
 //! seen. A part's own instance id is the owner, never part of the family name.
+//!
+//! Operation types are registered in the same map (NEXUS 7: "Register ownership of each mutable field family and
+//! operation type"): a grant whose family is an operation type's name (an `action` symbol) and whose authority is
+//! `Execution`, partitioned by actor or not, says who carries that operation out for that actor, a narrative graph
+//! that executes it directly among them (NEXUS 14; `Composition::assign_execution_authority`).
 
 use crate::error::{ErrorCode, NexusError, Result};
 use crate::message::{req, req_int, req_str};

@@ -355,11 +355,13 @@ animus `0d230fa`, omen `f3b1f19`, oracle `ff06cc4`, scribe `3952a64`, host `7159
 - Code: a host-submitted actor intent loses its `expected_revisions` in ANIMUS's `Provider::submit` (AN-02.T3);
   ORACLE's `transfer_lease` cancels the subject's jobs in every scope (OR-02.T3); a historical query whose
   reconstruction starts at a recorded checkpoint reads a partial journal and can panic, and the invariant interval fails
-  such a reconstruction (ED-04.T1); EDICT's built-in belief and goal actions declare no `authority`, the coordinator
-  checkpoint drops the identity map, and no committed host test shows a claimed actor's writes reaching the world
-  (NX-01.T2); a wake owed to a part is spent when the part's epoch fails at B5 (NX-02.T2); `Replay::step` sets the
-  scheduling from the record instead of checking it, and the host keeps a second recorder beside NEXUS's (NX-03, SYS-08;
-  a departure from rules 2 and 3, below).
+  such a reconstruction (ED-04.T1); EDICT's built-in belief and goal actions declare no `authority`, and no committed
+  host test shows a claimed actor's writes reaching the world (NX-01.T2); the host keeps a second recorder beside
+  NEXUS's (NX-03, SYS-08; a departure from rules 2 and 3, below). NEXUS's halves were corrected in fix round 4: the
+  coordinator checkpoint keeps the identities and operation scopes B3 fences by (nexus `03ba5e4`), a wake is spent only
+  by the evaluation it asks for, the narrative's by an epoch that succeeds (nexus `50f589d`), and a host's replay
+  (`replay_begin`, `Replay::step`) compares the scheduling the host gives again with the record's and reports a
+  difference as the first divergence, so the host can rebuild its recorder on it (nexus `768a6da`).
 - A regression found by the final run (`baseline/run_runs.sh`, 2026-12-10): 12 of Corvasse's 52 proof runs fail (40 pass;
   149 of 168 expectations), all of them the weekly gallows: no `corvasse:hanged` event is committed. The game copy's
   `arcs_live_test` fails the same way; its other six tests pass, Corvasse parity over 20 seeds is unchanged (PARITY OK, 54
@@ -369,10 +371,21 @@ animus `0d230fa`, omen `f3b1f19`, oracle `ff06cc4`, scribe `3952a64`, host `7159
   `individual:jessen`, as a NEXUS 14 motivation request and asks the agency's decision authority; ANIMUS refuses it
   (`NO_DECISION_HANDLER` with no decision point, as in `scribe run`), and nothing reaches the world. Before it, the request
   went to the world as an opportunity. The behaviour is NEXUS 14's; what is missing is a way to say it in content and a
-  warning when content cannot run as written: `scribe validate` passes the request, no migration note exists (GEN-06), and
-  nothing outside NEXUS's own `ownership` can register a graph as an actor's execution authority (NEXUS 14: "Direct
-  execution requires assigned authority and an executor"), so the direct-execution class cannot be authored or set by a
-  host. OM-04 is open on it in the closure records.
+  warning when content cannot run as written: `scribe validate` passes the request and no migration note exists (GEN-06).
+  OM-04 is open on it in the closure records. NEXUS's part is in place since fix round 4: the assignment NEXUS 14 asks
+  for ("Direct execution requires assigned authority and an executor") is part of the public contract, as a grant in the
+  one authority map (NEXUS 7: ownership "of each mutable field family and operation type"): execution authority over an
+  operation type, for an actor or for any, held by a graph. A host declares it with
+  `Composition::assign_execution_authority` (and ends it with `release_execution_authority`); content declares it in the
+  shared vocabulary, as an `authority_scope` symbol with `authority: "execution"`, `holder` (the graph id its requests
+  carry), `operations` (action symbols) and optionally `actors`, which `Composition::declare_operations` registers. B6
+  sends that graph's request for that operation and actor straight to the world; B3 refuses the agency's own intent of
+  it for that actor; the actor's other actions stay its decision authority's; the grant is in the coordinator's
+  checkpoint. The **migration** for content written before omen `dd0c9d9`: a graph whose world-action request names an
+  actor and must happen whatever the actor decides declares that assignment for its graph id and operation (for
+  Corvasse, `corvasse:hang_stranger` for `individual:jessen`); without it the request is put to the actor's decision
+  authority. Still to do: SCRIBE authors and validates the symbol, and the host passes the vocabulary to
+  `declare_operations` in every profile (the host and SCRIBE lanes).
 
 **Specified and not built.**
 

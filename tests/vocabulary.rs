@@ -295,3 +295,23 @@ fn field_types_are_fixed_and_unknown_definition_keys_are_allowed() {
     let b = sym(SymbolKind::Event, "example:e", def(&[("fields", Value::List(vec![])), ("correlation", "goal".into())]));
     assert_ne!(a.hash, b.hash);
 }
+
+#[test]
+fn an_authority_scope_that_assigns_execution_names_its_operations_as_actions() {
+    // NEXUS 14 ("Direct execution requires assigned authority") and NEXUS 15 ("Cross-reference validation shall use
+    // exported schemas"): an `authority_scope` that assigns execution authority names the operation types it assigns in
+    // `operations`, and those are references to `action` symbols, so a validator finds one the vocabulary lacks.
+    let mut v = nexus::builtin_vocabulary();
+    let grant = Value::map([
+        ("authority", "execution".into()),
+        ("holder", "graph:gallows".into()),
+        ("operations", Value::List(vec!["example:hang".into(), "example:missing".into()])),
+        ("actors", Value::List(vec!["actor:1".into()])),
+    ]);
+    v.define(Symbol::new(SymbolKind::Action, "example:hang", "example:world", "1", Value::map([])).unwrap()).unwrap();
+    v.define(Symbol::new(SymbolKind::AuthorityScope, "example:gallows_hanging", "example:story", "1", grant).unwrap()).unwrap();
+    let unresolved: Vec<(SymbolKind, String)> = v.unresolved_in_definitions().into_iter().map(|r| (r.kind, r.id)).collect();
+    assert_eq!(unresolved, vec![(SymbolKind::Action, "example:missing".to_string())]);
+    let bad = Symbol::new(SymbolKind::AuthorityScope, "example:bad", "example:story", "1", Value::map([("operations", 3.into())])).unwrap_err();
+    assert_eq!(bad.code, nexus::ErrorCode::InvalidSchema);
+}

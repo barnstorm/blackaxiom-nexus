@@ -3448,3 +3448,204 @@ fn nx01_t2_the_identities_and_operation_scopes_b3_fences_by_survive_the_coordina
     restored.register_identity("actor:1", "entity:1").unwrap();
     assert_eq!(restored.register_identity("actor:2", "entity:1").unwrap_err().code, ErrorCode::DuplicateConflict, "the restored identity map holds entity:1");
 }
+
+// ------------------------------------------------------------------------------------------- NEXUS 14: direct execution
+
+/// A request of `graph` asking for `action` and naming `actor`, as a narrative lists it at B6.
+fn graph_request(request_id: &str, graph: &str, action: &str, actor: &str) -> Value {
+    Value::map([
+        ("request_id", request_id.into()),
+        ("target_adapter", "world".into()),
+        ("action_type", action.into()),
+        ("actor_id", actor.into()),
+        ("graph_id", graph.into()),
+        ("parameters", Value::map([("actor_id", actor.into())])),
+    ])
+}
+
+/// The shared vocabulary of a project whose narrative graph `graph:gallows` carries out `example:hang` for `actor:1`
+/// itself: an `authority_scope` the content owns that assigns that execution authority (NEXUS 14: "Direct execution
+/// requires assigned authority and an executor"), beside the world's action signatures.
+fn direct_execution_vocabulary(definition: Value) -> nexus::Vocabulary {
+    let mut v = operations_vocabulary();
+    for action in ["example:hang", "example:deliver"] {
+        v.define(nexus::Symbol::new(nexus::SymbolKind::Action, action, "example:world", "1", Value::map([("authority", family::ENTITIES.into())])).unwrap()).unwrap();
+    }
+    v.define(nexus::Symbol::new(nexus::SymbolKind::AuthorityScope, "example:gallows_hanging", "example:story", "1", definition).unwrap()).unwrap();
+    v
+}
+
+fn gallows_grant() -> Value {
+    Value::map([
+        ("authority", "execution".into()),
+        ("holder", "graph:gallows".into()),
+        ("operations", Value::List(vec!["example:hang".into()])),
+        ("actors", Value::List(vec!["actor:1".into()])),
+    ])
+}
+
+/// One tick of a composition whose narrative lists `requests`; returns the report, who the agency was asked about, and
+/// the intents the world was sent.
+fn route_once(comp: &mut Composition, requests: Vec<Value>) -> (TickReport, Vec<String>, Vec<Intent>) {
+    let mut world = ExternalWorld::new("ext:world");
+    let mut agency = AnsweringAgency { answers: BTreeMap::new(), asked: Vec::new() };
+    let mut narrative = AskingNarrative { requests, inputs: Vec::new() };
+    let rep = comp.step_tick(&mut world, Some(&mut agency), Some(&mut narrative), &Observer::unrestricted("coord"), 1, 100).unwrap();
+    (rep, agency.asked, world.intents)
+}
+
+#[test]
+fn nexus14_a_graph_assigned_execution_authority_by_content_or_by_the_host_executes_directly_and_nothing_else_does() {
+    // NEXUS 14: "Register four intervention classes: observe, establish opportunity, request motivation, and direct
+    // execution ... Direct execution requires assigned authority and an executor. A CNG request shall not override agent
+    // decisions implicitly." NEXUS 7: "Register ownership of each mutable field family and operation type ... Separate
+    // write authority, read authority, decision authority, and execution authority." The assignment is a grant in the
+    // one authority map: execution authority over an operation type, for an actor (or for any actor), held by a graph.
+    // Content declares it in the shared vocabulary (an `authority_scope` with `authority`, `holder`, `operations`,
+    // `actors`, read by `declare_operations`); a host declares it with `assign_execution_authority`. A request of that
+    // graph for that operation naming that actor goes straight to the world, the executor; every other request naming
+    // an actor is still put to the actor's decision authority.
+    let slots = Slots { clock: "host:clock".into(), world: Some("ext:world".into()), agency: Some("agency:1".into()), narrative: Some("narrative:1".into()), ..Slots::default() };
+    let requests = || {
+        vec![
+            graph_request("req:hang", "graph:gallows", "example:hang", "actor:1"),
+            graph_request("req:other_graph", "graph:other", "example:hang", "actor:1"),
+            graph_request("req:other_action", "graph:gallows", "example:deliver", "actor:1"),
+            graph_request("req:other_actor", "graph:gallows", "example:hang", "actor:2"),
+        ]
+    };
+    let sent = |intents: &[Intent]| intents.iter().map(|i| i.operation_id.clone()).collect::<Vec<_>>();
+
+    // Nothing assigned: every request is a motivation request, refused by an agency that takes none up, and nothing
+    // reaches the world (the behaviour Corvasse's weekly request met).
+    let mut comp = Composition::new("sess:none", &slots, &[&ExternalWorld::new("ext:world")]).unwrap();
+    comp.declare_operations(&direct_execution_vocabulary(Value::map([]))).unwrap();
+    let (rep, asked, intents) = route_once(&mut comp, requests());
+    assert_eq!(asked.len(), 4, "every request naming an actor is asked: {asked:?}");
+    assert!(intents.is_empty());
+    assert_eq!(routing(&rep, "req:hang"), "refused:NO_DECISION_HANDLER".into());
+
+    // Content assigns it: the graph's request for that operation and actor goes to the world; the others are asked.
+    let content = |session: &str| {
+        let mut comp = Composition::new(session, &slots, &[&ExternalWorld::new("ext:world")]).unwrap();
+        comp.declare_operations(&direct_execution_vocabulary(gallows_grant())).unwrap();
+        comp
+    };
+    let mut comp = content("sess:content");
+    assert_eq!(comp.ownership.owner("example:hang", Authority::Execution, Some("actor:1")), Some("graph:gallows"), "a grant in the one authority map");
+    let (rep, asked, intents) = route_once(&mut comp, requests());
+    assert_eq!(asked, vec!["req:other_graph".to_string(), "req:other_action".to_string(), "req:other_actor".to_string()], "only the assigned graph's operation for that actor is not asked");
+    assert_eq!(sent(&intents), vec!["sess:content:request:req:hang".to_string()], "and only it reaches the world");
+    let hang = &intents[0];
+    assert_eq!((hang.action_type.as_str(), hang.actor_ref.as_deref(), hang.issuer_id.as_str()), ("example:hang", Some("actor:1"), "sess:content:narrative"));
+    assert_eq!(routing(&rep, "req:hang"), "completed".into());
+    assert_eq!(routing(&rep, "req:other_graph"), "refused:NO_DECISION_HANDLER".into());
+
+    // The assignment is in the coordinator's checkpoint, as the authority map is: a restored composition that declares
+    // nothing again routes the same.
+    let saved = comp.checkpoint();
+    let mut restored = Composition::new("sess:content", &slots, &[&ExternalWorld::new("ext:world")]).unwrap();
+    restored.restore(&saved).unwrap();
+    let (_, asked, intents) = route_once(&mut restored, vec![graph_request("req:hang:2", "graph:gallows", "example:hang", "actor:1")]);
+    assert!(asked.is_empty(), "{asked:?}");
+    assert_eq!(sent(&intents), vec!["sess:content:request:req:hang:2".to_string()]);
+
+    // Content that names no actors assigns the operation for whoever the request names.
+    let mut any_actor = gallows_grant();
+    if let Value::Map(m) = &mut any_actor {
+        m.remove("actors");
+    }
+    let mut comp = Composition::new("sess:any", &slots, &[&ExternalWorld::new("ext:world")]).unwrap();
+    comp.declare_operations(&direct_execution_vocabulary(any_actor)).unwrap();
+    let (_, asked, intents) = route_once(&mut comp, requests());
+    assert_eq!(asked, vec!["req:other_graph".to_string(), "req:other_action".to_string()]);
+    assert_eq!(sent(&intents), vec!["sess:any:request:req:hang".to_string(), "sess:any:request:req:other_actor".to_string()]);
+
+    // The host assigns it, and releases it.
+    let mut comp = Composition::new("sess:host", &slots, &[&ExternalWorld::new("ext:world")]).unwrap();
+    comp.assign_execution_authority("example:hang", Some("actor:1"), "graph:gallows").unwrap();
+    comp.assign_execution_authority("example:hang", Some("actor:1"), "graph:gallows").unwrap();
+    let (_, asked, intents) = route_once(&mut comp, requests());
+    assert_eq!(asked.len(), 3, "{asked:?}");
+    assert_eq!(sent(&intents), vec!["sess:host:request:req:hang".to_string()]);
+    assert_eq!(comp.release_execution_authority("example:hang", Some("actor:1")).unwrap(), Some("graph:gallows".to_string()));
+    let (_, asked, intents) = route_once(&mut comp, vec![graph_request("req:hang:3", "graph:gallows", "example:hang", "actor:1")]);
+    assert_eq!((asked.len(), intents.len()), (1, 0), "released: the request is asked again and sent nowhere");
+    assert_eq!(comp.release_execution_authority("example:hang", Some("actor:1")).unwrap_err().code, ErrorCode::UnknownReference);
+
+    // One holder per operation and actor (AUTH-005, I-05); a state family is not an operation type (an actor's whole
+    // execution authority moves by a hand-over, NEXUS 13); every name is given.
+    let mut comp = content("sess:refusals");
+    assert_eq!(comp.assign_execution_authority("example:hang", Some("actor:1"), "graph:other").unwrap_err().code, ErrorCode::DuplicateConflict);
+    assert_eq!(comp.assign_execution_authority("example:hang", None, "graph:other").unwrap_err().code, ErrorCode::DuplicateConflict, "any actor overlaps actor:1");
+    assert_eq!(comp.assign_execution_authority(family::DECISIONS, Some("actor:1"), "graph:other").unwrap_err().code, ErrorCode::InvalidSchema);
+    assert_eq!(comp.assign_execution_authority("", Some("actor:1"), "graph:other").unwrap_err().code, ErrorCode::InvalidSchema);
+    assert_eq!(comp.assign_execution_authority("example:hang", Some("actor:1"), "").unwrap_err().code, ErrorCode::InvalidSchema);
+    assert_eq!(comp.ownership.owner("example:hang", Authority::Execution, Some("actor:1")), Some("graph:gallows"), "a refusal changes nothing");
+
+    // Content that declares it wrongly is refused with nothing declared: an operation the vocabulary does not define,
+    // another authority than execution, no operations, a holder that is not a name.
+    for (field, bad, code) in [
+        ("operations", Value::List(vec!["example:unknown".into()]), ErrorCode::UnknownReference),
+        ("authority", "decision".into(), ErrorCode::InvalidSchema),
+        ("operations", Value::List(vec![]), ErrorCode::InvalidSchema),
+        ("holder", 3.into(), ErrorCode::InvalidSchema),
+    ] {
+        let mut def = gallows_grant();
+        if let Value::Map(m) = &mut def {
+            m.insert(field.into(), bad.clone());
+        }
+        let mut comp = Composition::new("sess:bad", &slots, &[&ExternalWorld::new("ext:world")]).unwrap();
+        let e = comp.declare_operations(&direct_execution_vocabulary(def)).unwrap_err();
+        assert_eq!(e.code, code, "{field} = {bad:?}: {e:?}");
+        assert!(comp.ownership.grants().all(|g| g.authority != Authority::Execution), "nothing declared for {field}");
+        let (_, asked, _) = route_once(&mut comp, vec![graph_request("req:hang", "graph:gallows", "example:hang", "actor:1")]);
+        assert_eq!(asked.len(), 1);
+    }
+    // Two pieces of content that assign one operation for one actor to two graphs are refused.
+    let mut v = direct_execution_vocabulary(gallows_grant());
+    let mut rival = gallows_grant();
+    if let Value::Map(m) = &mut rival {
+        m.insert("holder".into(), "graph:rival".into());
+    }
+    v.define(nexus::Symbol::new(nexus::SymbolKind::AuthorityScope, "example:rival_hanging", "example:story", "1", rival).unwrap()).unwrap();
+    let mut comp = Composition::new("sess:rival", &slots, &[&ExternalWorld::new("ext:world")]).unwrap();
+    assert_eq!(comp.declare_operations(&v).unwrap_err().code, ErrorCode::DuplicateConflict);
+    assert!(comp.ownership.grants().all(|g| g.authority != Authority::Execution), "nothing declared");
+}
+
+#[test]
+fn nexus14_while_a_graph_holds_an_operation_for_an_actor_the_agency_s_own_intent_of_it_is_refused_and_its_others_are_not() {
+    // AUTH-001 ("Only the owner shall commit a mutation"), AUTH-005 (one controller per agent and scope), NEXUS 7
+    // (execution authority registered per operation type): the execution authority a graph holds over an operation for an
+    // actor is its own; the agency's intent of that operation for that actor is refused NOT_AUTHORISED at B3 without
+    // `world.submit`, by agent id or world entity, while the actor's other actions and its belief writes are the
+    // agency's as before (the graph has not taken the actor over).
+    let slots = Slots { clock: "host:clock".into(), world: Some("ext:world".into()), agency: Some("agency:1".into()), ..Slots::default() };
+    let obs = Observer::unrestricted("coord");
+    let mut world = ExternalWorld::new("ext:world");
+    let mut comp = Composition::new("sess:fence", &slots, &[&world]).unwrap();
+    comp.register_decision_controller("actor:1", "agency:1").unwrap();
+    comp.declare_operations(&direct_execution_vocabulary(gallows_grant())).unwrap();
+    comp.register_identity("actor:1", "entity:1").unwrap();
+    let mut agency = ScriptedAgency::default();
+    agency.script.insert(
+        1,
+        vec![
+            of_type("op:hang", "example:hang", "actor:1", Some(1)),
+            of_type("op:hang_entity", "example:hang", "entity:1", None),
+            of_type("op:act", "example:act", "actor:1", Some(1)),
+            of_type("op:belief", "example:set_belief", "actor:1", None),
+            of_type("op:hang_other", "example:hang", "actor:2", None),
+        ],
+    );
+    let rep = comp.step_tick(&mut world, Some(&mut agency), None, &obs, 1, 100).unwrap();
+    let by_op: BTreeMap<&str, (Status, Option<ErrorCode>)> = rep.submitted_receipts.iter().map(|r| (r.operation_id.as_str(), (r.status, r.code))).collect();
+    assert_eq!(by_op["op:hang"], (Status::Rejected, Some(ErrorCode::NotAuthorised)));
+    assert_eq!(by_op["op:hang_entity"], (Status::Rejected, Some(ErrorCode::NotAuthorised)));
+    assert!(rep.submitted_receipts.iter().find(|r| r.operation_id == "op:hang").unwrap().message.contains("graph:gallows"), "the receipt names the holder");
+    assert_eq!(by_op["op:act"], (Status::Completed, None));
+    assert_eq!(by_op["op:belief"], (Status::Completed, None));
+    assert_eq!(by_op["op:hang_other"], (Status::Completed, None), "actor:2's is not the graph's");
+    assert_eq!(world.intents.iter().map(|i| i.operation_id.as_str()).collect::<Vec<_>>(), vec!["op:act", "op:belief", "op:hang_other"]);
+}

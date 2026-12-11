@@ -18,7 +18,7 @@ use crate::message::{req, req_int, req_str, str_list, Event, Intent, Receipt, St
 use crate::ownership::{family, Authority, OwnershipMap, Slots};
 use crate::provider::{cap, journal, ClockMode, EventFilter, EventPage, Journal, Observer, ProjectionPage, Provider, ServiceDescriptor, INSPECTION};
 use crate::value::Value;
-use crate::vocabulary::{SymbolKind, Vocabulary};
+use crate::vocabulary::{Symbol, SymbolKind, Vocabulary};
 use std::collections::{BTreeMap, BTreeSet};
 
 /// The reason the composition gives when it asks the world to cancel an intent it submitted this tick: the tick
@@ -631,7 +631,23 @@ impl Composition {
     /// authority over the actor only; any other operation type naming an actor, one the vocabulary gives no
     /// `authority` included, is an action an executor carries out. Declaring again adds and replaces by name; an
     /// `authority` that is not a family name or a list of them is refused (`InvalidSchema`) with nothing declared.
+    ///
+    /// It also registers the execution authority content assigns (NEXUS 14: "Direct execution requires assigned
+    /// authority and an executor"; NEXUS 7: ownership of each operation type): an `authority_scope` symbol whose
+    /// definition names a `holder` is such an assignment, `{"authority": "execution", "holder": <graph or executor>,
+    /// "operations": [<action>...], "actors": [<actor>...]}` (`actors` left out: whoever a request names), and each
+    /// operation and actor is registered as [`assign_execution_authority`](Self::assign_execution_authority) registers
+    /// it, in the one authority map. Refused, with nothing declared: another `authority` than `execution`, a holder or
+    /// an operation or actor that is not a name, no operations, or a state family as one (`InvalidSchema`); an
+    /// operation the vocabulary does not define as an action (`UnknownReference`); a second holder of one operation
+    /// for one actor (`DuplicateConflict`, I-05). The same assignment declared again changes nothing.
     pub fn declare_operations(&mut self, vocabulary: &Vocabulary) -> Result<()> {
+        let mut ownership = self.ownership.clone();
+        for symbol in vocabulary.of_kind(SymbolKind::AuthorityScope) {
+            for (operation, actor, holder) in Self::execution_assignments(symbol, vocabulary)? {
+                Self::assign_into(&mut ownership, &operation, actor.as_deref(), &holder)?;
+            }
+        }
         let mut declared = Vec::new();
         for symbol in vocabulary.of_kind(SymbolKind::Action) {
             let scopes = match symbol.definition.get("authority") {
@@ -647,7 +663,109 @@ impl Composition {
             declared.push((symbol.id.clone(), scopes));
         }
         self.operation_scopes.extend(declared);
+        self.ownership = ownership;
         Ok(())
+    }
+
+    /// The execution authority an `authority_scope` symbol assigns, as (operation, actor or none, holder) triples:
+    /// none where its definition names no `holder` (a scope that assigns nothing). See
+    /// [`declare_operations`](Self::declare_operations).
+    fn execution_assignments(symbol: &Symbol, vocabulary: &Vocabulary) -> Result<Vec<(String, Option<String>, String)>> {
+        let d = &symbol.definition;
+        let invalid = |m: &str| NexusError::new(ErrorCode::InvalidSchema, format!("authority_scope {}: {m}", symbol.id));
+        let holder = match d.get("holder") {
+            None | Some(Value::Null) => return Ok(Vec::new()),
+            Some(Value::Str(h)) if !h.is_empty() => h.clone(),
+            Some(_) => return Err(invalid("`holder` names the graph or executor that holds the authority")),
+        };
+        if d.get("authority").and_then(Value::as_str) != Some(Authority::Execution.as_str()) {
+            return Err(invalid("a scope with a `holder` assigns `authority` `execution` (NEXUS 14: direct execution)"));
+        }
+        let names = |field: &str| -> Result<Option<Vec<String>>> {
+            match d.get(field) {
+                None | Some(Value::Null) => Ok(None),
+                Some(Value::Str(s)) if !s.is_empty() => Ok(Some(vec![s.clone()])),
+                Some(Value::List(l)) if !l.is_empty() && l.iter().all(|x| x.as_str().is_some_and(|s| !s.is_empty())) => {
+                    Ok(Some(l.iter().filter_map(Value::as_str).map(str::to_string).collect()))
+                }
+                Some(_) => Err(invalid(&format!("`{field}` names one or more"))),
+            }
+        };
+        let operations = names("operations")?.ok_or_else(|| invalid("`operations` names the operation types it assigns"))?;
+        for op in &operations {
+            if family::ALL.contains(&op.as_str()) {
+                return Err(invalid(&format!("{op} is a state family, not an operation type: an actor's whole execution authority moves by a hand-over (NEXUS 13)")));
+            }
+            vocabulary.resolve(SymbolKind::Action, op)?;
+        }
+        let actors: Vec<Option<String>> = match names("actors")? {
+            Some(list) => list.into_iter().map(Some).collect(),
+            None => vec![None],
+        };
+        let mut out = Vec::new();
+        for op in &operations {
+            for a in &actors {
+                out.push((op.clone(), a.clone(), holder.clone()));
+            }
+        }
+        Ok(out)
+    }
+
+    /// Registers `holder` as the execution authority over `operation` for `actor` in `ownership` (see
+    /// [`assign_execution_authority`](Self::assign_execution_authority)).
+    fn assign_into(ownership: &mut OwnershipMap, operation: &str, actor: Option<&str>, holder: &str) -> Result<()> {
+        if operation.is_empty() || holder.is_empty() || actor == Some("") {
+            return Err(NexusError::new(ErrorCode::InvalidSchema, "an execution assignment names an operation type, a holder and, if any, an actor"));
+        }
+        if family::ALL.contains(&operation) {
+            return Err(NexusError::new(
+                ErrorCode::InvalidSchema,
+                format!("{operation} is a state family, not an operation type: an actor's whole execution authority moves by a hand-over (NEXUS 13)"),
+            ));
+        }
+        ownership.register(operation, Authority::Execution, holder, actor)
+    }
+
+    /// Assigns execution authority over the operation type `operation`, for `actor` or (none) for whichever actor a
+    /// request names, to `holder`: a narrative graph (its graph id, as its requests carry it) or an executor (NEXUS 14:
+    /// "Direct execution requires assigned authority and an executor"; NEXUS 7: "Register ownership of each mutable field
+    /// family and operation type ... Separate ... decision authority, and execution authority"). It is a grant in the
+    /// one authority map, kept in the coordinator's checkpoint. While it stands, B6 sends a request of that graph for
+    /// that operation naming that actor straight to the world, the executor, instead of putting it to the actor's
+    /// decision authority; and B3 refuses the agency's own intent of that operation for that actor (AUTH-001, AUTH-005).
+    /// The actor's other actions stay its decision authority's: to take an actor over entirely, hand it over
+    /// ([`hand_off`](Self::hand_off)). Content declares the same in the shared vocabulary
+    /// ([`declare_operations`](Self::declare_operations)). The same assignment again changes nothing. Refused, with
+    /// nothing changed: an empty name or a state family as the operation (`InvalidSchema`), and another holder of an
+    /// overlapping assignment (`DuplicateConflict`; for any actor overlaps for each).
+    pub fn assign_execution_authority(&mut self, operation: &str, actor: Option<&str>, holder: &str) -> Result<()> {
+        Self::assign_into(&mut self.ownership, operation, actor, holder)
+    }
+
+    /// Ends an assignment made by [`assign_execution_authority`](Self::assign_execution_authority) or declared by content,
+    /// returning its holder; `UnknownReference` where there is none. Requests naming the actor are put to its decision
+    /// authority again.
+    pub fn release_execution_authority(&mut self, operation: &str, actor: Option<&str>) -> Result<Option<String>> {
+        self.ownership.revoke(operation, Authority::Execution, actor)
+    }
+
+    /// Whether `graph` executes `action_type` directly for the actor a request names (NEXUS 14): it holds the actor's
+    /// execution authority (handed to it), or the execution authority over that operation for that actor or for any
+    /// (assigned). The actor is the one named, by its agent id or by its world entity ([`register_identity`]
+    /// (Self::register_identity)).
+    fn executes_directly(&self, graph: &str, named: &str, action_type: &str) -> bool {
+        if graph.is_empty() {
+            return false;
+        }
+        let actor = self.identities.get(named).map_or(named, String::as_str);
+        [named, actor].into_iter().any(|a| {
+            self.ownership.owner(family::DECISIONS, Authority::Execution, Some(a)) == Some(graph) || self.ownership.owner(action_type, Authority::Execution, Some(a)) == Some(graph)
+        })
+    }
+
+    /// Who holds the execution authority over `action_type` for the actor named, by either name, where it is assigned.
+    fn operation_executor(&self, named: &str, actor: &str, action_type: &str) -> Option<&str> {
+        self.ownership.owner(action_type, Authority::Execution, Some(actor)).or_else(|| self.ownership.owner(action_type, Authority::Execution, Some(named)))
     }
 
     /// Registers that `actor_id` is the world entity `entity` (the host's identity map: the symbol file's `bindings`),
@@ -700,6 +818,16 @@ impl Composition {
                 return Some(NexusError::new(
                     ErrorCode::NotAuthorised,
                     format!("decision authority over {actor} is {controller}'s, not the agency's: one controller per actor (AUTH-005)"),
+                ));
+            }
+        }
+        // An operation whose execution authority for this actor is assigned to another (a graph that carries it out
+        // itself, NEXUS 14) is that holder's: the agency's intent of it is not carried out (AUTH-001, AUTH-005).
+        if let Some(holder) = self.operation_executor(named, actor, &intent.action_type) {
+            if Some(holder) != agency && !self.agency_executors.contains(holder) {
+                return Some(NexusError::new(
+                    ErrorCode::NotAuthorised,
+                    format!("execution authority over {} for {actor} is assigned to {holder}: the agency's intent of it is not carried out (NEXUS 14, AUTH-005)", intent.action_type),
                 ));
             }
         }
@@ -804,8 +932,11 @@ impl Composition {
                 None => InterventionDecision::Refuse { reason: "NO_DECISION_HANDLER".into() },
             },
             InterventionClass::DirectExecution => {
-                let actor = req.actor_id.as_deref();
-                if self.ownership.authorise(family::DECISIONS, Authority::Execution, &req.graph_id, actor).is_err() {
+                let assigned = match req.actor_id.as_deref() {
+                    Some(a) => self.executes_directly(&req.graph_id, a, &req.action_type),
+                    None => self.ownership.authorise(family::DECISIONS, Authority::Execution, &req.graph_id, None).is_ok(),
+                };
+                if !assigned {
                     return InterventionDecision::Refuse { reason: "NO_EXECUTION_AUTHORITY".into() };
                 }
                 match decide {
@@ -2558,10 +2689,11 @@ impl Composition {
             // NEXUS §14 (AUTH-003, AUTH-004): a request that names an actor is the narrative asking, not deciding.
             // It is a motivation request put to the actor's decision authority, which accepts, refuses or defers
             // (rule 3: a message with a fixed default, refusal); the world sees it only on acceptance. Only a graph
-            // registered as that actor's execution authority sends a request straight through; a request naming
-            // no one is an opportunity the world may take up.
+            // that holds the execution authority, over the actor or over the operation for it (assigned by the host or
+            // by content, `assign_execution_authority`, `declare_operations`), sends a request straight through to the
+            // world, its executor; a request naming no one is an opportunity the world may take up.
             let class = match &actor {
-                Some(a) if self.ownership.authorise(family::DECISIONS, Authority::Execution, &graph_id, Some(a)).is_err() => InterventionClass::RequestMotivation,
+                Some(a) if !self.executes_directly(&graph_id, a, &r.action_type) => InterventionClass::RequestMotivation,
                 Some(_) => InterventionClass::DirectExecution,
                 None => InterventionClass::EstablishOpportunity,
             };
