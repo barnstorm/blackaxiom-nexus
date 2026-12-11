@@ -238,6 +238,11 @@ pub struct Composition {
     /// Operation ids submitted at B3 whose receipt was not terminal: the world queued them, and the agency is owed
     /// the final receipt once the world commits it (NEXUS §9, §12.2). Read again at each B4.
     pending_outcomes: Vec<String>,
+    /// The receipts the composition made itself for operations owed in `pending_outcomes` (a B3 authority refusal, the
+    /// in-flight limit's, an observed world's): the world never saw those intents and cannot answer their status, so the
+    /// receipt is kept here and delivered at B4 in its place (NEXUS 20: "Preserve mandatory receipts and committed
+    /// outcomes"; NX-03.T4).
+    owed_receipts: BTreeMap<String, Receipt>,
     /// The authority map as `new` built it from the slots and the declared scopes. The content hash of the
     /// coordinator's checkpoint (I-22): a checkpoint restores only into a composition configured the same way.
     content_hash: String,
@@ -351,6 +356,7 @@ impl Composition {
             tx_counter: 0,
             outstanding_requests: Vec::new(),
             pending_outcomes: Vec::new(),
+            owed_receipts: BTreeMap::new(),
             narrative_scope: slots.narrative.clone(),
             agency_scope: slots.agency.clone(),
             agency_schedule: None,
@@ -753,6 +759,7 @@ impl Composition {
                 ),
             ),
             ("pending_outcomes", Value::List(self.pending_outcomes.iter().map(|op| op.as_str().into()).collect())),
+            ("owed_receipts", Value::List(self.owed_receipts.values().map(Receipt::to_value).collect())),
             ("coordinator", self.coordinator.to_value()),
             ("ownership", self.ownership.to_value()),
             (
@@ -825,6 +832,15 @@ impl Composition {
             outstanding_requests.push((req_str(o, "request_id")?, req_str(o, "operation_id")?, req_int(o, "tick")?));
         }
         let pending_outcomes = str_list(p, "pending_outcomes")?;
+        // The receipts the composition made itself and owes (NX-03.T4). A checkpoint written before they were kept has
+        // none.
+        let mut owed_receipts = BTreeMap::new();
+        if let Some(Value::List(list)) = p.get("owed_receipts") {
+            for r in list {
+                let r = Receipt::from_value(r)?;
+                owed_receipts.insert(r.operation_id.clone(), r);
+            }
+        }
         let ownership = OwnershipMap::from_value(req(p, "ownership")?)?;
         let mut coordinator = self.coordinator.clone();
         coordinator.restore(req(p, "coordinator")?)?;
@@ -868,6 +884,7 @@ impl Composition {
         self.tx_counter = tx_counter;
         self.outstanding_requests = outstanding_requests;
         self.pending_outcomes = pending_outcomes;
+        self.owed_receipts = owed_receipts;
         self.ownership = ownership;
         self.coordinator = coordinator;
         Ok(())
@@ -1882,9 +1899,12 @@ impl Composition {
         // world-changing requests"): it is asked to take no intent and not to advance; the tick is its own frontier.
         let observed = self.world_clock_mode == ClockMode::Observed;
         let mut submitted_receipts = Vec::with_capacity(collected.len());
+        // The operations whose receipt is the composition's own: the world never saw them (NX-03.T4).
+        let mut made_here: BTreeSet<String> = BTreeSet::new();
         for intent in &collected {
             if observed {
                 submitted_receipts.push(Receipt::rejected(&intent.operation_id, &Self::observed_world()));
+                made_here.insert(intent.operation_id.clone());
                 continue;
             }
             // NX-01.T2: an intent that is not the agency's to submit never reaches the world; its receipt is the
@@ -1892,6 +1912,7 @@ impl Composition {
             // execution epoch at the actual commit boundary, not only at dispatch").
             if let Some(e) = self.unauthorised(intent) {
                 submitted_receipts.push(Receipt::rejected(&intent.operation_id, &e));
+                made_here.insert(intent.operation_id.clone());
                 continue;
             }
             let receipt = match self.coordinator.track_in_flight(&intent.operation_id) {
@@ -1906,7 +1927,10 @@ impl Composition {
                         return Err(Self::tick_failed(e, cancelled));
                     }
                 },
-                Err(e) => Receipt::rejected(&intent.operation_id, &e),
+                Err(e) => {
+                    made_here.insert(intent.operation_id.clone());
+                    Receipt::rejected(&intent.operation_id, &e)
+                }
             };
             if receipt.status.is_terminal() {
                 self.coordinator.complete_in_flight(&receipt.operation_id);
@@ -1973,10 +1997,14 @@ impl Composition {
                 }
                 // A receipt that is not terminal is progress, not the outcome (NEXUS §9): a world that resolves
                 // intents inside its tick answers `queued`, and the final receipt is read at the next B4.
-                let owe = |pending: &mut Vec<String>, receipts: &[Receipt]| {
+                // A receipt the composition made itself is kept with it: the world cannot answer its status (NX-03.T4).
+                let owe = |pending: &mut Vec<String>, owed: &mut BTreeMap<String, Receipt>, receipts: &[Receipt]| {
                     for r in receipts {
                         if !pending.iter().any(|p| p == &r.operation_id) {
                             pending.push(r.operation_id.clone());
+                        }
+                        if made_here.contains(&r.operation_id) {
+                            owed.insert(r.operation_id.clone(), r.clone());
                         }
                     }
                 };
@@ -1985,13 +2013,13 @@ impl Composition {
                     // next step, and every receipt of this tick is owed to the agency, applied once after the commit.
                     if let Err(e) = ag.commit_decisions(&tx_id) {
                         self.owed_commits.push(tx_id.clone());
-                        owe(&mut self.pending_outcomes, &submitted_receipts);
+                        owe(&mut self.pending_outcomes, &mut self.owed_receipts, &submitted_receipts);
                         return Err(e);
                     }
                     for (i, r) in submitted_receipts.iter().enumerate() {
                         if let Err(e) = ag.apply_outcome(r) {
                             // The receipts not yet applied, this one included, are owed (NEXUS 20).
-                            owe(&mut self.pending_outcomes, &submitted_receipts[i..]);
+                            owe(&mut self.pending_outcomes, &mut self.owed_receipts, &submitted_receipts[i..]);
                             return Err(e);
                         }
                         // A receipt that is already terminal is the intent's final one, delivered here.
@@ -2085,20 +2113,26 @@ impl Composition {
         };
 
         // B4 (continued): the final receipt of an intent the world queued at B3 (this tick's or an earlier one)
-        // goes to the agency as its outcome (NEXUS §9, §12.2). One still not terminal, or one the world cannot
-        // say, stays owed (NEXUS §9: the operation is reconciled, never issued again). Only what the agency
+        // goes to the agency as its outcome (NEXUS §9, §12.2), and so does a receipt of an earlier tick that was owed
+        // when the agency's commit or apply failed: the composition's own as it made it, the world's from the world.
+        // One still not terminal, or one the world cannot say, stays owed (NEXUS §9: the operation is reconciled, never issued again). Only what the agency
         // accepted leaves the list.
         let mut final_receipts: Vec<Receipt> = Vec::new();
         if let Some(ag) = agency.as_deref_mut().filter(|_| agency_active) {
             let pending = std::mem::take(&mut self.pending_outcomes);
             let mut outcome: Result<()> = Ok(());
             for op in &pending {
-                let r = match world.status(op) {
-                    Ok(r) if r.status.is_terminal() => r,
-                    _ => continue,
+                // A receipt the composition made itself is delivered as it was made; the world's is read from it.
+                let r = match self.owed_receipts.get(op) {
+                    Some(own) => own.clone(),
+                    None => match world.status(op) {
+                        Ok(r) if r.status.is_terminal() => r,
+                        _ => continue,
+                    },
                 };
                 match ag.apply_outcome(&r) {
                     Ok(()) => {
+                        self.owed_receipts.remove(op);
                         self.coordinator.complete_in_flight(&r.operation_id);
                         self.journal_receipt(target_tick, &r);
                         final_receipts.push(r);

@@ -3147,3 +3147,133 @@ fn sys01_an_agency_reads_under_the_scoped_observer_it_declares_and_one_that_decl
     assert!(given.policies.contains("example:council") && !given.policies.contains("example:treasury") && !given.unrestricted, "{given:?}");
     assert_eq!(&agency.shown[4..], ["example:secret"], "the host's policies, not the agency's declared ones");
 }
+
+/// An agency that returns a scripted list of intents at a tick, whose `commit_decisions` fails the next
+/// `commit_fails` times, whose `apply_outcome` fails once for each operation listed in `apply_fails_once`, and which
+/// keeps every outcome it accepted.
+#[derive(Default)]
+struct OwedAgency {
+    script: BTreeMap<Tick, Vec<Intent>>,
+    commit_fails: usize,
+    apply_fails_once: BTreeSet<String>,
+    committed: Vec<String>,
+    aborted: Vec<String>,
+    outcomes: Vec<Receipt>,
+}
+
+impl DecisionCollector for OwedAgency {
+    fn collect_decisions(&mut self, _tx_id: &str, tick: Tick, _world: &dyn Provider, _observer: &Observer, _budget: usize) -> Result<Vec<Intent>> {
+        Ok(self.script.remove(&tick).unwrap_or_default())
+    }
+    fn commit_decisions(&mut self, tx_id: &str) -> Result<()> {
+        if self.commit_fails > 0 {
+            self.commit_fails -= 1;
+            return Err(NexusError::new(ErrorCode::ProviderUnavailable, "simulated failure at commit"));
+        }
+        self.committed.push(tx_id.into());
+        Ok(())
+    }
+    fn abort_decisions(&mut self, tx_id: &str) -> Result<()> {
+        self.aborted.push(tx_id.into());
+        Ok(())
+    }
+    fn observe_events(&mut self, _events: &[Event]) -> Result<()> {
+        Ok(())
+    }
+    fn apply_outcome(&mut self, receipt: &Receipt) -> Result<()> {
+        if self.apply_fails_once.remove(&receipt.operation_id) {
+            return Err(NexusError::new(ErrorCode::ProviderUnavailable, format!("simulated failure applying {}", receipt.operation_id)));
+        }
+        self.outcomes.push(receipt.clone());
+        Ok(())
+    }
+}
+
+/// The operations the coordinator's checkpoint says are owed to the agency.
+fn pending_outcomes(comp: &Composition) -> Vec<String> {
+    comp.checkpoint().get("payload").and_then(|p| p.get("pending_outcomes")).and_then(Value::as_list).map(|l| l.iter().filter_map(|o| o.as_str().map(str::to_string)).collect()).unwrap_or_default()
+}
+
+#[test]
+fn nx03_t4_receipts_the_composition_made_itself_reach_the_agency_once_after_a_failed_commit_or_a_failed_apply() {
+    // NX-03.T4: "Failure injection at each applicable barrier does not leave conflicting transaction decisions or
+    // duplicate committed effects." NEXUS 20: "Preserve mandatory receipts and committed outcomes"; NX-01.T2: "The
+    // caller receives a defined outcome." Some receipts of a tick are the composition's own, the world never saw the
+    // intent: the B3 authority refusal (NOT_AUTHORISED) and the in-flight limit's (WORK_LIMIT_REACHED). When the
+    // agency's commit fails after the world committed, or its apply_outcome fails part-way at B3, those receipts are
+    // owed like the world's: kept (in the coordinator's checkpoint too) and each delivered to the agency exactly once,
+    // after the retried commit, with nothing left owed.
+    let slots = Slots { clock: "host:clock".into(), world: Some("ext:world".into()), agency: Some("agency:1".into()), ..Slots::default() };
+    let obs = Observer::unrestricted("coord");
+    let once = |agency: &OwedAgency, op: &str| agency.outcomes.iter().filter(|r| r.operation_id == op).count();
+
+    // (a) The commit fails at B3. The tick holds an intent the world queues (op:ok), one refused at B3 for an actor
+    // host:1 decides for (op:refused), and one beyond the in-flight limit of 1 (op:over).
+    for restore in [false, true] {
+        let label = format!("commit fails, restored from the checkpoint {restore}");
+        let mut world = ExternalWorld::new("ext:world");
+        world.queue_then_complete = true;
+        let mut comp = Composition::new("sess:own", &slots, &[&world]).unwrap();
+        comp.coordinator.limits.max_in_flight = 1;
+        comp.register_decision_controller("actor:1", "host:1").unwrap();
+        let mut agency = OwedAgency { commit_fails: 1, ..Default::default() };
+        agency.script.insert(1, vec![act("op:ok", "actor:2", None), act("op:refused", "actor:1", None), act("op:over", "actor:2", None)]);
+        let err = comp.step_tick(&mut world, Some(&mut agency), None, &obs, 1, 100).unwrap_err();
+        assert_eq!(err.code, ErrorCode::ProviderUnavailable, "{label}");
+        assert_eq!(world.intents.iter().map(|i| i.operation_id.as_str()).collect::<Vec<_>>(), vec!["op:ok"], "{label}: only op:ok reached the world");
+        assert!(agency.outcomes.is_empty(), "{label}: nothing is applied to state that is not committed");
+        assert_eq!(pending_outcomes(&comp), vec!["op:ok", "op:refused", "op:over"], "{label}: every receipt of the tick is owed");
+        if restore {
+            let saved = comp.checkpoint();
+            comp = Composition::new("sess:own", &slots, &[&world]).unwrap();
+            comp.coordinator.limits.max_in_flight = 1;
+            comp.restore(&saved).unwrap();
+        }
+        let mut final_receipts = Vec::new();
+        for t in 2..=4 {
+            let rep = comp.step_tick(&mut world, Some(&mut agency), None, &obs, t, 100).unwrap();
+            final_receipts.extend(rep.final_receipts.iter().map(|r| (r.operation_id.clone(), r.status, r.code)));
+        }
+        assert_eq!(agency.committed, vec!["sess:own:tx:1", "sess:own:tx:2", "sess:own:tx:3", "sess:own:tx:4"], "{label}");
+        for op in ["op:ok", "op:refused", "op:over"] {
+            assert_eq!(once(&agency, op), 1, "{label}: {op} reaches the agency exactly once: {:?}", agency.outcomes);
+        }
+        let told = |op: &str| agency.outcomes.iter().find(|r| r.operation_id == op).map(|r| (r.status, r.code)).unwrap();
+        assert_eq!(told("op:refused"), (Status::Rejected, Some(ErrorCode::NotAuthorised)), "{label}");
+        assert_eq!(told("op:over"), (Status::Rejected, Some(ErrorCode::WorkLimitReached)), "{label}");
+        assert_eq!(told("op:ok").0, Status::Completed, "{label}");
+        assert!(final_receipts.contains(&("op:refused".into(), Status::Rejected, Some(ErrorCode::NotAuthorised))), "{label}: delivered as a final receipt at a B4: {final_receipts:?}");
+        assert!(final_receipts.contains(&("op:over".into(), Status::Rejected, Some(ErrorCode::WorkLimitReached))), "{label}: {final_receipts:?}");
+        assert!(pending_outcomes(&comp).is_empty(), "{label}: nothing is left owed: {:?}", pending_outcomes(&comp));
+        assert_eq!(world.intents.iter().filter(|i| i.operation_id == "op:refused" || i.operation_id == "op:over").count(), 0, "{label}: the refused intents never reach the world");
+        assert_eq!(world.events.iter().filter(|e| e.correlation_id.as_deref() == Some("op:ok")).count(), 1, "{label}: op:ok committed once");
+    }
+
+    // (b) apply_outcome fails on the second of three receipts at B3: the second is the composition's own refusal, or
+    // a receipt of the world's. The first is applied at B3, the other two are owed and applied at the next tick.
+    for refused_second in [true, false] {
+        let label = format!("apply fails on the second receipt, which is the composition's own {refused_second}");
+        let mut world = ExternalWorld::new("ext:world");
+        let mut comp = Composition::new("sess:apply", &slots, &[&world]).unwrap();
+        comp.register_decision_controller("actor:1", "host:1").unwrap();
+        let second = if refused_second { act("op:2", "actor:1", None) } else { act("op:2", "actor:2", None) };
+        let mut agency = OwedAgency { apply_fails_once: BTreeSet::from(["op:2".to_string()]), ..Default::default() };
+        agency.script.insert(1, vec![act("op:1", "actor:2", None), second, act("op:3", "actor:2", None)]);
+        let err = comp.step_tick(&mut world, Some(&mut agency), None, &obs, 1, 100).unwrap_err();
+        assert_eq!(err.code, ErrorCode::ProviderUnavailable, "{label}");
+        assert_eq!(agency.committed, vec!["sess:apply:tx:1"], "{label}: the commit stood");
+        assert_eq!(agency.outcomes.iter().map(|r| r.operation_id.as_str()).collect::<Vec<_>>(), vec!["op:1"], "{label}");
+        assert_eq!(pending_outcomes(&comp), vec!["op:2", "op:3"], "{label}: the receipts not applied are owed");
+        let rep = comp.step_tick(&mut world, Some(&mut agency), None, &obs, 2, 100).unwrap();
+        assert_eq!(rep.final_receipts.iter().map(|r| r.operation_id.as_str()).collect::<Vec<_>>(), vec!["op:2", "op:3"], "{label}");
+        for op in ["op:1", "op:2", "op:3"] {
+            assert_eq!(once(&agency, op), 1, "{label}: {op} applied exactly once by the next tick: {:?}", agency.outcomes);
+        }
+        let op2 = agency.outcomes.iter().find(|r| r.operation_id == "op:2").unwrap();
+        let expected = if refused_second { (Status::Rejected, Some(ErrorCode::NotAuthorised)) } else { (Status::Completed, None) };
+        assert_eq!((op2.status, op2.code), expected, "{label}");
+        assert!(pending_outcomes(&comp).is_empty(), "{label}");
+        comp.step_tick(&mut world, Some(&mut agency), None, &obs, 3, 100).unwrap();
+        assert_eq!(agency.outcomes.len(), 3, "{label}: nothing is applied twice");
+    }
+}
