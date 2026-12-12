@@ -6476,3 +6476,754 @@ fn nx03_t3_release_execution_authority_rejects_state_families_and_empty_names_pr
         assert_eq!(world.committed.iter().filter(|i| i.operation_id == "op:ag_back").count(), 1, "agency commits again after hand_off back");
     }
 }
+
+#[test]
+fn nx01_t2_effective_execution_holder_agrees_with_execution_unauthorised_on_decision_state_writes() {
+    // NX-01.T2: "An unauthorized or rejected intent does not mutate the world. The caller receives a defined outcome."
+    // NEXUS §7: "Separate write authority, read authority, decision authority, and execution authority."
+    // NEXUS §7: "Persistent beliefs and goals | PWSE, with authorized A-Life updates."
+    // NEXUS §13 / AUTH-006: "Transfer authority at a barrier, revoke the old lease, reconcile outstanding work, and
+    // grant a new epoch."
+    // NEXUS §14 / AUTH-004 / AUTH-005: "Motivation requests shall use an authorized goal or commitment interface with
+    // explicit acceptance/refusal rules. Direct execution requires assigned authority and an executor. A CNG request
+    // shall not override agent decisions implicitly."
+    // EDICT Addendum 01 ED-A020; NEXUS §18, §19; I-14, GEN-04, GEN-05.
+    //
+    // One effective-execution rule governs `effective_execution_holder`, `execution_unauthorised`, `executes_directly`,
+    // `prune_released_partitions`, `handle_narrative_request` (`Some(actor)` and `None`), and legacy checkpoint
+    // restore: an explicit operation assignment over `action_type` governs first; otherwise a declared decision-state
+    // write (`writes_decision_state`: `agent.beliefs` / `agent.goals`) has NO execution holder (it is governed by
+    // `Authority::Decision` only and is NOT captured by whole-actor `family::DECISIONS` execution authority); only a
+    // non-decision-state action falls through to whole-actor `family::DECISIONS`.
+    let slots = Slots {
+        clock: "host:clock".into(),
+        world: Some("fenced:1".into()),
+        agency: Some("agency:1".into()),
+        narrative: Some("narrative:1".into()),
+        ..Slots::default()
+    };
+    let obs = Observer::unrestricted("coord");
+    let schemas = &["example:set_belief", "example:set_goal", "example:act", "example:belief_and_entity"];
+
+    let extended_vocab = || {
+        let mut v = operations_vocabulary();
+        v.define(
+            nexus::Symbol::new(
+                nexus::SymbolKind::Action,
+                "example:belief_and_entity",
+                "example:world",
+                "1",
+                Value::map([("authority", Value::List(vec![family::BELIEFS.into(), family::ENTITIES.into()]))]),
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        v
+    };
+    let make_handoff = |actor: &str, op: &str, from: &str, to: &str, revoked: u64, granted: u64| HandoffRequest {
+        actor_id: actor.into(),
+        operation_id: op.into(),
+        from_executor: from.into(),
+        to_executor: to.into(),
+        revoked_epoch: revoked,
+        granted_epoch: granted,
+        checkpoint_version: 1,
+        checkpoint: Value::map([]),
+        resource_claims: Vec::new(),
+    };
+    let make_agency_intent = |op_id: &str, action: &str, actor: &str, tick: Tick| Intent {
+        operation_id: op_id.into(),
+        issuer_id: "agency:1".into(),
+        actor_ref: Some(actor.into()),
+        action_type: action.into(),
+        schema_version: 1,
+        effective_tick: Some(tick),
+        expected_revisions: BTreeMap::new(),
+        execution_epoch: Some(1),
+        parameters: Value::map([("by", actor.into())]),
+    };
+    let make_direct_req = |id: &str, graph: &str, actor: Option<&str>, action: &str| NarrativeRequest {
+        request_id: id.into(),
+        class: InterventionClass::DirectExecution,
+        graph_id: graph.into(),
+        occurrence_id: "occ:1".into(),
+        role_id: Some("role:target".into()),
+        actor_id: actor.map(str::to_string),
+        action_type: action.into(),
+        parameters: Value::map([]),
+        expiry_tick: Some(20),
+        correlation_id: format!("corr:{id}"),
+    };
+    let delivered_status = |report: &TickReport, request_id: &str| {
+        report
+            .routed_requests
+            .iter()
+            .find(|r| r.get("request_id").and_then(Value::as_str) == Some(request_id))
+            .and_then(|r| r.get("status").cloned())
+            .unwrap_or(Value::Null)
+    };
+    let routed_status = |report: &TickReport, request_id: &str| {
+        report
+            .routed_requests
+            .iter()
+            .find(|r| r.get("request_id").and_then(Value::as_str) == Some(request_id))
+            .and_then(|r| r.get("status").and_then(Value::as_str).map(str::to_string))
+    };
+
+    // (a) Under whole-actor `hand_off` to `"graph:a"` (`family::DECISIONS` Execution, no explicit op assignment) with
+    //     `agency:1` as decision controller, across BOTH actor namings (`"agent:jessen"` and `"individual:jessen"`)
+    //     and BOTH decision-state writes (`example:set_belief` and `example:set_goal`) plus actions (`example:act`
+    //     and mixed-scope `example:belief_and_entity`):
+    //     - `"graph:a"`'s belief/goal write requests are `RequestMotivation` (asked of `agency:1`; refused on Refuse,
+    //       deferred on Defer, submitted under `agency:1`'s lease with no `<session>:narrative` partition on Accept);
+    //     - `agency:1`'s own B2 belief/goal writes commit before AND after without being locked out;
+    //     - `"graph:a"`'s `example:act` and mixed-scope `example:belief_and_entity` execute directly (`DirectExecution`,
+    //       never asked of `agency:1`), while `agency:1`'s B2 `example:act` is fenced `NOT_AUTHORISED`;
+    //     - `handle_narrative_request(DirectExecution)` agrees for belief write, goal write, and action.
+    for actor_name in ["agent:jessen", "individual:jessen"] {
+        for ds_op in ["example:set_belief", "example:set_goal"] {
+            let case = format!("a/{actor_name}/{ds_op}");
+            let mut world = FencedWorld::new("fenced:1", &["individual:jessen"], schemas);
+            world.register_actor_lease("individual:jessen", "agency:1");
+            let mut comp = Composition::new("sess:ds_a", &slots, &[&world]).unwrap();
+            comp.register_decision_controller("agent:jessen", "agency:1").unwrap();
+            comp.register_identity("agent:jessen", "individual:jessen").unwrap();
+            comp.declare_operations(&extended_vocab()).unwrap();
+            let mut ho = HandoffAgency { leases: LeaseManager::new(), checkpoints: Vec::new(), supports: 1 };
+            ho.leases.grant("agent:jessen", "executor:default").unwrap();
+            comp.hand_off(&mut ho, make_handoff("agent:jessen", "ho:to_ga", "executor:default", "graph:a", 1, 2)).unwrap();
+
+            // `handle_narrative_request(DirectExecution)` must refuse decision-state writes and accept actions.
+            assert_eq!(
+                comp.handle_narrative_request::<fn(&NarrativeRequest) -> InterventionDecision>(&make_direct_req("d:ds", "graph:a", Some(actor_name), ds_op), None),
+                InterventionDecision::Refuse { reason: "NO_EXECUTION_AUTHORITY".into() },
+                "{case}: handle_narrative_request must refuse DirectExecution on {ds_op} under whole-actor hand-off"
+            );
+            assert_eq!(
+                comp.handle_narrative_request::<fn(&NarrativeRequest) -> InterventionDecision>(&make_direct_req("d:act", "graph:a", Some(actor_name), "example:act"), None),
+                InterventionDecision::Accept,
+                "{case}: handle_narrative_request accepts DirectExecution on example:act under whole-actor hand-off"
+            );
+            assert_eq!(
+                comp.handle_narrative_request::<fn(&NarrativeRequest) -> InterventionDecision>(
+                    &make_direct_req("d:mix", "graph:a", Some(actor_name), "example:belief_and_entity"),
+                    None
+                ),
+                InterventionDecision::Accept,
+                "{case}: mixed-scope belief+entity action is not decision-state-only and stays graph:a's DirectExecution"
+            );
+
+            let mut ag = ScriptedFencedAgency::default();
+            ag.decision_auth.insert("agent:jessen".into(), ("agency:1".into(), 1));
+
+            // Tick 1: agency refuses `ds_op`; graph:a requests `ds_op`, `example:act`, and `example:belief_and_entity`;
+            // agency submits B2 `ds_op` (commits) and B2 `example:act` (fenced NOT_AUTHORISED).
+            ag.narrative_answers.insert("req:ds_refuse".into(), InterventionDecision::Refuse { reason: "NO_THANKS".into() });
+            ag.script.insert(
+                1,
+                vec![
+                    make_agency_intent("op:b2_ds_1", ds_op, "individual:jessen", 1),
+                    make_agency_intent("op:b2_act_1", "example:act", "individual:jessen", 1),
+                ],
+            );
+            let mut nar = AskingNarrative {
+                requests: vec![
+                    graph_request("req:ds_refuse", "graph:a", ds_op, actor_name),
+                    graph_request("req:act_1", "graph:a", "example:act", actor_name),
+                    graph_request("req:mix_1", "graph:a", "example:belief_and_entity", actor_name),
+                ],
+                inputs: Vec::new(),
+            };
+            let r1 = comp.step_tick(&mut world, Some(&mut ag), Some(&mut nar), &obs, 1, 100).unwrap();
+            assert_eq!(ag.asked, vec!["req:ds_refuse"], "{case}: ds_op must be asked of agency (RequestMotivation); actions must not");
+            assert_eq!(routing(&r1, "req:ds_refuse"), "refused:NO_THANKS".into(), "{case}");
+            assert_eq!(routed_status(&r1, "req:ds_refuse").as_deref(), Some("failed"), "{case}");
+            assert!(
+                nar.inputs.iter().any(|(_, ty, p)| ty == nexus::contract::INPUT_RECORD_TASK_RESULT
+                    && p.get("request_id").and_then(Value::as_str) == Some("req:ds_refuse")
+                    && p.get("status").and_then(Value::as_str) == Some("failed")
+                    && p.get("result").and_then(|r| r.get("code")).and_then(Value::as_str) == Some("NO_THANKS")),
+                "{case}: narrative told refusal as failed task result"
+            );
+            assert!(
+                !world.admitted.iter().any(|i| i.operation_id == "sess:ds_a:request:req:ds_refuse"),
+                "{case}: refused ds_op must never reach world"
+            );
+            assert!(
+                world.decision_leases.current_scoped("individual:jessen", ds_op).is_none(),
+                "{case}: no <session>:narrative partition may be registered for {ds_op}"
+            );
+            assert_eq!(routing(&r1, "req:act_1"), "queued".into(), "{case}: graph:a executes example:act directly");
+            assert_eq!(routing(&r1, "req:mix_1"), "queued".into(), "{case}: graph:a executes mixed-scope action directly");
+            assert_eq!(
+                world.decision_leases.current_scoped("individual:jessen", "example:act").map(|l| (l.active, l.epoch)),
+                Some((true, 1)),
+                "{case}: example:act gets narrative partition epoch 1"
+            );
+            assert_eq!(world.committed.iter().filter(|i| i.operation_id == "op:b2_ds_1").count(), 1, "{case}: agency B2 {ds_op} commits once");
+            assert!(!world.admitted.iter().any(|i| i.operation_id == "op:b2_act_1"), "{case}: agency B2 example:act fenced at B3");
+            assert_eq!(
+                r1.submitted_receipts.iter().find(|r| r.operation_id == "op:b2_act_1").and_then(|r| r.code),
+                Some(ErrorCode::NotAuthorised),
+                "{case}"
+            );
+
+            // Tick 2: agency defers `ds_op`; tick-1 direct actions commit once.
+            ag.asked.clear();
+            ag.script.clear();
+            ag.narrative_answers.insert("req:ds_defer".into(), InterventionDecision::Defer);
+            nar.requests = vec![graph_request("req:ds_defer", "graph:a", ds_op, actor_name)];
+            let r2 = comp.step_tick(&mut world, Some(&mut ag), Some(&mut nar), &obs, 2, 100).unwrap();
+            assert_eq!(ag.asked, vec!["req:ds_defer"], "{case}: deferred ds_op asked of agency");
+            assert_eq!(routing(&r2, "req:ds_defer"), "deferred".into(), "{case}");
+            assert!(!world.admitted.iter().any(|i| i.operation_id == "sess:ds_a:request:req:ds_defer"), "{case}: deferred ds_op not admitted");
+            assert!(world.decision_leases.current_scoped("individual:jessen", ds_op).is_none(), "{case}: still no narrative partition");
+            assert_eq!(delivered_status(&r2, "req:act_1"), "completed".into(), "{case}: graph:a example:act committed");
+            assert_eq!(delivered_status(&r2, "req:mix_1"), "completed".into(), "{case}: graph:a mixed-scope action committed");
+
+            // Tick 3: agency accepts `ds_op` -> submitted under `agency:1`'s lease with NO `<session>:narrative` partition!
+            ag.asked.clear();
+            ag.auth_queried.clear();
+            ag.narrative_answers.insert("req:ds_accept".into(), InterventionDecision::Accept);
+            nar.requests = vec![graph_request("req:ds_accept", "graph:a", ds_op, actor_name)];
+            let r3 = comp.step_tick(&mut world, Some(&mut ag), Some(&mut nar), &obs, 3, 100).unwrap();
+            assert_eq!(ag.asked, vec!["req:ds_accept"], "{case}: accepted ds_op asked of agency");
+            assert!(!ag.auth_queried.is_empty(), "{case}: agency decision_authorization consulted on acceptance");
+            assert_eq!(routing(&r3, "req:ds_accept"), "queued".into(), "{case}");
+            assert!(
+                world.decision_leases.current_scoped("individual:jessen", ds_op).is_none(),
+                "{case}: accepted RequestMotivation must NOT register a <session>:narrative partition"
+            );
+            let admitted = world.admitted.iter().find(|i| i.operation_id == "sess:ds_a:request:req:ds_accept").expect("admitted");
+            assert_eq!(admitted.issuer_id, "agency:1", "{case}: accepted ds_op submitted under agency:1's lease");
+            assert_eq!(admitted.execution_epoch, Some(1), "{case}: carries agency:1's lease epoch");
+            assert_eq!(admitted.actor_ref.as_deref(), Some("individual:jessen"), "{case}: resolved to world entity");
+
+            // Tick 4: tick-3 accepted `ds_op` commits AND `agency:1`'s own B2 `ds_op` commits without lockout!
+            ag.asked.clear();
+            ag.script.insert(4, vec![make_agency_intent("op:b2_ds_4", ds_op, "individual:jessen", 4)]);
+            nar.requests.clear();
+            let r4 = comp.step_tick(&mut world, Some(&mut ag), Some(&mut nar), &obs, 4, 100).unwrap();
+            assert_eq!(delivered_status(&r4, "req:ds_accept"), "completed".into(), "{case}: accepted ds_op committed once");
+            assert_eq!(world.committed.iter().filter(|i| i.operation_id == "sess:ds_a:request:req:ds_accept").count(), 1, "{case}");
+            assert_eq!(
+                world.committed.iter().filter(|i| i.operation_id == "op:b2_ds_4").count(),
+                1,
+                "{case}: agency B2 {ds_op} commits on next tick without being locked out; submitted={:?}",
+                r4.submitted_receipts
+            );
+        }
+    }
+
+    // (b) With `"controller:other"` as decision controller (registered by agent id, world entity, and whole-family
+    //     `None`) while `"graph:a"` holds whole-actor `family::DECISIONS` Execution via `hand_off`:
+    //     `"graph:a"`'s `example:set_belief` and `example:set_goal` requests fail `NOT_AUTHORISED` WITHOUT asking
+    //     `agency:1` (`ag.asked.is_empty()`, `ag.auth_queried.is_empty()`), leaving zero world admissions and zero
+    //     narrative partitions; meanwhile `"graph:a"`'s `example:act` STILL executes directly and commits once.
+    for (ctrl_label, ctrl_mode) in [("by-agent", 0u8), ("by-entity", 1), ("whole-family", 2)] {
+        for actor_name in ["agent:jessen", "individual:jessen"] {
+            for ds_op in ["example:set_belief", "example:set_goal"] {
+                let case = format!("b/{ctrl_label}/{actor_name}/{ds_op}");
+                let mut world = FencedWorld::new("fenced:1", &["individual:jessen"], schemas);
+                world.register_actor_lease("individual:jessen", "controller:other");
+                let mut comp = Composition::new("sess:ds_b", &slots, &[&world]).unwrap();
+                comp.register_identity("agent:jessen", "individual:jessen").unwrap();
+                match ctrl_mode {
+                    0 => comp.register_decision_controller("agent:jessen", "controller:other").unwrap(),
+                    1 => comp.register_decision_controller("individual:jessen", "controller:other").unwrap(),
+                    _ => comp.ownership.register(family::DECISIONS, Authority::Decision, "controller:other", None).unwrap(),
+                }
+                comp.declare_operations(&extended_vocab()).unwrap();
+                let mut ho = HandoffAgency { leases: LeaseManager::new(), checkpoints: Vec::new(), supports: 1 };
+                ho.leases.grant("agent:jessen", "executor:default").unwrap();
+                comp.hand_off(&mut ho, make_handoff("agent:jessen", "ho:to_ga", "executor:default", "graph:a", 1, 2)).unwrap();
+
+                let mut ag = ScriptedFencedAgency::default();
+                ag.default_narrative_answer = Some(InterventionDecision::Accept);
+                ag.decision_auth.insert("agent:jessen".into(), ("agency:1".into(), 1));
+                ag.script.insert(1, vec![make_agency_intent("op:b2_ds_unauth", ds_op, "individual:jessen", 1)]);
+                let mut nar = AskingNarrative {
+                    requests: vec![
+                        graph_request("req:ds_other", "graph:a", ds_op, actor_name),
+                        graph_request("req:act_ok", "graph:a", "example:act", actor_name),
+                    ],
+                    inputs: Vec::new(),
+                };
+                let r1 = comp.step_tick(&mut world, Some(&mut ag), Some(&mut nar), &obs, 1, 100).unwrap();
+                assert!(ag.asked.is_empty(), "{case}: agency must NEVER be asked when controller:other holds Decision; asked={:?}", ag.asked);
+                assert!(ag.auth_queried.is_empty(), "{case}: decision_authorization must NEVER be queried; queried={:?}", ag.auth_queried);
+                assert_eq!(routing(&r1, "req:ds_other"), "NOT_AUTHORISED".into(), "{case}");
+                assert_eq!(routed_status(&r1, "req:ds_other").as_deref(), Some("failed"), "{case}");
+                assert!(
+                    nar.inputs.iter().any(|(_, ty, p)| ty == nexus::contract::INPUT_RECORD_TASK_RESULT
+                        && p.get("request_id").and_then(Value::as_str) == Some("req:ds_other")
+                        && p.get("status").and_then(Value::as_str) == Some("failed")
+                        && p.get("result").and_then(|r| r.get("code")).and_then(Value::as_str) == Some("NOT_AUTHORISED")),
+                    "{case}: narrative told NOT_AUTHORISED as failed task result"
+                );
+                assert!(
+                    !world.admitted.iter().any(|i| i.operation_id == "sess:ds_b:request:req:ds_other" || i.operation_id == "op:b2_ds_unauth"),
+                    "{case}: neither graph:a nor agency:1 may admit {ds_op} when controller:other holds Decision"
+                );
+                assert!(
+                    world.decision_leases.current_scoped("individual:jessen", ds_op).is_none(),
+                    "{case}: no narrative partition for {ds_op}"
+                );
+                assert_eq!(
+                    r1.submitted_receipts.iter().find(|r| r.operation_id == "op:b2_ds_unauth").and_then(|r| r.code),
+                    Some(ErrorCode::NotAuthorised),
+                    "{case}: B3 refuses agency B2 {ds_op} NOT_AUTHORISED"
+                );
+                // Non-decision-state action still executes directly under graph:a's hand-over.
+                assert_eq!(routing(&r1, "req:act_ok"), "queued".into(), "{case}: example:act still direct");
+                ag.script.clear();
+                nar.requests.clear();
+                let r2 = comp.step_tick(&mut world, Some(&mut ag), Some(&mut nar), &obs, 2, 100).unwrap();
+                assert_eq!(delivered_status(&r2, "req:act_ok"), "completed".into(), "{case}: example:act commits once");
+            }
+        }
+    }
+
+    // (c) Under an explicit operation assignment (`assign_execution_authority`) for EACH of belief write
+    //     (`example:set_belief`), goal write (`example:set_goal`), and action (`example:act`), both WITH and WITHOUT
+    //     a whole-actor `hand_off` to `"graph:a"`, across entity-keyed, agent-keyed, and any-actor (`None`) scopes:
+    //     - `effective_execution_holder` and `execution_unauthorised` agree: `"graph:a"` executes directly (never asks
+    //       `agency:1`, registers `<session>:narrative` partition, commits once), `agency:1`'s B2 intent is refused
+    //       `NOT_AUTHORISED` at B3, and `handle_narrative_request(DirectExecution)` returns `Accept`.
+    //     - On `release_execution_authority`, while `"graph:a"` still holds whole-actor `family::DECISIONS`:
+    //       * for `example:set_belief` and `example:set_goal`, `prune_released_partitions` queues revocation of the
+    //         narrative partition, B3 revokes epoch 1 (rejecting a stale queued epoch-1 intent `NOT_AUTHORISED`, I-14),
+    //         `agency:1`'s B2 belief/goal write commits again, and `"graph:a"`'s next request is `RequestMotivation`!
+    //       * for `example:act`, `"graph:a"` keeps whole-actor execution via `family::DECISIONS`, so `agency:1`'s B2
+    //         `example:act` stays fenced `NOT_AUTHORISED` and `"graph:a"`'s `example:act` stays `DirectExecution`.
+    for op in ["example:set_belief", "example:set_goal", "example:act"] {
+        let is_ds = op != "example:act";
+        for with_handoff in [true, false] {
+            for assign_actor in [Some("individual:jessen"), Some("agent:jessen"), None] {
+                let case = format!("c/{op}/ho={with_handoff}/assign={assign_actor:?}");
+                let mut world = FencedWorld::new("fenced:1", &["individual:jessen"], schemas);
+                world.register_actor_lease("individual:jessen", "agency:1");
+                let mut comp = Composition::new("sess:ds_c", &slots, &[&world]).unwrap();
+                comp.register_decision_controller("agent:jessen", "agency:1").unwrap();
+                comp.register_identity("agent:jessen", "individual:jessen").unwrap();
+                comp.declare_operations(&extended_vocab()).unwrap();
+                if with_handoff {
+                    let mut ho = HandoffAgency { leases: LeaseManager::new(), checkpoints: Vec::new(), supports: 1 };
+                    ho.leases.grant("agent:jessen", "executor:default").unwrap();
+                    comp.hand_off(&mut ho, make_handoff("agent:jessen", "ho:to_ga", "executor:default", "graph:a", 1, 2)).unwrap();
+                }
+                comp.assign_execution_authority(op, assign_actor, "graph:a").unwrap();
+
+                assert_eq!(
+                    comp.handle_narrative_request::<fn(&NarrativeRequest) -> InterventionDecision>(&make_direct_req("d:op", "graph:a", Some("agent:jessen"), op), None),
+                    InterventionDecision::Accept,
+                    "{case}: explicit op assignment grants DirectExecution in handle_narrative_request"
+                );
+
+                // Tick 1: graph:a executes directly (epoch 1 partition); agency B2 intent refused NOT_AUTHORISED.
+                let mut ag = ScriptedFencedAgency::default();
+                ag.default_narrative_answer = Some(InterventionDecision::Refuse { reason: "DECLINED".into() });
+                ag.decision_auth.insert("agent:jessen".into(), ("agency:1".into(), 1));
+                ag.script.insert(1, vec![make_agency_intent("op:b2_fenced", op, "individual:jessen", 1)]);
+                let mut nar = AskingNarrative {
+                    requests: vec![graph_request("req:ga_assigned_1", "graph:a", op, "agent:jessen")],
+                    inputs: Vec::new(),
+                };
+                let r1 = comp.step_tick(&mut world, Some(&mut ag), Some(&mut nar), &obs, 1, 100).unwrap();
+                assert!(ag.asked.is_empty(), "{case}: assigned op must NOT ask agency");
+                assert_eq!(routing(&r1, "req:ga_assigned_1"), "queued".into(), "{case}");
+                assert_eq!(
+                    world.decision_leases.current_scoped("individual:jessen", op).map(|l| (l.active, l.epoch)),
+                    Some((true, 1)),
+                    "{case}: narrative partition epoch 1 registered"
+                );
+                assert!(!world.admitted.iter().any(|i| i.operation_id == "op:b2_fenced"), "{case}: agency B2 {op} fenced at B3");
+                assert_eq!(
+                    r1.submitted_receipts.iter().find(|r| r.operation_id == "op:b2_fenced").and_then(|r| r.code),
+                    Some(ErrorCode::NotAuthorised),
+                    "{case}"
+                );
+
+                // Tick 2: tick-1 direct intent commits once; queue a second epoch-1 direct intent before release!
+                ag.script.clear();
+                nar.requests = vec![graph_request("req:ga_assigned_2", "graph:a", op, "individual:jessen")];
+                let r2 = comp.step_tick(&mut world, Some(&mut ag), Some(&mut nar), &obs, 2, 100).unwrap();
+                assert_eq!(delivered_status(&r2, "req:ga_assigned_1"), "completed".into(), "{case}: first direct intent commits once");
+                assert_eq!(routing(&r2, "req:ga_assigned_2"), "queued".into(), "{case}");
+
+                // Release the explicit operation assignment!
+                let prev = comp.release_execution_authority(op, assign_actor).unwrap();
+                assert_eq!(prev.as_deref(), Some("graph:a"), "{case}");
+
+                // Tick 3: observe post-release behaviour!
+                ag.asked.clear();
+                ag.script.insert(3, vec![make_agency_intent("op:b2_after_rel", op, "individual:jessen", 3)]);
+                nar.requests = vec![graph_request("req:ga_after_rel", "graph:a", op, "agent:jessen")];
+                let r3 = comp.step_tick(&mut world, Some(&mut ag), Some(&mut nar), &obs, 3, 100).unwrap();
+                if is_ds || !with_handoff {
+                    // Decision-state writes (even under whole-actor hand-off!) OR actions without hand-off:
+                    // partition epoch 1 is revoked at B3 (stale queued intent rejected NOT_AUTHORISED, I-14),
+                    // agency B2 commits once again, and graph:a's next request is RequestMotivation (asked & refused)!
+                    assert_eq!(
+                        world.decision_leases.current_scoped("individual:jessen", op).map(|l| (l.active, l.epoch)),
+                        Some((false, 1)),
+                        "{case}: releasing {op} must revoke narrative partition epoch 1 (I-14)"
+                    );
+                    assert_eq!(delivered_status(&r3, "req:ga_assigned_2"), "rejected".into(), "{case}: stale epoch-1 intent rejected");
+                    assert!(!world.committed.iter().any(|i| i.operation_id == "sess:ds_c:request:req:ga_assigned_2"), "{case}");
+                    assert_eq!(world.committed.iter().filter(|i| i.operation_id == "op:b2_after_rel").count(), 1, "{case}: agency B2 {op} commits again after release");
+                    assert_eq!(ag.asked, vec!["req:ga_after_rel"], "{case}: graph:a request returns to RequestMotivation");
+                    assert_eq!(routing(&r3, "req:ga_after_rel"), "refused:DECLINED".into(), "{case}");
+                } else {
+                    // `example:act` with whole-actor `hand_off` still active: `graph:a` stays effective execution holder.
+                    assert_eq!(
+                        world.decision_leases.current_scoped("individual:jessen", op).map(|l| (l.active, l.epoch)),
+                        Some((true, 1)),
+                        "{case}: example:act partition stays active under whole-actor hand-off"
+                    );
+                    assert_eq!(delivered_status(&r3, "req:ga_assigned_2"), "completed".into(), "{case}");
+                    assert!(!world.admitted.iter().any(|i| i.operation_id == "op:b2_after_rel"), "{case}: agency B2 example:act stays fenced");
+                    assert!(ag.asked.is_empty(), "{case}: example:act stays DirectExecution under hand-off");
+                    assert_eq!(routing(&r3, "req:ga_after_rel"), "queued".into(), "{case}");
+                }
+            }
+        }
+    }
+
+    // (d) Other places the exact same rule lives:
+    //     1. `handle_narrative_request` with `actor_id: None` under unpartitioned `family::DECISIONS` Execution.
+    {
+        let world = FencedWorld::new("fenced:1", &["individual:jessen"], schemas);
+        let mut comp = Composition::new("sess:ds_none", &slots, &[&world]).unwrap();
+        comp.declare_operations(&extended_vocab()).unwrap();
+        comp.ownership.register(family::DECISIONS, Authority::Execution, "graph:a", None).unwrap();
+        for ds_op in ["example:set_belief", "example:set_goal"] {
+            assert_eq!(
+                comp.handle_narrative_request::<fn(&NarrativeRequest) -> InterventionDecision>(&make_direct_req("n:ds", "graph:a", None, ds_op), None),
+                InterventionDecision::Refuse { reason: "NO_EXECUTION_AUTHORITY".into() },
+                "actor_id=None: unpartitioned family::DECISIONS must not grant DirectExecution for {ds_op}"
+            );
+        }
+        assert_eq!(
+            comp.handle_narrative_request::<fn(&NarrativeRequest) -> InterventionDecision>(&make_direct_req("n:act", "graph:a", None, "example:act"), None),
+            InterventionDecision::Accept,
+            "actor_id=None: unpartitioned family::DECISIONS grants DirectExecution for example:act"
+        );
+        comp.assign_execution_authority("example:set_belief", None, "graph:a").unwrap();
+        assert_eq!(
+            comp.handle_narrative_request::<fn(&NarrativeRequest) -> InterventionDecision>(&make_direct_req("n:ds_ok", "graph:a", None, "example:set_belief"), None),
+            InterventionDecision::Accept,
+            "actor_id=None: explicit assignment for None grants DirectExecution for example:set_belief"
+        );
+        comp.release_execution_authority("example:set_belief", None).unwrap();
+        assert_eq!(
+            comp.handle_narrative_request::<fn(&NarrativeRequest) -> InterventionDecision>(&make_direct_req("n:ds_rel", "graph:a", None, "example:set_belief"), None),
+            InterventionDecision::Refuse { reason: "NO_EXECUTION_AUTHORITY".into() },
+            "actor_id=None: release returns example:set_belief to NO_EXECUTION_AUTHORITY"
+        );
+    }
+
+    //     2. Retroactive `declare_operations`: if `"graph:a"` (whole-actor hand-off) registered a partition on
+    //        `example:set_belief` BEFORE `declare_operations` classified it as `agent.beliefs`, calling
+    //        `declare_operations` immediately queues revocation so B3 revokes epoch 1 and rejects the stale queued
+    //        intent `NOT_AUTHORISED` (I-14), unblocking `agency:1`'s B2 belief write.
+    {
+        let mut world = FencedWorld::new("fenced:1", &["individual:jessen"], schemas);
+        world.register_actor_lease("individual:jessen", "agency:1");
+        let mut comp = Composition::new("sess:ds_retro", &slots, &[&world]).unwrap();
+        comp.register_decision_controller("agent:jessen", "agency:1").unwrap();
+        comp.register_identity("agent:jessen", "individual:jessen").unwrap();
+        let mut ho = HandoffAgency { leases: LeaseManager::new(), checkpoints: Vec::new(), supports: 1 };
+        ho.leases.grant("agent:jessen", "executor:default").unwrap();
+        comp.hand_off(&mut ho, make_handoff("agent:jessen", "ho:retro", "executor:default", "graph:a", 1, 2)).unwrap();
+
+        let mut ag = ScriptedFencedAgency::default();
+        let mut nar = AskingNarrative { requests: vec![graph_request("req:pre_decl", "graph:a", "example:set_belief", "agent:jessen")], inputs: Vec::new() };
+        let r1 = comp.step_tick(&mut world, Some(&mut ag), Some(&mut nar), &obs, 1, 100).unwrap();
+        assert_eq!(routing(&r1, "req:pre_decl"), "queued".into(), "before declare_operations, undeclared action is treated as executor action");
+        assert_eq!(world.decision_leases.current_scoped("individual:jessen", "example:set_belief").map(|l| (l.active, l.epoch)), Some((true, 1)));
+
+        // Retroactively declare `example:set_belief` as `agent.beliefs`: partition must be queued for revocation!
+        comp.declare_operations(&extended_vocab()).unwrap();
+        ag.script.insert(2, vec![make_agency_intent("op:b2_after_decl", "example:set_belief", "individual:jessen", 2)]);
+        nar.requests.clear();
+        let r2 = comp.step_tick(&mut world, Some(&mut ag), Some(&mut nar), &obs, 2, 100).unwrap();
+        assert_eq!(world.decision_leases.current_scoped("individual:jessen", "example:set_belief").map(|l| (l.active, l.epoch)), Some((false, 1)));
+        assert_eq!(delivered_status(&r2, "req:pre_decl"), "rejected".into(), "retroactive declare_operations revokes stale epoch-1 partition (I-14)");
+        assert!(!world.committed.iter().any(|i| i.operation_id == "sess:ds_retro:request:req:pre_decl"));
+        assert_eq!(world.committed.iter().filter(|i| i.operation_id == "op:b2_after_decl").count(), 1, "agency B2 belief write commits after retroactive declare_operations");
+    }
+
+    //     3. Legacy pre-round-7 checkpoint `restore` (omitting `holder` on `execution_partitions`):
+    //        restoring an entry for `example:set_belief` under whole-actor `family::DECISIONS` `"graph:a"` (with no
+    //        explicit operation assignment) must NOT infer `"graph:a"` as holder (routed as `RequestMotivation`),
+    //        while `example:act` (and an explicitly assigned `example:set_belief`) still infer `"graph:a"`.
+    for explicit_belief in [false, true] {
+        let mut world = FencedWorld::new("fenced:1", &["individual:jessen"], schemas);
+        world.register_actor_lease("individual:jessen", "agency:1");
+        let mut comp = Composition::new("sess:ds_legacy", &slots, &[&world]).unwrap();
+        comp.register_decision_controller("agent:jessen", "agency:1").unwrap();
+        comp.register_identity("agent:jessen", "individual:jessen").unwrap();
+        comp.declare_operations(&extended_vocab()).unwrap();
+        let mut ho = HandoffAgency { leases: LeaseManager::new(), checkpoints: Vec::new(), supports: 1 };
+        ho.leases.grant("agent:jessen", "executor:default").unwrap();
+        comp.hand_off(&mut ho, make_handoff("agent:jessen", "ho:leg", "executor:default", "graph:a", 1, 2)).unwrap();
+        if explicit_belief {
+            comp.assign_execution_authority("example:set_belief", Some("individual:jessen"), "graph:a").unwrap();
+        }
+        // Synthesize a legacy pre-round-7 checkpoint whose `execution_partitions` omit `holder`.
+        let mut cp = comp.checkpoint();
+        let legacy_parts = Value::List(vec![
+            Value::map([("actor", "individual:jessen".into()), ("operation", "example:set_belief".into()), ("epoch", 1.into())]),
+            Value::map([("actor", "individual:jessen".into()), ("operation", "example:act".into()), ("epoch", 1.into())]),
+        ]);
+        if let Value::Map(ref mut top) = cp {
+            if let Some(Value::Map(ref mut payload)) = top.get_mut("payload") {
+                payload.insert("execution_partitions".into(), legacy_parts);
+            }
+            let new_hash = nexus::json::hash(top.get("payload").unwrap());
+            top.insert("state_hash".into(), new_hash.into());
+        }
+        // Register matching world partitions (even a stale one for example:set_belief when explicit_belief == false)
+        // so we prove legacy restore revokes an ownerless decision-state partition and unblocks agency B2!
+        world.decision_leases.grant_scoped("individual:jessen", "example:act", "sess:ds_legacy:narrative").unwrap();
+        world.decision_leases.grant_scoped("individual:jessen", "example:set_belief", "sess:ds_legacy:narrative").unwrap();
+        let mut comp_r = Composition::new("sess:ds_legacy", &slots, &[&world]).unwrap();
+        comp_r.restore(&cp).unwrap();
+        let restored_cp = comp_r.checkpoint();
+        // Restored checkpoint must round-trip cleanly through a second restore (no empty-string holder emitted!).
+        let mut comp_r2 = Composition::new("sess:ds_legacy", &slots, &[&world]).unwrap();
+        comp_r2.restore(&restored_cp).unwrap();
+        assert_eq!(comp_r2.checkpoint().get("state_hash"), restored_cp.get("state_hash"), "explicit_belief={explicit_belief}: re-restored checkpoint round-trips");
+        let restored_parts = restored_cp
+            .get("payload")
+            .and_then(|p| p.get("execution_partitions"))
+            .and_then(Value::as_list)
+            .expect("execution_partitions list");
+        let restored_revs = restored_cp
+            .get("payload")
+            .and_then(|p| p.get("partition_revocations"))
+            .and_then(Value::as_list)
+            .expect("partition_revocations list");
+        let holder_of = |op_name: &str| {
+            restored_parts
+                .iter()
+                .find(|e| e.get("operation").and_then(Value::as_str) == Some(op_name))
+                .and_then(|e| e.get("holder"))
+                .and_then(Value::as_str)
+        };
+        assert_eq!(holder_of("example:act"), Some("graph:a"), "explicit_belief={explicit_belief}: legacy restore infers graph:a for example:act");
+        if explicit_belief {
+            assert_eq!(holder_of("example:set_belief"), Some("graph:a"), "legacy restore infers graph:a when explicitly assigned");
+            assert!(restored_revs.is_empty());
+        } else {
+            assert_eq!(
+                holder_of("example:set_belief"),
+                None,
+                "legacy restore must NOT infer whole-actor graph:a or keep an ownerless partition for unassigned decision-state write"
+            );
+            assert!(
+                restored_revs.iter().any(|e| e.get("actor").and_then(Value::as_str) == Some("individual:jessen")
+                    && e.get("operation").and_then(Value::as_str) == Some("example:set_belief")),
+                "legacy restore queues ownerless decision-state partition for B3 revocation"
+            );
+        }
+        let mut ag = ScriptedFencedAgency::default();
+        ag.default_narrative_answer = Some(InterventionDecision::Refuse { reason: "NO".into() });
+        ag.script.insert(1, vec![make_agency_intent("op:leg_b2_bel", "example:set_belief", "individual:jessen", 1)]);
+        let mut nar = AskingNarrative {
+            requests: vec![
+                graph_request("req:leg_bel", "graph:a", "example:set_belief", "agent:jessen"),
+                graph_request("req:leg_act", "graph:a", "example:act", "agent:jessen"),
+            ],
+            inputs: Vec::new(),
+        };
+        let r1 = comp_r.step_tick(&mut world, Some(&mut ag), Some(&mut nar), &obs, 1, 100).unwrap();
+        assert_eq!(routing(&r1, "req:leg_act"), "queued".into(), "explicit_belief={explicit_belief}: example:act uses restored epoch-1 partition");
+        if explicit_belief {
+            assert!(ag.asked.is_empty());
+            assert_eq!(routing(&r1, "req:leg_bel"), "queued".into());
+            assert!(!world.admitted.iter().any(|i| i.operation_id == "op:leg_b2_bel"));
+        } else {
+            assert_eq!(
+                world.decision_leases.current_scoped("individual:jessen", "example:set_belief").map(|l| (l.active, l.epoch)),
+                Some((false, 1)),
+                "stale legacy belief partition revoked at B3 before commit"
+            );
+            assert_eq!(world.committed.iter().filter(|i| i.operation_id == "op:leg_b2_bel").count(), 1, "agency B2 belief write commits after legacy partition revocation");
+            assert_eq!(ag.asked, vec!["req:leg_bel"]);
+            assert_eq!(routing(&r1, "req:leg_bel"), "refused:NO".into());
+        }
+    }
+
+    // (e) GEN-04 checkpoint/restore parity AND NEXUS §19 `Composition::replay_with` (including `hand_off_recorded`
+    //     ending `"graph:a"`'s whole-actor authority back to `"executor:default"`):
+    //     exercises belief write, goal write, action, explicit op assignment & release, and `hand_off_recorded`
+    //     revoking `"graph:a"`'s whole-actor authority and restoring `agency:1`'s execution of `example:act`.
+    {
+        let mut world = FencedWorld::new("fenced:1", &["individual:jessen"], schemas);
+        world.register_actor_lease("individual:jessen", "agency:1");
+        let mut comp = Composition::new("sess:ds_e", &slots, &[&world]).unwrap();
+        comp.register_decision_controller("agent:jessen", "agency:1").unwrap();
+        comp.register_identity("agent:jessen", "individual:jessen").unwrap();
+        comp.declare_operations(&extended_vocab()).unwrap();
+        let mut ho = HandoffAgency { leases: LeaseManager::new(), checkpoints: Vec::new(), supports: 1 };
+        ho.leases.grant("agent:jessen", "executor:default").unwrap();
+
+        let mut replay_world = world.clone();
+        let mut record = comp.begin_run(&world, BTreeMap::new(), Value::Null).unwrap();
+
+        // Hand whole-actor execution authority to `"graph:a"` via `hand_off_recorded` (epoch 1 -> 2).
+        comp.hand_off_recorded(&mut ho, make_handoff("agent:jessen", "ho:e_to_ga", "executor:default", "graph:a", 1, 2), &mut record).unwrap();
+
+        // Tick 1: belief write (refused), goal write (accepted under agency lease), action (direct epoch 1);
+        // agency B2 belief + goal commit, B2 action fenced NOT_AUTHORISED.
+        let mut ag = ScriptedFencedAgency::default();
+        ag.decision_auth.insert("agent:jessen".into(), ("agency:1".into(), 1));
+        ag.narrative_answers.insert("req:e1_bel".into(), InterventionDecision::Refuse { reason: "NO_BELIEF".into() });
+        ag.narrative_answers.insert("req:e1_goal".into(), InterventionDecision::Accept);
+        ag.script.insert(
+            1,
+            vec![
+                make_agency_intent("op:e1_b2_bel", "example:set_belief", "individual:jessen", 1),
+                make_agency_intent("op:e1_b2_goal", "example:set_goal", "individual:jessen", 1),
+                make_agency_intent("op:e1_b2_act", "example:act", "individual:jessen", 1),
+            ],
+        );
+        let mut nar = AskingNarrative {
+            requests: vec![
+                graph_request("req:e1_bel", "graph:a", "example:set_belief", "agent:jessen"),
+                graph_request("req:e1_goal", "graph:a", "example:set_goal", "individual:jessen"),
+                graph_request("req:e1_act", "graph:a", "example:act", "agent:jessen"),
+            ],
+            inputs: Vec::new(),
+        };
+        let r1 = comp.step_tick_recorded(None, &mut world, Some(&mut ag), Some(&mut nar), &obs, 1, 100, &mut record).unwrap();
+        assert_eq!(ag.asked, vec!["req:e1_bel", "req:e1_goal"]);
+        assert_eq!(routing(&r1, "req:e1_bel"), "refused:NO_BELIEF".into());
+        assert_eq!(routing(&r1, "req:e1_goal"), "queued".into());
+        assert_eq!(routing(&r1, "req:e1_act"), "queued".into());
+        assert!(world.decision_leases.current_scoped("individual:jessen", "example:set_belief").is_none());
+        assert!(world.decision_leases.current_scoped("individual:jessen", "example:set_goal").is_none());
+        assert_eq!(world.decision_leases.current_scoped("individual:jessen", "example:act").map(|l| (l.active, l.epoch)), Some((true, 1)));
+        assert_eq!(world.committed.iter().filter(|i| i.operation_id == "op:e1_b2_bel").count(), 1);
+        assert_eq!(world.committed.iter().filter(|i| i.operation_id == "op:e1_b2_goal").count(), 1);
+        assert!(!world.admitted.iter().any(|i| i.operation_id == "op:e1_b2_act"));
+
+        // Save mid-run coordinated checkpoint after tick 1!
+        let saved_w_mid = nexus::Checkpoint::export_checkpoint(&world).unwrap();
+        let saved_c_mid = comp.checkpoint();
+
+        // Explicitly assign `example:set_belief` to `"graph:a"` -> tick 2 executes directly & fences agency B2 belief.
+        comp.assign_execution_authority("example:set_belief", Some("individual:jessen"), "graph:a").unwrap();
+        ag.asked.clear();
+        ag.script.insert(
+            2,
+            vec![
+                make_agency_intent("op:e2_b2_bel", "example:set_belief", "individual:jessen", 2),
+                make_agency_intent("op:e2_b2_goal", "example:set_goal", "individual:jessen", 2),
+            ],
+        );
+        nar.requests = vec![graph_request("req:e2_bel_direct", "graph:a", "example:set_belief", "agent:jessen")];
+        let r2 = comp.step_tick_recorded(None, &mut world, Some(&mut ag), Some(&mut nar), &obs, 2, 100, &mut record).unwrap();
+        assert!(ag.asked.is_empty(), "assigned example:set_belief executes directly");
+        assert_eq!(routing(&r2, "req:e2_bel_direct"), "queued".into());
+        assert_eq!(delivered_status(&r2, "req:e1_goal"), "completed".into());
+        assert_eq!(delivered_status(&r2, "req:e1_act"), "completed".into());
+        assert!(!world.admitted.iter().any(|i| i.operation_id == "op:e2_b2_bel"), "assigned example:set_belief fenced at B3");
+        assert_eq!(world.committed.iter().filter(|i| i.operation_id == "op:e2_b2_goal").count(), 1, "unassigned example:set_goal still commits");
+
+        // Release `example:set_belief` -> tick 3 revokes epoch 1 (rejecting `req:e2_bel_direct` I-14), agency B2 belief
+        // commits again, graph:a queues `example:act` (direct) and `example:set_belief` (back to RequestMotivation, accepted).
+        comp.release_execution_authority("example:set_belief", Some("individual:jessen")).unwrap();
+        ag.asked.clear();
+        ag.narrative_answers.insert("req:e3_bel_mot".into(), InterventionDecision::Accept);
+        ag.script.insert(3, vec![make_agency_intent("op:e3_b2_bel", "example:set_belief", "individual:jessen", 3)]);
+        nar.requests = vec![
+            graph_request("req:e3_act_pre_ho", "graph:a", "example:act", "agent:jessen"),
+            graph_request("req:e3_bel_mot", "graph:a", "example:set_belief", "agent:jessen"),
+        ];
+        let r3 = comp.step_tick_recorded(None, &mut world, Some(&mut ag), Some(&mut nar), &obs, 3, 100, &mut record).unwrap();
+        assert_eq!(delivered_status(&r3, "req:e2_bel_direct"), "rejected".into(), "released example:set_belief rejects stale epoch-1 intent");
+        assert_eq!(world.committed.iter().filter(|i| i.operation_id == "op:e3_b2_bel").count(), 1);
+        assert_eq!(ag.asked, vec!["req:e3_bel_mot"]);
+        assert_eq!(routing(&r3, "req:e3_bel_mot"), "queued".into());
+        assert_eq!(routing(&r3, "req:e3_act_pre_ho"), "queued".into());
+
+        // End `"graph:a"`'s whole-actor authority via `hand_off_recorded` back to `"executor:default"` (epoch 2 -> 3)!
+        comp.hand_off_recorded(&mut ho, make_handoff("agent:jessen", "ho:e_back", "graph:a", "executor:default", 2, 3), &mut record).unwrap();
+
+        // Tick 4: B3 revokes `"graph:a"`'s `example:act` partition (rejecting `req:e3_act_pre_ho` I-14); tick-3
+        // accepted `req:e3_bel_mot` commits under `agency:1`'s lease; agency B2 act/belief/goal ALL commit once!
+        ag.asked.clear();
+        ag.script.insert(
+            4,
+            vec![
+                make_agency_intent("op:e4_b2_act", "example:act", "individual:jessen", 4),
+                make_agency_intent("op:e4_b2_bel", "example:set_belief", "individual:jessen", 4),
+                make_agency_intent("op:e4_b2_goal", "example:set_goal", "individual:jessen", 4),
+            ],
+        );
+        nar.requests.clear();
+        let r4 = comp.step_tick_recorded(None, &mut world, Some(&mut ag), Some(&mut nar), &obs, 4, 100, &mut record).unwrap();
+        assert_eq!(delivered_status(&r4, "req:e3_act_pre_ho"), "rejected".into(), "hand_off_recorded revokes graph:a's example:act partition");
+        assert_eq!(delivered_status(&r4, "req:e3_bel_mot"), "completed".into(), "accepted belief request commits under agency lease");
+        assert_eq!(world.committed.iter().filter(|i| i.operation_id == "op:e4_b2_act").count(), 1);
+        assert_eq!(world.committed.iter().filter(|i| i.operation_id == "op:e4_b2_bel").count(), 1);
+        assert_eq!(world.committed.iter().filter(|i| i.operation_id == "op:e4_b2_goal").count(), 1);
+
+        // GEN-04: restore mid-run checkpoint and run ticks 2..=4 with identical inputs -> bit-for-bit parity!
+        let mut world_r = FencedWorld::new("fenced:1", &["individual:jessen"], schemas);
+        nexus::Checkpoint::restore_checkpoint(&mut world_r, &saved_w_mid).unwrap();
+        let mut comp_r = Composition::new("sess:ds_e", &slots, &[&world_r]).unwrap();
+        comp_r.restore(&saved_c_mid).unwrap();
+        let mut ho_r = HandoffAgency { leases: LeaseManager::new(), checkpoints: Vec::new(), supports: 1 };
+        ho_r.leases.grant("agent:jessen", "executor:default").unwrap();
+        ho_r.leases.transfer("agent:jessen", "graph:a").unwrap();
+        let mut ag_r = ScriptedFencedAgency::default();
+        ag_r.decision_auth.insert("agent:jessen".into(), ("agency:1".into(), 1));
+        ag_r.narrative_answers.insert("req:e3_bel_mot".into(), InterventionDecision::Accept);
+
+        comp_r.assign_execution_authority("example:set_belief", Some("individual:jessen"), "graph:a").unwrap();
+        ag_r.script.insert(
+            2,
+            vec![
+                make_agency_intent("op:e2_b2_bel", "example:set_belief", "individual:jessen", 2),
+                make_agency_intent("op:e2_b2_goal", "example:set_goal", "individual:jessen", 2),
+            ],
+        );
+        let mut nar_r = AskingNarrative { requests: vec![graph_request("req:e2_bel_direct", "graph:a", "example:set_belief", "agent:jessen")], inputs: Vec::new() };
+        let r2_r = comp_r.step_tick(&mut world_r, Some(&mut ag_r), Some(&mut nar_r), &obs, 2, 100).unwrap();
+        assert_eq!(r2_r.routed_requests, r2.routed_requests, "restored tick 2 routed requests match");
+
+        comp_r.release_execution_authority("example:set_belief", Some("individual:jessen")).unwrap();
+        ag_r.script.insert(3, vec![make_agency_intent("op:e3_b2_bel", "example:set_belief", "individual:jessen", 3)]);
+        nar_r.requests = vec![
+            graph_request("req:e3_act_pre_ho", "graph:a", "example:act", "agent:jessen"),
+            graph_request("req:e3_bel_mot", "graph:a", "example:set_belief", "agent:jessen"),
+        ];
+        let r3_r = comp_r.step_tick(&mut world_r, Some(&mut ag_r), Some(&mut nar_r), &obs, 3, 100).unwrap();
+        assert_eq!(r3_r.routed_requests, r3.routed_requests, "restored tick 3 routed requests match");
+
+        comp_r.hand_off(&mut ho_r, make_handoff("agent:jessen", "ho:e_back", "graph:a", "executor:default", 2, 3)).unwrap();
+        ag_r.script.insert(
+            4,
+            vec![
+                make_agency_intent("op:e4_b2_act", "example:act", "individual:jessen", 4),
+                make_agency_intent("op:e4_b2_bel", "example:set_belief", "individual:jessen", 4),
+                make_agency_intent("op:e4_b2_goal", "example:set_goal", "individual:jessen", 4),
+            ],
+        );
+        nar_r.requests.clear();
+        let r4_r = comp_r.step_tick(&mut world_r, Some(&mut ag_r), Some(&mut nar_r), &obs, 4, 100).unwrap();
+        assert_eq!(r4_r.routed_requests, r4.routed_requests, "restored tick 4 routed requests match");
+        assert_eq!(nexus::Checkpoint::state_hash(&world_r), nexus::Checkpoint::state_hash(&world), "GEN-04: restored world hash == uninterrupted");
+        assert_eq!(comp_r.checkpoint().get("state_hash"), comp.checkpoint().get("state_hash"), "GEN-04: restored coordinator hash == uninterrupted");
+
+        // NEXUS §19: `Composition::replay_with` (including `hand_off_recorded`) matches bit-for-bit with zero live dispatch!
+        let replayed = Composition::replay_with(&record, &slots, &mut replay_world, nexus::record::ReplayParts::default(), &BTreeMap::new(), &Value::Null).unwrap();
+        assert!(replayed.is_ok(), "NEXUS §19 replay_with must succeed: {replayed:?}");
+        assert_eq!(nexus::Checkpoint::state_hash(&replay_world), nexus::Checkpoint::state_hash(&world), "NEXUS §19: replay world hash == live");
+    }
+}
+
