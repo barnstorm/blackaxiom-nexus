@@ -1289,15 +1289,7 @@ impl Composition {
                         .collect(),
                 ),
             ),
-            (
-                "partition_revocations",
-                Value::List(
-                    self.partition_revocations
-                        .iter()
-                        .map(|(actor, operation)| Value::map([("actor", actor.as_str().into()), ("operation", operation.as_str().into())]))
-                        .collect(),
-                ),
-            ),
+            ("partition_revocations", self.partition_revocations_value()),
         ]);
         ComponentCheckpoint {
             instance_id: self.coordinator.session_id.clone(),
@@ -1451,21 +1443,10 @@ impl Composition {
             }
             Some(_) => return Err(NexusError::new(ErrorCode::InvalidSchema, "execution_partitions must be a list")),
         }
-        let mut partition_revocations = BTreeSet::new();
-        match p.get("partition_revocations") {
-            None | Some(Value::Null) => {}
-            Some(Value::List(list)) => {
-                for entry in list {
-                    let actor = req_str(entry, "actor")?;
-                    let operation = req_str(entry, "operation")?;
-                    if actor.is_empty() || operation.is_empty() {
-                        return Err(NexusError::new(ErrorCode::InvalidSchema, "partition_revocations entry requires non-empty actor and operation"));
-                    }
-                    partition_revocations.insert((actor, operation));
-                }
-            }
-            Some(_) => return Err(NexusError::new(ErrorCode::InvalidSchema, "partition_revocations must be a list")),
-        }
+        let partition_revocations = match p.get("partition_revocations") {
+            None | Some(Value::Null) => BTreeSet::new(),
+            Some(v) => Self::partition_revocations_from(v)?,
+        };
         let journaled_suspended: BTreeSet<String> = match p.get("journaled_suspended") {
             Some(Value::List(_)) => str_list(p, "journaled_suspended")?.into_iter().collect(),
             _ => coordinator.suspended_scopes().map(str::to_string).collect(),
@@ -1774,7 +1755,33 @@ impl Composition {
             ("decision_observer", self.decision_observer.as_ref().map(Observer::to_value).unwrap_or(Value::Null)),
             ("operation_scopes", self.operation_scopes_value()),
             ("identities", self.identities_value()),
+            ("partition_revocations", self.partition_revocations_value()),
         ])
+    }
+
+    /// Pending world execution-partition revocations queued before the next tick commits (I-14, NEXUS §18, §19).
+    fn partition_revocations_value(&self) -> Value {
+        Value::List(
+            self.partition_revocations
+                .iter()
+                .map(|(actor, operation)| Value::map([("actor", actor.as_str().into()), ("operation", operation.as_str().into())]))
+                .collect(),
+        )
+    }
+
+    /// Reads what [`partition_revocations_value`](Self::partition_revocations_value) wrote.
+    fn partition_revocations_from(v: &Value) -> Result<BTreeSet<(String, String)>> {
+        let mut revocations = BTreeSet::new();
+        let list = v.as_list().ok_or_else(|| NexusError::new(ErrorCode::InvalidSchema, "partition_revocations must be a list"))?;
+        for entry in list {
+            let actor = req_str(entry, "actor")?;
+            let operation = req_str(entry, "operation")?;
+            if actor.is_empty() || operation.is_empty() {
+                return Err(NexusError::new(ErrorCode::InvalidSchema, "partition_revocations entry requires non-empty actor and operation"));
+            }
+            revocations.insert((actor, operation));
+        }
+        Ok(revocations)
     }
 
     /// The state families each operation type writes, by operation type.
@@ -1904,6 +1911,11 @@ impl Composition {
             None | Some(Value::Null) => BTreeMap::new(),
             Some(i) => Self::identities_from(i)?,
         };
+        // A record made before pending partition revocations were kept in scheduling has none.
+        let recorded_revocations = match v.get("partition_revocations") {
+            None | Some(Value::Null) => BTreeSet::new(),
+            Some(pr) => Self::partition_revocations_from(pr)?,
+        };
         self.set_journal_retention(retention)?;
         self.coordinator.set_clock_owner(clock_owner);
         self.agency_schedule = agency_schedule;
@@ -1922,6 +1934,13 @@ impl Composition {
         self.operation_scopes = operation_scopes;
         self.set_identities(identities);
         self.prune_released_partitions();
+        // A release followed by a re-assignment before the tick leaves a grant in `ownership` while still requiring
+        // revocation of the prior world epoch (NEXUS §19, I-14, I-18): clear any cached partition for each recorded
+        // revocation so B3 revokes the old epoch and B6 registers the new epoch identically to the live run.
+        for key in recorded_revocations {
+            self.execution_partitions.remove(&key);
+            self.partition_revocations.insert(key);
+        }
         match decision_observer {
             Some(o) => self.set_decision_observer(o)?,
             None => self.decision_observer = None,

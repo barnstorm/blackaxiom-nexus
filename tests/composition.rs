@@ -5256,3 +5256,128 @@ fn nx03_t4_barrier_fault_injection_after_partition_change_preserves_revocation_a
         }
     }
 }
+
+#[test]
+fn nx03_replay_and_host_scheduling_keep_partition_revocations_across_release_and_reassign() {
+    // NX-03 correction: "Record nondeterministic inputs that affect replay." NEXUS §19: "Record accepted inputs,
+    // provider observations, external outcomes, content versions, random state, work budgets, and scheduling order.
+    // Use canonical per-engine hashes and a composite manifest hash. Replay with live dispatch disabled. Report the
+    // first divergent component, frontier, event, and input." I-14, I-18, GEN-04, GEN-05.
+    let slots = Slots { clock: "host:clock".into(), world: Some("fenced:1".into()), agency: Some("agency:1".into()), narrative: Some("narrative:1".into()), ..Slots::default() };
+    let obs = Observer::unrestricted("coord");
+    let schemas = &["example:hang", "example:act"];
+    let delivered_status = |report: &TickReport, request_id: &str| {
+        report
+            .routed_requests
+            .iter()
+            .find(|r| r.get("request_id").and_then(Value::as_str) == Some(request_id))
+            .and_then(|r| r.get("status").cloned())
+            .unwrap_or(Value::Null)
+    };
+
+    for (label, req_actor, assign_actor, second_graph) in [
+        ("same-graph-agent-id", "agent:jessen", "individual:jessen", "graph:gallows"),
+        ("other-graph-entity", "individual:jessen", "individual:jessen", "graph:other"),
+        ("same-graph-unregistered", "stranger:1", "stranger:1", "graph:gallows"),
+    ] {
+        let mut world = FencedWorld::new("fenced:1", &["individual:jessen", "stranger:1"], schemas);
+        world.register_actor_lease("individual:jessen", "agency:1");
+        world.register_actor_lease("stranger:1", "agency:1");
+        let mut comp = Composition::new("sess:rec_rev", &slots, &[&world]).unwrap();
+        comp.register_decision_controller("agent:jessen", "agency:1").unwrap();
+        comp.register_identity("agent:jessen", "individual:jessen").unwrap();
+        comp.assign_execution_authority("example:hang", Some(assign_actor), "graph:gallows").unwrap();
+
+        let start_world = world.clone();
+        let start_comp = comp.checkpoint();
+        let mut record = comp.begin_run(&world, BTreeMap::new(), Value::Null).unwrap();
+        let mut ag = ScriptedFencedAgency::default();
+        let mut nar = AskingNarrative { requests: vec![graph_request("req:e1", "graph:gallows", "example:hang", req_actor)], inputs: Vec::new() };
+
+        // Tick 1: queues req:e1 under epoch 1.
+        let r1 = comp.step_tick_recorded(None, &mut world, Some(&mut ag), Some(&mut nar), &obs, 1, 100, &mut record).unwrap();
+        assert_eq!(routing(&r1, "req:e1"), "queued".into(), "{label}");
+
+        // Between tick 1 and tick 2: release AND immediately re-assign!
+        // `ownership` holds a grant again, while `partition_revocations` carries the pending revocation of epoch 1.
+        comp.release_execution_authority("example:hang", Some(assign_actor)).unwrap();
+        comp.assign_execution_authority("example:hang", Some(assign_actor), second_graph).unwrap();
+
+        // Checkpoint before tick 2 for GEN-04 verification.
+        let ck_w = nexus::Checkpoint::export_checkpoint(&world).unwrap();
+        let ck_c = comp.checkpoint();
+
+        // Tick 2: revokes epoch 1 (refusing req:e1 NOT_AUTHORISED), then B6 grants epoch 2 to req:e2.
+        nar.requests = vec![graph_request("req:e2", second_graph, "example:hang", req_actor)];
+        let r2 = comp.step_tick_recorded(None, &mut world, Some(&mut ag), Some(&mut nar), &obs, 2, 100, &mut record).unwrap();
+        assert_eq!(delivered_status(&r2, "req:e1"), "rejected".into(), "{label}: epoch-1 intent must be rejected at commit");
+        assert!(!world.committed.iter().any(|i| i.operation_id == "sess:rec_rev:request:req:e1"), "{label}");
+        assert_eq!(routing(&r2, "req:e2"), "queued".into(), "{label}");
+        let e2_intent = world.admitted.iter().find(|i| i.operation_id == "sess:rec_rev:request:req:e2").unwrap();
+        assert_eq!(e2_intent.execution_epoch, Some(2), "{label}: new grant must receive epoch 2");
+
+        // Tick 3: commits req:e2 at epoch 2.
+        nar.requests.clear();
+        let r3 = comp.step_tick_recorded(None, &mut world, Some(&mut ag), Some(&mut nar), &obs, 3, 100, &mut record).unwrap();
+        assert_eq!(delivered_status(&r3, "req:e2"), "completed".into(), "{label}");
+        assert!(world.committed.iter().any(|i| i.operation_id == "sess:rec_rev:request:req:e2"), "{label}");
+
+        // GEN-04: checkpoint before tick 2 + restore matches uninterrupted ticks 2..=3.
+        let mut world_r = FencedWorld::new("fenced:1", &["individual:jessen", "stranger:1"], schemas);
+        nexus::Checkpoint::restore_checkpoint(&mut world_r, &ck_w).unwrap();
+        let mut comp_r = Composition::new("sess:rec_rev", &slots, &[&world_r]).unwrap();
+        comp_r.restore(&ck_c).unwrap();
+        let mut ag_r = ScriptedFencedAgency::default();
+        let mut nar_r = AskingNarrative { requests: vec![graph_request("req:e2", second_graph, "example:hang", req_actor)], inputs: Vec::new() };
+        comp_r.step_tick(&mut world_r, Some(&mut ag_r), Some(&mut nar_r), &obs, 2, 100).unwrap();
+        nar_r.requests.clear();
+        comp_r.step_tick(&mut world_r, Some(&mut ag_r), Some(&mut nar_r), &obs, 3, 100).unwrap();
+        assert_eq!(nexus::Checkpoint::state_hash(&world_r), nexus::Checkpoint::state_hash(&world), "{label}: restored == uninterrupted");
+
+        // 1. Record-driven replay (`Composition::replay_with`) MUST succeed with matching final world hash!
+        let mut replay_world = start_world.clone();
+        let replayed = Composition::replay_with(&record, &slots, &mut replay_world, nexus::record::ReplayParts::default(), &BTreeMap::new(), &Value::Null).unwrap();
+        assert!(replayed.is_ok(), "{label}: Composition::replay_with must replay release+reassign cleanly without divergence: {replayed:?}");
+        assert_eq!(replayed.unwrap().len(), 3, "{label}");
+        assert_eq!(nexus::Checkpoint::state_hash(&replay_world), nexus::Checkpoint::state_hash(&world), "{label}: replayed world hash matches live");
+        assert!(!replay_world.committed.iter().any(|i| i.operation_id == "sess:rec_rev:request:req:e1"), "{label}: replay must not commit revoked epoch-1 intent");
+        assert!(replay_world.committed.iter().any(|i| i.operation_id == "sess:rec_rev:request:req:e2"), "{label}: replay commits epoch-2 intent");
+
+        // 2. Host-driven replay (`replay_begin` + `Replay::step`):
+        //    (a) Faithful scheduling (calling release + assign before tick 2) succeeds with identical hashes.
+        let mut host_world = start_world.clone();
+        let mut host_comp = Composition::new("sess:rec_rev", &slots, &[&host_world]).unwrap();
+        host_comp.restore(&start_comp).unwrap();
+        let mut host_replay = host_comp.replay_begin(&record, &host_world, None, &BTreeMap::new(), &Value::Null).unwrap().unwrap();
+        for t in 1..=3 {
+            if t == 2 {
+                host_comp.release_execution_authority("example:hang", Some(assign_actor)).unwrap();
+                host_comp.assign_execution_authority("example:hang", Some(assign_actor), second_graph).unwrap();
+            }
+            let step = host_replay.step(&mut host_comp, &mut host_world, None, None, None).unwrap();
+            assert!(step.divergence.is_none(), "{label}: faithful host replay tick {t}: {:?}", step.divergence);
+            assert!(step.result.is_ok(), "{label}: tick {t}: {:?}", step.result);
+        }
+        assert!(host_replay.finish(&host_comp, None).unwrap().is_none(), "{label}");
+        assert_eq!(nexus::Checkpoint::state_hash(&host_world), nexus::Checkpoint::state_hash(&world), "{label}: faithful host replay matches live");
+
+        //    (b) Omitting `release_execution_authority` before tick 2 (when ownership matches for same-graph, or
+        //        always leaving `partition_revocations` empty) MUST report a `scheduling` divergence on
+        //        `partition_revocations` WITHOUT stepping the world!
+        if second_graph == "graph:gallows" {
+            let mut div_world = start_world.clone();
+            let mut div_comp = Composition::new("sess:rec_rev", &slots, &[&div_world]).unwrap();
+            div_comp.restore(&start_comp).unwrap();
+            let mut div_replay = div_comp.replay_begin(&record, &div_world, None, &BTreeMap::new(), &Value::Null).unwrap().unwrap();
+            let s1 = div_replay.step(&mut div_comp, &mut div_world, None, None, None).unwrap();
+            assert!(s1.divergence.is_none() && s1.result.is_ok(), "{label}: tick 1 matches");
+            // Omit release + assign before tick 2: ownership is identical, ONLY partition_revocations differs!
+            let s2 = div_replay.step(&mut div_comp, &mut div_world, None, None, None).unwrap();
+            let d = s2.divergence.expect("omitted pending partition revocation must report scheduling divergence");
+            assert_eq!(d.report.component, "scheduling", "{label}: {d:?}");
+            assert_eq!(d.input.as_deref(), Some("partition_revocations"), "{label}: {d:?}");
+            assert_eq!(d.report.tick, 2, "{label}: {d:?}");
+            assert_eq!(div_world.tick, 1, "{label}: diverging tick must not be stepped");
+        }
+    }
+}
