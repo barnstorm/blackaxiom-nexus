@@ -5,7 +5,7 @@
 
 use crate::error::{ErrorCode, NexusError, Result};
 use crate::id::{Frontier, Tick};
-use crate::message::{req, req_int, req_str, Event, Intent, Receipt};
+use crate::message::{req, req_int, req_str, Event, Intent, Receipt, Status};
 use crate::provider::{Observer, Provider};
 use crate::value::Value;
 use std::collections::BTreeMap;
@@ -187,6 +187,30 @@ impl Transfer {
 /// The input a narrative accepts for how a request ended. It is OMEN's own published name (`omen::InputType::
 /// RecordTaskResult`, in its vocabulary under omen:core); the composition sends it, so it is named here once.
 pub const INPUT_RECORD_TASK_RESULT: &str = "core:record_task_result";
+
+/// The world command that registers who holds decision or partitioned execution authority over an actor (EDICT
+/// Addendum 01 ED-A020; NEXUS §7, §14). Parameters: `scope` (the actor's world identifier), `provider` (the holder's
+/// issuer id), and optionally `operations` (a non-empty list of operation types the authority is partitioned over;
+/// absent or null means the whole actor). Answered synchronously (`Completed`) with the granted (or current active,
+/// when idempotent) fencing epoch in `authority_revision` as `"epoch:<n>"`. Refused (`DuplicateConflict`) when another
+/// active holder already holds that scope or partition.
+pub const REGISTER_DECISION_PROVIDER_ACTION: &str = "core:register_decision_provider";
+
+/// The world command that revokes an active decision or partitioned execution authority lease held by `provider`
+/// (EDICT Addendum 01 ED-A020; NEXUS §7, §9, I-14: a revoked epoch cannot commit effects). Parameters: `scope`,
+/// `provider`, and optionally `operations` (absent or null revokes the whole-actor lease). Answered synchronously
+/// (`Completed`). Once revoked, commands carrying the old epoch are refused at the world's fence, and a revoked
+/// operation partition returns to the actor's whole-actor authority if one stands.
+pub const REVOKE_DECISION_PROVIDER_ACTION: &str = "core:revoke_decision_provider";
+
+/// Extracts the positive fencing epoch from a `Completed` decision-provider registration receipt
+/// (`authority_revision: "epoch:<n>"`, ED-A020; NEXUS §9).
+pub fn lease_epoch(receipt: &Receipt) -> Option<u64> {
+    if receipt.status != Status::Completed {
+        return None;
+    }
+    receipt.authority_revision.as_deref().and_then(|s| s.strip_prefix("epoch:")).and_then(|s| s.parse::<u64>().ok()).filter(|&e| e >= 1)
+}
 
 /// Narrative epoch evaluation and request routing (`narrative.epoch`, NEXUS §11, §12.3).
 pub trait NarrativeRunner {

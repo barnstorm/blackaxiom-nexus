@@ -4,7 +4,7 @@
 //! BlackAxiom engine or by external/host code implementing `Provider` and the optional contract traits.
 
 use crate::contract::{request_target, ActivityHandoff, Advance, Checkpoint, DecisionCollector, HandoffRequest, InterventionClass, InterventionDecision, NarrativeRequest, NarrativeRunner, PendingRequest};
-use crate::contract::{INPUT_RECORD_TASK_RESULT, WITHDRAW_REASON};
+use crate::contract::{lease_epoch, INPUT_RECORD_TASK_RESULT, REGISTER_DECISION_PROVIDER_ACTION, REVOKE_DECISION_PROVIDER_ACTION, WITHDRAW_REASON};
 use crate::record::ExternalAnswers;
 use crate::record::{
     composite_hash, error_from_value, input, result_value, Divergence, DivergenceReport, RecordedCollector, RecordedInput, RecordedIntent, RecordedNarrative,
@@ -300,6 +300,17 @@ pub struct Composition {
     /// The same map the other way, actor -> world entity, so that an authority keyed by an actor's world entity is
     /// found for an intent or a request that names the actor by its agent id. Derived from `identities`, never saved.
     entities: BTreeMap<String, String>,
+    /// Disjoint execution-authority partitions registered at the world (`core:register_decision_provider` with
+    /// `operations`; ED-A020; NEXUS §7, §9, §14): `(world_actor, action_type) -> epoch`. Direct-execution intents at
+    /// B6 carry that partition's fencing epoch so the world validates them at commit. Saved in the coordinator's
+    /// checkpoint and re-registered after a restore (NEXUS §18).
+    execution_partitions: BTreeMap<(String, String), u64>,
+    /// Partitions whose execution assignment was released (`release_execution_authority` or `hand_off`) and must be
+    /// revoked at the world (`core:revoke_decision_provider`) before the next tick commits (I-14).
+    partition_revocations: BTreeSet<(String, String)>,
+    /// Set on `restore` when `execution_partitions` is non-empty so the restored composition re-registers its saved
+    /// partitions at the world before the first restored tick commits (NEXUS §18). Never saved.
+    needs_partition_sync: bool,
 }
 
 impl Composition {
@@ -387,6 +398,9 @@ impl Composition {
             operation_scopes: BTreeMap::new(),
             identities: BTreeMap::new(),
             entities: BTreeMap::new(),
+            execution_partitions: BTreeMap::new(),
+            partition_revocations: BTreeSet::new(),
+            needs_partition_sync: false,
         })
     }
 
@@ -755,9 +769,118 @@ impl Composition {
 
     /// Ends an assignment made by [`assign_execution_authority`](Self::assign_execution_authority) or declared by content,
     /// returning its holder; `UnknownReference` where there is none. Requests naming the actor are put to its decision
-    /// authority again.
+    /// authority again, and any world execution partition no longer covered by an assignment is queued for revocation
+    /// before the next tick commits (I-14).
     pub fn release_execution_authority(&mut self, operation: &str, actor: Option<&str>) -> Result<Option<String>> {
-        self.ownership.revoke(operation, Authority::Execution, actor)
+        let prev = self.ownership.revoke(operation, Authority::Execution, actor)?;
+        self.prune_released_partitions();
+        Ok(prev)
+    }
+
+    /// The world's identifier for `named`: its registered world entity if `named` is an agent id, else `named` itself.
+    fn world_entity_of<'a>(&'a self, named: &'a str) -> &'a str {
+        self.entities.get(named).map_or(named, String::as_str)
+    }
+
+    /// Whether `holder` is a direct-execution holder outside the agency (e.g. a narrative graph).
+    fn is_direct_execution_holder(&self, holder: &str) -> bool {
+        Some(holder) != self.agency_scope.as_deref() && !self.agency_executors.contains(holder)
+    }
+
+    /// Whether any non-agency execution grant in the ownership map currently covers `(named, action_type)`.
+    fn has_direct_execution_grant(&self, named: &str, action_type: &str) -> bool {
+        let (_, names) = self.names_of(named);
+        self.held_by(family::DECISIONS, Authority::Execution, &names).is_some_and(|h| self.is_direct_execution_holder(h))
+            || self.held_by(action_type, Authority::Execution, &names).is_some_and(|h| self.is_direct_execution_holder(h))
+    }
+
+    /// Moves any tracked world partition that is no longer covered by a direct-execution grant into
+    /// `partition_revocations` so the world revokes its epoch before the next tick commits (I-14).
+    fn prune_released_partitions(&mut self) {
+        let released: Vec<(String, String)> = self
+            .execution_partitions
+            .keys()
+            .filter(|(actor, op)| !self.has_direct_execution_grant(actor, op))
+            .cloned()
+            .collect();
+        for key in released {
+            self.execution_partitions.remove(&key);
+            self.partition_revocations.insert(key);
+        }
+    }
+
+    /// Registers a disjoint execution-authority partition for `(scope, operation)` at `world` through
+    /// `core:register_decision_provider {scope, provider, operations: [operation]}` (ED-A020; NEXUS §7, §9, §14).
+    /// Returns the granted (or idempotently returned) fencing epoch when the world confirms it; `None` when the world
+    /// declines or does not support partitioned leases (Rule 1).
+    fn register_partition<W: Provider + ?Sized>(&mut self, world: &mut W, scope: &str, operation: &str, tick: Tick, tag: &str) -> Option<u64> {
+        let narrative_issuer = format!("{}:narrative", self.coordinator.session_id);
+        let intent = Intent {
+            operation_id: format!("{}:partition:{tag}:{scope}:{operation}:{tick}", self.coordinator.session_id),
+            issuer_id: narrative_issuer.clone(),
+            actor_ref: None,
+            action_type: REGISTER_DECISION_PROVIDER_ACTION.into(),
+            schema_version: 1,
+            effective_tick: None,
+            expected_revisions: BTreeMap::new(),
+            execution_epoch: None,
+            parameters: Value::map([
+                ("scope", scope.into()),
+                ("provider", narrative_issuer.into()),
+                ("operations", Value::List(vec![operation.into()])),
+            ]),
+        };
+        match world.submit(&intent) {
+            Ok(r) => {
+                let epoch = lease_epoch(&r)?;
+                self.execution_partitions.insert((scope.to_string(), operation.to_string()), epoch);
+                Some(epoch)
+            }
+            Err(_) => None,
+        }
+    }
+
+    /// Flushes pending partition revocations and (after a restore, NEXUS §18) re-registers active partitions from the
+    /// coordinator checkpoint at `world` before B3 commits intents. Worlds that do not declare the corresponding
+    /// schema are left untouched (Rule 1).
+    fn sync_world_partitions<W: Provider + ?Sized>(&mut self, world: &mut W, target_tick: Tick) {
+        if self.partition_revocations.is_empty() && !self.needs_partition_sync {
+            return;
+        }
+        let schemas = world.describe().schemas;
+        if !self.partition_revocations.is_empty() {
+            let pending = std::mem::take(&mut self.partition_revocations);
+            if schemas.iter().any(|s| s == REVOKE_DECISION_PROVIDER_ACTION) {
+                let narrative_issuer = format!("{}:narrative", self.coordinator.session_id);
+                for (scope, operation) in pending {
+                    let intent = Intent {
+                        operation_id: format!("{}:partition:revoke:{scope}:{operation}:{target_tick}", self.coordinator.session_id),
+                        issuer_id: narrative_issuer.clone(),
+                        actor_ref: None,
+                        action_type: REVOKE_DECISION_PROVIDER_ACTION.into(),
+                        schema_version: 1,
+                        effective_tick: None,
+                        expected_revisions: BTreeMap::new(),
+                        execution_epoch: None,
+                        parameters: Value::map([
+                            ("scope", scope.as_str().into()),
+                            ("provider", narrative_issuer.as_str().into()),
+                            ("operations", Value::List(vec![operation.as_str().into()])),
+                        ]),
+                    };
+                    let _ = world.submit(&intent);
+                }
+            }
+        }
+        if self.needs_partition_sync {
+            self.needs_partition_sync = false;
+            if schemas.iter().any(|s| s == REGISTER_DECISION_PROVIDER_ACTION) {
+                let active: Vec<(String, String)> = self.execution_partitions.keys().cloned().collect();
+                for (scope, operation) in active {
+                    let _ = self.register_partition(world, &scope, &operation, target_tick, "sync");
+                }
+            }
+        }
     }
 
     /// Whether `graph` executes `action_type` directly for the actor a request names (NEXUS 14): it holds the actor's
@@ -962,6 +1085,7 @@ impl Composition {
                 if learnt {
                     self.agency_executors.insert(req.from_executor.clone());
                 }
+                self.prune_released_partitions();
                 Ok(r)
             }
             Err(e) => {
@@ -1049,6 +1173,26 @@ impl Composition {
             ("owed_commits", Value::List(self.owed_commits.iter().map(|s| s.as_str().into()).collect())),
             ("operation_scopes", self.operation_scopes_value()),
             ("identities", self.identities_value()),
+            (
+                "execution_partitions",
+                Value::List(
+                    self.execution_partitions
+                        .iter()
+                        .map(|((actor, operation), epoch)| {
+                            Value::map([("actor", actor.as_str().into()), ("operation", operation.as_str().into()), ("epoch", (*epoch as i64).into())])
+                        })
+                        .collect(),
+                ),
+            ),
+            (
+                "partition_revocations",
+                Value::List(
+                    self.partition_revocations
+                        .iter()
+                        .map(|(actor, operation)| Value::map([("actor", actor.as_str().into()), ("operation", operation.as_str().into())]))
+                        .collect(),
+                ),
+            ),
         ]);
         ComponentCheckpoint {
             instance_id: self.coordinator.session_id.clone(),
@@ -1158,6 +1302,42 @@ impl Composition {
             None | Some(Value::Null) => None,
             Some(i) => Some(Self::identities_from(i)?),
         };
+        // World execution-authority partitions and pending revocations (ED-A020; NEXUS §18). A checkpoint written
+        // before they were kept has none.
+        let mut execution_partitions = BTreeMap::new();
+        match p.get("execution_partitions") {
+            None | Some(Value::Null) => {}
+            Some(Value::List(list)) => {
+                for entry in list {
+                    let actor = req_str(entry, "actor")?;
+                    let operation = req_str(entry, "operation")?;
+                    let epoch = u64::try_from(req_int(entry, "epoch")?)
+                        .ok()
+                        .filter(|&e| e >= 1)
+                        .ok_or_else(|| NexusError::new(ErrorCode::InvalidSchema, "execution_partitions epoch must be a positive integer"))?;
+                    if actor.is_empty() || operation.is_empty() {
+                        return Err(NexusError::new(ErrorCode::InvalidSchema, "execution_partitions entry requires non-empty actor and operation"));
+                    }
+                    execution_partitions.insert((actor, operation), epoch);
+                }
+            }
+            Some(_) => return Err(NexusError::new(ErrorCode::InvalidSchema, "execution_partitions must be a list")),
+        }
+        let mut partition_revocations = BTreeSet::new();
+        match p.get("partition_revocations") {
+            None | Some(Value::Null) => {}
+            Some(Value::List(list)) => {
+                for entry in list {
+                    let actor = req_str(entry, "actor")?;
+                    let operation = req_str(entry, "operation")?;
+                    if actor.is_empty() || operation.is_empty() {
+                        return Err(NexusError::new(ErrorCode::InvalidSchema, "partition_revocations entry requires non-empty actor and operation"));
+                    }
+                    partition_revocations.insert((actor, operation));
+                }
+            }
+            Some(_) => return Err(NexusError::new(ErrorCode::InvalidSchema, "partition_revocations must be a list")),
+        }
         let journaled_suspended: BTreeSet<String> = match p.get("journaled_suspended") {
             Some(Value::List(_)) => str_list(p, "journaled_suspended")?.into_iter().collect(),
             _ => coordinator.suspended_scopes().map(str::to_string).collect(),
@@ -1183,6 +1363,9 @@ impl Composition {
         self.owed_receipts = owed_receipts;
         self.ownership = ownership;
         self.coordinator = coordinator;
+        self.needs_partition_sync = !execution_partitions.is_empty();
+        self.execution_partitions = execution_partitions;
+        self.partition_revocations = partition_revocations;
         Ok(())
     }
 
@@ -1611,6 +1794,7 @@ impl Composition {
         self.ownership = ownership;
         self.operation_scopes = operation_scopes;
         self.set_identities(identities);
+        self.prune_released_partitions();
         match decision_observer {
             Some(o) => self.set_decision_observer(o)?,
             None => self.decision_observer = None,
@@ -2336,6 +2520,9 @@ impl Composition {
         // A world whose clock is observed is followed, not driven (NEXUS §3: the observation profile "shall not issue
         // world-changing requests"): it is asked to take no intent and not to advance; the tick is its own frontier.
         let observed = self.world_clock_mode == ClockMode::Observed;
+        if !observed {
+            self.sync_world_partitions(world, target_tick);
+        }
         let mut submitted_receipts = Vec::with_capacity(collected.len());
         // The operations whose receipt is the composition's own: the world never saw them (NX-03.T4).
         let mut made_here: BTreeSet<String> = BTreeSet::new();
@@ -2805,6 +2992,22 @@ impl Composition {
                     continue;
                 }
             }
+            let execution_epoch = if class == InterventionClass::DirectExecution {
+                if let Some(a) = actor.as_deref() {
+                    let world_actor = self.world_entity_of(a).to_string();
+                    if let Some(&epoch) = self.execution_partitions.get(&(world_actor.clone(), r.action_type.clone())) {
+                        Some(epoch)
+                    } else if !observed && registered.iter().any(|s| s == REGISTER_DECISION_PROVIDER_ACTION) {
+                        self.register_partition(world, &world_actor, &r.action_type, target_tick, "grant")
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
             let intent = Intent {
                 operation_id: operation_id.clone(),
                 issuer_id: format!("{}:narrative", self.coordinator.session_id),
@@ -2814,7 +3017,7 @@ impl Composition {
                 // The world's next tick, in its own unit (NEXUS 11: the next permitted boundary).
                 effective_tick: Some(world_target + 1),
                 expected_revisions: BTreeMap::new(),
-                execution_epoch: None,
+                execution_epoch,
                 parameters: r.parameters.clone(),
             };
             let routed_entry = |outcome: &str| {

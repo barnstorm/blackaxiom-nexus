@@ -420,3 +420,61 @@ fn shared_query_asks_what_a_holder_believes() {
     assert_eq!(SharedQuery::try_from_value(&SharedQuery::Beliefs { holder: "individual:1".into(), subject: None }.to_value()).unwrap(), Some(SharedQuery::Beliefs { holder: "individual:1".into(), subject: None }));
 }
 
+#[test]
+fn lease_manager_scoped_partitions_coexist_with_whole_actor_fence_revocation_and_round_trip() {
+    // ED-A020 ("Register one active decision authority per entity or collective and declared decision scope ... Reject
+    // overlapping scopes unless an explicit partition establishes disjoint authority"), NEXUS §7, §9, I-14, NEXUS §18.
+    let mut lm = LeaseManager::new();
+    let whole = lm.grant("individual:jessen", "agency:1").unwrap();
+    assert_eq!((whole.base_scope(), whole.partition(), whole.epoch), ("individual:jessen", None, 1));
+
+    // Disjoint operation partition coexists with whole-actor lease; duplicate active holder is refused.
+    let part = lm.grant_scoped("individual:jessen", "corvasse:hang_stranger", "sess:narrative").unwrap();
+    assert_eq!((part.base_scope(), part.partition(), part.epoch), ("individual:jessen", Some("corvasse:hang_stranger"), 1));
+    assert_eq!(lm.grant_scoped("individual:jessen", "corvasse:hang_stranger", "other:holder").unwrap_err().code, ErrorCode::DuplicateConflict);
+    // Invalid empty or separator-bearing keys are refused.
+    assert_eq!(lm.grant_scoped("", "op:1", "h").unwrap_err().code, ErrorCode::InvalidSchema);
+    assert_eq!(lm.grant_scoped("actor:1", "", "h").unwrap_err().code, ErrorCode::InvalidSchema);
+    assert_eq!(lm.grant_scoped("actor#1", "op:1", "h").unwrap_err().code, ErrorCode::InvalidSchema);
+    assert_eq!(lm.grant_scoped("actor:1", "op#1", "h").unwrap_err().code, ErrorCode::InvalidSchema);
+
+    // Effective resolution: partition first for `corvasse:hang_stranger`, whole-actor second for other operations.
+    assert_eq!(lm.effective("individual:jessen", "corvasse:hang_stranger").map(|l| l.holder.as_str()), Some("sess:narrative"));
+    assert_eq!(lm.effective("individual:jessen", "corvasse:other").map(|l| l.holder.as_str()), Some("agency:1"));
+    assert!(lm.validate_scoped("individual:jessen", "corvasse:hang_stranger", "sess:narrative", 1).is_ok());
+    assert!(lm.validate_effective("individual:jessen", "corvasse:hang_stranger", "sess:narrative", 1).is_ok());
+    assert_eq!(lm.validate_effective("individual:jessen", "corvasse:hang_stranger", "agency:1", 1).unwrap_err().code, ErrorCode::NotAuthorised);
+    assert!(lm.validate_effective("individual:jessen", "corvasse:other", "agency:1", 1).is_ok());
+    assert_eq!(lm.validate_effective("individual:jessen", "corvasse:other", "sess:narrative", 1).unwrap_err().code, ErrorCode::NotAuthorised);
+    assert_eq!(lm.partitions_of("individual:jessen").count(), 1);
+
+    // Checkpoint round-trip preserves both whole-actor and partitioned leases without changing Lease's fields.
+    let mut restored = LeaseManager::new();
+    restored.restore(lm.iter().cloned().collect());
+    assert_eq!(restored.current_scoped("individual:jessen", "corvasse:hang_stranger"), Some(&part));
+    assert!(restored.validate_effective("individual:jessen", "corvasse:hang_stranger", "sess:narrative", 1).is_ok());
+
+    // Revoking the partition returns the operation to the active whole-actor lease while refusing the revoked holder.
+    let rev = lm.revoke_scoped("individual:jessen", "corvasse:hang_stranger").unwrap();
+    assert!(!rev.active);
+    assert_eq!(lm.validate_scoped("individual:jessen", "corvasse:hang_stranger", "sess:narrative", 1).unwrap_err().code, ErrorCode::NotAuthorised);
+    assert_eq!(lm.validate_effective("individual:jessen", "corvasse:hang_stranger", "sess:narrative", 1).unwrap_err().code, ErrorCode::NotAuthorised);
+    assert!(lm.validate_effective("individual:jessen", "corvasse:hang_stranger", "agency:1", 1).is_ok());
+
+    // Re-grant / transfer bumps the partition epoch strictly; old epoch stays invalid (I-14).
+    let re = lm.grant_scoped("individual:jessen", "corvasse:hang_stranger", "sess:narrative").unwrap();
+    assert_eq!(re.epoch, 2);
+    assert_eq!(lm.validate_scoped("individual:jessen", "corvasse:hang_stranger", "sess:narrative", 1).unwrap_err().code, ErrorCode::NotAuthorised);
+    assert!(lm.validate_scoped("individual:jessen", "corvasse:hang_stranger", "sess:narrative", 2).is_ok());
+    let moved = lm.transfer_scoped("individual:jessen", "corvasse:hang_stranger", "exec:host").unwrap();
+    assert_eq!((moved.holder.as_str(), moved.epoch), ("exec:host", 3));
+    assert_eq!(lm.validate_effective("individual:jessen", "corvasse:hang_stranger", "sess:narrative", 2).unwrap_err().code, ErrorCode::NotAuthorised);
+    assert!(lm.validate_effective("individual:jessen", "corvasse:hang_stranger", "exec:host", 3).is_ok());
+
+    // Without a whole-actor lease, a revoked partition still fences its stale epoch (I-14).
+    let solo = lm.grant_scoped("individual:solo", "op:x", "sess:narrative").unwrap();
+    assert_eq!(solo.epoch, 1);
+    lm.revoke_scoped("individual:solo", "op:x").unwrap();
+    assert_eq!(lm.validate_effective("individual:solo", "op:x", "sess:narrative", 1).unwrap_err().code, ErrorCode::NotAuthorised);
+}
+

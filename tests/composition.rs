@@ -3779,3 +3779,606 @@ fn fence_refusal_left_nothing(comp: &Composition) {
     let ids = saved.get("payload").and_then(|p| p.get("identities")).cloned().unwrap_or(Value::Null);
     assert_eq!(ids, Value::map([("entity:2", "actor:2".into())]), "the refused identity is not registered");
 }
+
+/// A contract-only stand-in world that fences commands by decision lease exactly as EDICT does (ED-A020; NEXUS §7,
+/// §9, I-14): one active lease per actor (whole-actor) plus explicit disjoint operation partitions registered through
+/// `core:register_decision_provider {scope, provider, operations?}` and revoked through
+/// `core:revoke_decision_provider {scope, provider, operations?}`. Commands are fenced both on admission (`submit`) and
+/// again at commit (`advance_to`), refusing any unepoch'd command from a non-holder and any stale or revoked epoch.
+#[derive(Clone, Debug)]
+struct FencedWorld {
+    id: String,
+    tick: Tick,
+    rev: u64,
+    individuals: BTreeSet<String>,
+    schemas: Vec<String>,
+    decision_leases: LeaseManager,
+    events: Vec<Event>,
+    receipts: BTreeMap<String, Receipt>,
+    queued: Vec<Intent>,
+    registrations: Vec<Intent>,
+    revocations: Vec<Intent>,
+    admitted: Vec<Intent>,
+    committed: Vec<Intent>,
+}
+
+impl FencedWorld {
+    fn new(id: &str, individuals: &[&str], schemas: &[&str]) -> Self {
+        let mut all_schemas: Vec<String> = vec![nexus::contract::REGISTER_DECISION_PROVIDER_ACTION.into(), nexus::contract::REVOKE_DECISION_PROVIDER_ACTION.into()];
+        for s in schemas {
+            if !all_schemas.iter().any(|x| x == s) {
+                all_schemas.push((*s).into());
+            }
+        }
+        FencedWorld {
+            id: id.into(),
+            tick: 0,
+            rev: 0,
+            individuals: individuals.iter().map(|s| (*s).into()).collect(),
+            schemas: all_schemas,
+            decision_leases: LeaseManager::new(),
+            events: Vec::new(),
+            receipts: BTreeMap::new(),
+            queued: Vec::new(),
+            registrations: Vec::new(),
+            revocations: Vec::new(),
+            admitted: Vec::new(),
+            committed: Vec::new(),
+        }
+    }
+
+    fn frontier(&self) -> Frontier {
+        Frontier { revision: Revision(format!("r{}", self.rev)), cursor: self.events.len() as u64, tick: self.tick }
+    }
+
+    fn lease_fence(&self, intent: &Intent) -> Result<()> {
+        let Some(actor) = intent.actor_ref.as_deref() else { return Ok(()) };
+        let Some(lease) = self.decision_leases.effective(actor, &intent.action_type) else { return Ok(()) };
+        match intent.execution_epoch {
+            Some(epoch) => self.decision_leases.validate(&lease.scope, &intent.issuer_id, epoch),
+            None if lease.active && lease.holder != intent.issuer_id => Err(NexusError::new(
+                ErrorCode::NotAuthorised,
+                format!("{} is decided by {} at epoch {}; a command for it from {} carries no execution epoch", lease.scope, lease.holder, lease.epoch, intent.issuer_id),
+            )),
+            None => Ok(()),
+        }
+    }
+
+    fn parse_ops(params: &Value) -> Result<Option<Vec<String>>> {
+        match params.get("operations") {
+            None | Some(Value::Null) => Ok(None),
+            Some(Value::List(l)) if !l.is_empty() && l.iter().all(|v| v.as_str().is_some_and(|s| !s.is_empty())) => {
+                Ok(Some(l.iter().filter_map(Value::as_str).map(str::to_string).collect()))
+            }
+            Some(_) => Err(NexusError::new(ErrorCode::InvalidSchema, "operations must be a non-empty list of operation names")),
+        }
+    }
+
+    fn register_decision_provider_cmd(&mut self, intent: &Intent) -> Result<Receipt> {
+        let scope = intent.parameters.get("scope").and_then(Value::as_str).filter(|s| !s.is_empty()).ok_or_else(|| NexusError::new(ErrorCode::InvalidSchema, "missing scope"))?.to_string();
+        let provider = intent.parameters.get("provider").and_then(Value::as_str).filter(|s| !s.is_empty()).ok_or_else(|| NexusError::new(ErrorCode::InvalidSchema, "missing provider"))?.to_string();
+        let ops = Self::parse_ops(&intent.parameters)?;
+        if !self.individuals.contains(&scope) {
+            return Err(NexusError::new(ErrorCode::UnknownReference, format!("{scope} is not an individual of this world")));
+        }
+        self.registrations.push(intent.clone());
+        match ops {
+            None => match self.decision_leases.current(&scope).cloned() {
+                Some(l) if l.active && l.holder == provider => {
+                    let mut r = Receipt::new(&intent.operation_id, Status::Completed);
+                    r.authority_revision = Some(format!("epoch:{}", l.epoch));
+                    Ok(r)
+                }
+                Some(l) if l.active => Err(NexusError::new(ErrorCode::DuplicateConflict, format!("{scope} is decided by {} at epoch {}", l.holder, l.epoch))),
+                _ => {
+                    let lease = self.decision_leases.grant(&scope, &provider)?;
+                    let mut r = Receipt::new(&intent.operation_id, Status::Completed);
+                    r.authority_revision = Some(format!("epoch:{}", lease.epoch));
+                    Ok(r)
+                }
+            },
+            Some(operations) => {
+                for op in &operations {
+                    LeaseManager::scoped_key(&scope, op)?;
+                    if let Some(l) = self.decision_leases.current_scoped(&scope, op) {
+                        if l.active && l.holder != provider {
+                            return Err(NexusError::new(ErrorCode::DuplicateConflict, format!("{} is decided by {} at epoch {}", l.scope, l.holder, l.epoch)));
+                        }
+                    }
+                }
+                let mut epochs = BTreeMap::new();
+                for op in &operations {
+                    let epoch = match self.decision_leases.current_scoped(&scope, op).cloned() {
+                        Some(l) if l.active && l.holder == provider => l.epoch,
+                        _ => self.decision_leases.grant_scoped(&scope, op, &provider)?.epoch,
+                    };
+                    epochs.insert(op.clone(), Value::from(epoch as i64));
+                }
+                let mut r = Receipt::new(&intent.operation_id, Status::Completed);
+                let distinct: BTreeSet<i64> = epochs.values().filter_map(Value::as_int).collect();
+                if distinct.len() == 1 {
+                    r.authority_revision = Some(format!("epoch:{}", distinct.into_iter().next().unwrap()));
+                }
+                r.details = Value::map([("epochs", Value::Map(epochs))]);
+                Ok(r)
+            }
+        }
+    }
+
+    fn revoke_decision_provider_cmd(&mut self, intent: &Intent) -> Result<Receipt> {
+        let scope = intent.parameters.get("scope").and_then(Value::as_str).filter(|s| !s.is_empty()).ok_or_else(|| NexusError::new(ErrorCode::InvalidSchema, "missing scope"))?.to_string();
+        let provider = intent.parameters.get("provider").and_then(Value::as_str).filter(|s| !s.is_empty()).ok_or_else(|| NexusError::new(ErrorCode::InvalidSchema, "missing provider"))?.to_string();
+        let ops = Self::parse_ops(&intent.parameters)?;
+        self.revocations.push(intent.clone());
+        match ops {
+            None => {
+                match self.decision_leases.current(&scope) {
+                    Some(l) if l.active && l.holder == provider => {}
+                    Some(l) if l.active => return Err(NexusError::new(ErrorCode::NotAuthorised, format!("{scope} is held by {}, not {provider}", l.holder))),
+                    _ => return Err(NexusError::new(ErrorCode::UnknownReference, format!("no active lease for {scope}"))),
+                }
+                self.decision_leases.revoke(&scope)?;
+            }
+            Some(operations) => {
+                for op in &operations {
+                    LeaseManager::scoped_key(&scope, op)?;
+                    match self.decision_leases.current_scoped(&scope, op) {
+                        Some(l) if l.active && l.holder == provider => {}
+                        Some(l) if l.active => return Err(NexusError::new(ErrorCode::NotAuthorised, format!("{} is held by {}, not {provider}", l.scope, l.holder))),
+                        _ => return Err(NexusError::new(ErrorCode::UnknownReference, format!("no active lease for {scope}#{op}"))),
+                    }
+                }
+                for op in &operations {
+                    self.decision_leases.revoke_scoped(&scope, op)?;
+                }
+            }
+        }
+        Ok(Receipt::new(&intent.operation_id, Status::Completed))
+    }
+
+    fn register_actor_lease(&mut self, actor: &str, provider: &str) -> u64 {
+        let intent = Intent {
+            operation_id: format!("host:decides:{actor}:{provider}"),
+            issuer_id: "host:session".into(),
+            actor_ref: None,
+            action_type: nexus::contract::REGISTER_DECISION_PROVIDER_ACTION.into(),
+            schema_version: 1,
+            effective_tick: None,
+            expected_revisions: BTreeMap::new(),
+            execution_epoch: None,
+            parameters: Value::map([("scope", actor.into()), ("provider", provider.into())]),
+        };
+        let r = self.submit(&intent).unwrap();
+        nexus::contract::lease_epoch(&r).unwrap()
+    }
+}
+
+impl Provider for FencedWorld {
+    fn describe(&self) -> ServiceDescriptor {
+        let mut d = ServiceDescriptor::new(&self.id, "fenced_world", "0.1.0");
+        d.schemas = self.schemas.clone();
+        d.authority_scopes = vec![family::ENTITIES.into(), family::FACTS.into(), family::HISTORY.into(), family::BELIEFS.into(), family::GOALS.into()];
+        d.capabilities = BTreeSet::from([cap::STATE_QUERY.into(), cap::HISTORY_READ.into(), cap::ACTION_SUBMIT.into(), cap::ACTION_STATUS.into(), cap::CHECKPOINT_EXPORT.into(), cap::CHECKPOINT_RESTORE.into()]);
+        d
+    }
+
+    fn get_frontier(&self, _scope: &str) -> Result<Frontier> {
+        Ok(self.frontier())
+    }
+
+    fn query_at(&self, _frontier: Option<&Frontier>, _query: &Value, _observer: &Observer) -> Result<ProjectionPage> {
+        Ok(ProjectionPage { frontier: self.frontier(), items: Vec::new() })
+    }
+
+    fn read_events(&self, scope: &str, after: Cursor, through: Option<Cursor>, filter: &nexus::EventFilter, observer: &Observer, limit: usize) -> Result<nexus::provider::EventPage> {
+        if scope != nexus::journal::WORLD {
+            return Err(NexusError::new(ErrorCode::UnknownReference, format!("no journal {scope}")));
+        }
+        let head = self.events.len() as Cursor;
+        let through = through.unwrap_or(head);
+        let mut events = Vec::new();
+        let mut next = after;
+        for e in self.events.iter().filter(|e| e.sequence > after && e.sequence <= through).take(limit) {
+            next = e.sequence;
+            if nexus::provider::event_readable(e, observer) && filter.matches(e) {
+                events.push(e.clone());
+            }
+        }
+        Ok(nexus::provider::EventPage { events, next_cursor: next, frontier: self.frontier() })
+    }
+
+    fn submit(&mut self, intent: &Intent) -> Result<Receipt> {
+        if intent.action_type == "core:register_decision_provider" {
+            return self.register_decision_provider_cmd(intent);
+        }
+        if intent.action_type == "core:revoke_decision_provider" {
+            return self.revoke_decision_provider_cmd(intent);
+        }
+        if let Err(e) = self.lease_fence(intent) {
+            let r = Receipt::rejected(&intent.operation_id, &e);
+            self.receipts.insert(intent.operation_id.clone(), r.clone());
+            return Ok(r);
+        }
+        self.admitted.push(intent.clone());
+        let r = Receipt::new(&intent.operation_id, Status::Queued);
+        self.receipts.insert(intent.operation_id.clone(), r.clone());
+        self.queued.push(intent.clone());
+        Ok(r)
+    }
+
+    fn status(&self, operation_id: &str) -> Result<Receipt> {
+        self.receipts.get(operation_id).cloned().ok_or_else(|| NexusError::new(ErrorCode::UnknownReference, "unknown op"))
+    }
+}
+
+impl Advance for FencedWorld {
+    fn advance_to(&mut self, target: Tick, _budget: usize) -> Result<Frontier> {
+        self.tick = target;
+        let mut remaining = Vec::new();
+        let due = std::mem::take(&mut self.queued);
+        for intent in due {
+            if intent.effective_tick.unwrap_or(target) > target {
+                remaining.push(intent);
+                continue;
+            }
+            // NEXUS §9: validate execution epoch again at the actual commit boundary (I-14).
+            if let Err(e) = self.lease_fence(&intent) {
+                self.receipts.insert(intent.operation_id.clone(), Receipt::rejected(&intent.operation_id, &e));
+                continue;
+            }
+            self.rev += 1;
+            let seq = (self.events.len() + 1) as u64;
+            self.events.push(Event {
+                event_id: format!("{}:ev:{seq}", self.id),
+                source: self.id.clone(),
+                sequence: seq,
+                tick: self.tick,
+                event_type: intent.action_type.clone(),
+                actor_id: intent.actor_ref.clone(),
+                subject_ids: intent.actor_ref.iter().cloned().collect(),
+                payload: intent.parameters.clone(),
+                cause_event_ids: vec![],
+                correlation_id: Some(intent.operation_id.clone()),
+                visibility: nexus::provider::PUBLIC_POLICY.into(),
+                schema_version: 1,
+            });
+            let mut r = Receipt::new(&intent.operation_id, Status::Completed);
+            r.authority_revision = Some(format!("r{}", self.rev));
+            r.event_refs = vec![format!("{}:ev:{seq}", self.id)];
+            self.receipts.insert(intent.operation_id.clone(), r);
+            self.committed.push(intent);
+        }
+        self.queued = remaining;
+        Ok(self.frontier())
+    }
+}
+
+impl nexus::Checkpoint for FencedWorld {
+    fn state_hash(&self) -> String {
+        let leases: Vec<Value> = self
+            .decision_leases
+            .iter()
+            .map(|l| Value::map([("scope", l.scope.as_str().into()), ("holder", l.holder.as_str().into()), ("epoch", (l.epoch as i64).into()), ("active", l.active.into())]))
+            .collect();
+        nexus::json::hash(&Value::map([
+            ("tick", self.tick.into()),
+            ("rev", (self.rev as i64).into()),
+            ("events", Value::List(self.events.iter().map(Event::to_value).collect())),
+            ("leases", Value::List(leases)),
+        ]))
+    }
+
+    fn export_checkpoint(&self) -> Result<Value> {
+        Ok(Value::map([
+            ("tick", self.tick.into()),
+            ("rev", (self.rev as i64).into()),
+            ("events", Value::List(self.events.iter().map(Event::to_value).collect())),
+            ("leases", Value::List(self.decision_leases.iter().map(|l| Value::map([("scope", l.scope.as_str().into()), ("holder", l.holder.as_str().into()), ("epoch", (l.epoch as i64).into()), ("active", l.active.into())])).collect())),
+            ("receipts", Value::List(self.receipts.values().map(Receipt::to_value).collect())),
+            ("queued", Value::List(self.queued.iter().map(Intent::to_value).collect())),
+        ]))
+    }
+
+    fn restore_checkpoint(&mut self, v: &Value) -> Result<()> {
+        self.tick = v.get("tick").and_then(Value::as_int).unwrap_or(0);
+        self.rev = v.get("rev").and_then(Value::as_int).unwrap_or(0) as u64;
+        self.events = v.get("events").and_then(Value::as_list).unwrap_or(&[]).iter().map(Event::from_value).collect::<Result<Vec<_>>>()?;
+        let leases: Vec<nexus::Lease> = v
+            .get("leases")
+            .and_then(Value::as_list)
+            .unwrap_or(&[])
+            .iter()
+            .map(|l| nexus::Lease {
+                scope: l.get("scope").and_then(Value::as_str).unwrap().into(),
+                holder: l.get("holder").and_then(Value::as_str).unwrap().into(),
+                epoch: l.get("epoch").and_then(Value::as_int).unwrap() as u64,
+                active: l.get("active").and_then(Value::as_bool).unwrap(),
+            })
+            .collect();
+        self.decision_leases.restore(leases);
+        self.receipts = v.get("receipts").and_then(Value::as_list).unwrap_or(&[]).iter().map(|r| Receipt::from_value(r).map(|x| (x.operation_id.clone(), x))).collect::<Result<BTreeMap<_, _>>>()?;
+        self.queued = v.get("queued").and_then(Value::as_list).unwrap_or(&[]).iter().map(Intent::from_value).collect::<Result<Vec<_>>>()?;
+        Ok(())
+    }
+}
+
+/// An agency for fenced-world tests: returns scripted intents at B2, records outcomes, and records which narrative
+/// requests were put to it (defaulting to refusing `NO_DECISION_HANDLER`).
+#[derive(Default)]
+struct ScriptedFencedAgency {
+    script: BTreeMap<Tick, Vec<Intent>>,
+    outcomes: Vec<Receipt>,
+    asked: Vec<String>,
+}
+
+impl DecisionCollector for ScriptedFencedAgency {
+    fn collect_decisions(&mut self, _tx_id: &str, tick: Tick, _world: &dyn Provider, _observer: &Observer, _budget: usize) -> Result<Vec<Intent>> {
+        Ok(self.script.remove(&tick).unwrap_or_default())
+    }
+    fn commit_decisions(&mut self, _tx_id: &str) -> Result<()> {
+        Ok(())
+    }
+    fn abort_decisions(&mut self, _tx_id: &str) -> Result<()> {
+        Ok(())
+    }
+    fn observe_events(&mut self, _events: &[Event]) -> Result<()> {
+        Ok(())
+    }
+    fn apply_outcome(&mut self, receipt: &Receipt) -> Result<()> {
+        self.outcomes.push(receipt.clone());
+        Ok(())
+    }
+    fn narrative_request(&mut self, req: &NarrativeRequest) -> Result<InterventionDecision> {
+        self.asked.push(req.request_id.clone());
+        Ok(InterventionDecision::Refuse { reason: "NO_DECISION_HANDLER".into() })
+    }
+}
+
+#[test]
+fn nexus14_ed_a020_direct_execution_over_a_leased_actor_commits_under_a_partition_fences_revocation_and_survives_restore() {
+    // NEXUS 14: "Direct execution requires assigned authority and an executor. A CNG request shall not override agent
+    // decisions implicitly." NEXUS 7: "Separate write authority, read authority, decision authority, and execution
+    // authority." NEXUS 9: "Validate an execution epoch at the actual commit boundary, not only at dispatch."
+    // ED-A020: "Register one active decision authority per entity or collective and declared decision scope ... Reject
+    // overlapping scopes unless an explicit partition establishes disjoint authority." I-14: a revoked epoch cannot
+    // commit effects. NEXUS 18: restored coordinator re-registers its partitions from the checkpoint.
+    let slots = Slots { clock: "host:clock".into(), world: Some("fenced:1".into()), agency: Some("agency:1".into()), narrative: Some("narrative:1".into()), ..Slots::default() };
+    let obs = Observer::unrestricted("coord");
+    let schemas = &["example:hang", "example:deliver", "example:act", "example:set_belief"];
+    let mut world = FencedWorld::new("fenced:1", &["individual:jessen", "individual:thole"], schemas);
+    // The host registers the agency as the actor's whole-actor decision authority at the world (ED-A020).
+    let agency_epoch = world.register_actor_lease("individual:jessen", "agency:1");
+    assert_eq!(agency_epoch, 1);
+
+    let mut comp = Composition::new("sess:gallows", &slots, &[&world]).unwrap();
+    comp.register_decision_controller("agent:jessen", "agency:1").unwrap();
+    comp.register_identity("agent:jessen", "individual:jessen").unwrap();
+    let mut grant = gallows_grant();
+    if let Value::Map(m) = &mut grant {
+        m.insert("actors".into(), Value::List(vec!["individual:jessen".into()]));
+    }
+    comp.declare_operations(&direct_execution_vocabulary(grant)).unwrap();
+
+    // Tick 1: B3 still refuses the agency's own intent of `example:hang` for jessen (by entity or agent id) while its
+    // other action and belief write commit under the agency's whole-actor lease. At B6, `graph:gallows`'s request for
+    // `example:hang` registers a disjoint partition at the world and queues under that partition's epoch, while an
+    // unassigned graph's request and an unassigned action for jessen are still put to her decision authority.
+    let mut agency = ScriptedFencedAgency::default();
+    agency.script.insert(
+        1,
+        vec![
+            of_type("op:ag_hang_ent", "example:hang", "individual:jessen", Some(agency_epoch)),
+            of_type("op:ag_hang_id", "example:hang", "agent:jessen", Some(agency_epoch)),
+            of_type("op:ag_act", "example:act", "individual:jessen", Some(agency_epoch)),
+            of_type("op:ag_belief", "example:set_belief", "individual:jessen", Some(agency_epoch)),
+        ],
+    );
+    let mut narrative = AskingNarrative {
+        requests: vec![
+            graph_request("req:hang:1", "graph:gallows", "example:hang", "individual:jessen"),
+            graph_request("req:other_graph", "graph:other", "example:hang", "individual:jessen"),
+            graph_request("req:other_action", "graph:gallows", "example:deliver", "individual:jessen"),
+        ],
+        inputs: Vec::new(),
+    };
+    let rep1 = comp.step_tick(&mut world, Some(&mut agency), Some(&mut narrative), &obs, 1, 100).unwrap();
+    // B3 fenced the agency's `example:hang` without touching the world; its other intents committed under agency epoch 1.
+    let b3: BTreeMap<&str, (Status, Option<ErrorCode>)> = rep1.submitted_receipts.iter().map(|r| (r.operation_id.as_str(), (r.status, r.code))).collect();
+    assert_eq!(b3["op:ag_hang_ent"], (Status::Rejected, Some(ErrorCode::NotAuthorised)), "B3 refuses agency hang by entity");
+    assert_eq!(b3["op:ag_hang_id"], (Status::Rejected, Some(ErrorCode::NotAuthorised)), "B3 refuses agency hang by agent id");
+    assert_eq!(b3["op:ag_act"], (Status::Queued, None));
+    assert_eq!(b3["op:ag_belief"], (Status::Queued, None));
+    assert!(world.committed.iter().any(|i| i.operation_id == "op:ag_act"), "agency's other action committed under whole-actor lease");
+    assert!(world.committed.iter().any(|i| i.operation_id == "op:ag_belief"), "agency's belief write committed");
+    assert!(!world.admitted.iter().any(|i| i.operation_id.starts_with("op:ag_hang")), "refused agency hang never reached the world");
+    // B6 routed the unassigned requests to the agency and sent the assigned graph's request with the partition's epoch.
+    assert_eq!(agency.asked, vec!["req:other_graph".to_string(), "req:other_action".to_string()], "unassigned requests stay with decision authority");
+    assert_eq!(routing(&rep1, "req:hang:1"), "queued".into(), "direct execution over leased actor must pass the fence: {:?}", rep1.routed_requests);
+    let hang1 = world.admitted.iter().find(|i| i.operation_id == "sess:gallows:request:req:hang:1").expect("hang request admitted by world");
+    assert_eq!(hang1.execution_epoch, Some(1), "direct-execution intent must carry the partition's granted epoch");
+    assert_eq!(hang1.issuer_id, "sess:gallows:narrative");
+    // Tick 2 commits the queued hang under the partition's epoch and delivers `completed` to the narrative at B4.
+    let delivered_status = |report: &TickReport, request_id: &str| {
+        report
+            .routed_requests
+            .iter()
+            .find(|r| r.get("request_id").and_then(Value::as_str) == Some(request_id))
+            .and_then(|r| r.get("status").cloned())
+            .unwrap_or(Value::Null)
+    };
+    narrative.requests.clear();
+    let rep2 = comp.step_tick(&mut world, Some(&mut agency), Some(&mut narrative), &obs, 2, 100).unwrap();
+    assert!(world.committed.iter().any(|i| i.operation_id == "sess:gallows:request:req:hang:1"), "direct execution committed at next tick");
+    assert_eq!(delivered_status(&rep2, "req:hang:1"), "completed".into(), "narrative received completion");
+    assert!(
+        narrative.inputs.iter().any(|(_, ty, p)| ty == nexus::contract::INPUT_RECORD_TASK_RESULT && p.get("request_id") == Some(&"req:hang:1".into()) && p.get("status") == Some(&"completed".into())),
+        "narrative input recorded completed"
+    );
+
+    // Checkpoint & restore (NEXUS 18): both onto a restored world (keeping the same epoch idempotently) and onto a
+    // fresh world holding only the agency's whole-actor lease (re-registering the partition from the checkpoint).
+    let saved_comp = comp.checkpoint();
+    let saved_world = nexus::Checkpoint::export_checkpoint(&world).unwrap();
+
+    // (a) Restored onto a restored world.
+    let mut world_r = FencedWorld::new("fenced:1", &["individual:jessen", "individual:thole"], schemas);
+    nexus::Checkpoint::restore_checkpoint(&mut world_r, &saved_world).unwrap();
+    let mut comp_r = Composition::new("sess:gallows", &slots, &[&world_r]).unwrap();
+    comp_r.restore(&saved_comp).unwrap();
+    assert_eq!(comp_r.checkpoint(), saved_comp, "restored coordinator checkpoint equals saved");
+    let mut ag_r = ScriptedFencedAgency::default();
+    ag_r.script.insert(3, vec![of_type("op:ag_hang_restored", "example:hang", "individual:jessen", Some(agency_epoch))]);
+    let mut nar_r = AskingNarrative { requests: vec![graph_request("req:hang:restored", "graph:gallows", "example:hang", "individual:jessen")], inputs: Vec::new() };
+    let rep3_r = comp_r.step_tick(&mut world_r, Some(&mut ag_r), Some(&mut nar_r), &obs, 3, 100).unwrap();
+    assert_eq!(rep3_r.submitted_receipts[0].code, Some(ErrorCode::NotAuthorised), "B3 still refuses agency hang after restore");
+    assert_eq!(routing(&rep3_r, "req:hang:restored"), "queued".into());
+    nar_r.requests.clear();
+    let rep4_r = comp_r.step_tick(&mut world_r, Some(&mut ag_r), Some(&mut nar_r), &obs, 4, 100).unwrap();
+    assert_eq!(delivered_status(&rep4_r, "req:hang:restored"), "completed".into());
+    assert_eq!(
+        world_r.decision_leases.current_scoped("individual:jessen", "example:hang").map(|l| l.epoch),
+        Some(1),
+        "re-registration on a restored world is idempotent and keeps epoch 1"
+    );
+
+    // (b) Restored onto a fresh world that only holds the agency's whole-actor lease (no partition yet).
+    let mut world_fresh = FencedWorld::new("fenced:1", &["individual:jessen", "individual:thole"], schemas);
+    world_fresh.register_actor_lease("individual:jessen", "agency:1");
+    let mut comp_f = Composition::new("sess:gallows", &slots, &[&world_fresh]).unwrap();
+    comp_f.restore(&saved_comp).unwrap();
+    let mut ag_f = ScriptedFencedAgency::default();
+    let mut nar_f = AskingNarrative { requests: vec![graph_request("req:hang:fresh", "graph:gallows", "example:hang", "individual:jessen")], inputs: Vec::new() };
+    let rep3_f = comp_f.step_tick(&mut world_fresh, Some(&mut ag_f), Some(&mut nar_f), &obs, 3, 100).unwrap();
+    assert_eq!(routing(&rep3_f, "req:hang:fresh"), "queued".into(), "restored composition re-registers partition on fresh world");
+    nar_f.requests.clear();
+    let rep4_f = comp_f.step_tick(&mut world_fresh, Some(&mut ag_f), Some(&mut nar_f), &obs, 4, 100).unwrap();
+    assert_eq!(delivered_status(&rep4_f, "req:hang:fresh"), "completed".into());
+    assert!(world_fresh.committed.iter().any(|i| i.operation_id == "sess:gallows:request:req:hang:fresh"));
+
+    // Revocation (I-14, NEXUS §9):
+    // (a) A partition revoked directly at the world refuses the stale cached epoch without re-granting itself one.
+    world.decision_leases.revoke_scoped("individual:jessen", "example:hang").unwrap();
+    narrative.requests = vec![graph_request("req:hang:revoked_at_world", "graph:gallows", "example:hang", "individual:jessen")];
+    let rep3 = comp.step_tick(&mut world, Some(&mut agency), Some(&mut narrative), &obs, 3, 100).unwrap();
+    assert_eq!(routing(&rep3, "req:hang:revoked_at_world"), "rejected".into(), "world refuses stale epoch of revoked partition");
+    assert!(!world.committed.iter().any(|i| i.operation_id == "sess:gallows:request:req:hang:revoked_at_world"), "revoked partition commits nothing");
+    narrative.requests.clear();
+    let rep4 = comp.step_tick(&mut world, Some(&mut agency), Some(&mut narrative), &obs, 4, 100).unwrap();
+    assert_eq!(delivered_status(&rep4, "req:hang:revoked_at_world"), "rejected".into());
+
+    // (b) Releasing the execution authority in NEXUS revokes the partition at the world BEFORE the next tick commits,
+    // so an already-queued intent from the released partition cannot commit at the commit boundary (I-14), and the
+    // agency's own intent of `example:hang` under its whole-actor lease can commit again.
+    let mut world2 = FencedWorld::new("fenced:1", &["individual:jessen"], schemas);
+    let e_ag = world2.register_actor_lease("individual:jessen", "agency:1");
+    let mut comp2 = Composition::new("sess:rel", &slots, &[&world2]).unwrap();
+    comp2.register_decision_controller("agent:jessen", "agency:1").unwrap();
+    comp2.register_identity("agent:jessen", "individual:jessen").unwrap();
+    comp2.assign_execution_authority("example:hang", Some("individual:jessen"), "graph:gallows").unwrap();
+    let mut ag2 = ScriptedFencedAgency::default();
+    let mut nar2 = AskingNarrative { requests: vec![graph_request("req:queued_then_released", "graph:gallows", "example:hang", "individual:jessen")], inputs: Vec::new() };
+    let r1 = comp2.step_tick(&mut world2, Some(&mut ag2), Some(&mut nar2), &obs, 1, 100).unwrap();
+    assert_eq!(routing(&r1, "req:queued_then_released"), "queued".into());
+    // Release BEFORE tick 2 commits the queued intent!
+    comp2.release_execution_authority("example:hang", Some("individual:jessen")).unwrap();
+    nar2.requests = vec![graph_request("req:after_release", "graph:gallows", "example:hang", "individual:jessen")];
+    ag2.script.insert(2, vec![of_type("op:ag_hang_reclaimed", "example:hang", "individual:jessen", Some(e_ag))]);
+    let r2 = comp2.step_tick(&mut world2, Some(&mut ag2), Some(&mut nar2), &obs, 2, 100).unwrap();
+    assert!(!world2.committed.iter().any(|i| i.operation_id == "sess:rel:request:req:queued_then_released"), "queued intent from released partition must not commit (I-14)");
+    assert_eq!(delivered_status(&r2, "req:queued_then_released"), "rejected".into(), "commit-boundary fence refused the revoked epoch");
+    assert!(world2.committed.iter().any(|i| i.operation_id == "op:ag_hang_reclaimed"), "agency's intent commits again once partition is revoked");
+    assert_eq!(routing(&r2, "req:after_release"), "refused:NO_DECISION_HANDLER".into(), "after release, narrative request goes back to decision authority");
+
+    // Re-assigning after release grants strictly higher epoch 2; old epoch 1 cannot commit.
+    comp2.assign_execution_authority("example:hang", Some("individual:jessen"), "graph:gallows").unwrap();
+    nar2.requests = vec![graph_request("req:regranted", "graph:gallows", "example:hang", "individual:jessen")];
+    let r3 = comp2.step_tick(&mut world2, Some(&mut ag2), Some(&mut nar2), &obs, 3, 100).unwrap();
+    assert_eq!(routing(&r3, "req:regranted"), "queued".into());
+    let regranted = world2.admitted.iter().find(|i| i.operation_id == "sess:rel:request:req:regranted").unwrap();
+    assert_eq!(regranted.execution_epoch, Some(2), "re-granted partition receives strictly higher epoch 2");
+    nar2.requests.clear();
+    let r4 = comp2.step_tick(&mut world2, Some(&mut ag2), Some(&mut nar2), &obs, 4, 100).unwrap();
+    assert_eq!(delivered_status(&r4, "req:regranted"), "completed".into());
+}
+
+#[test]
+fn nexus14_ed_a020_any_actor_partition_pre_request_restore_and_recorded_replay() {
+    // Any-actor (`actors: None`) execution assignment registers a separate partition per leased actor on demand,
+    // releasing it revokes every actor's partition, a checkpoint saved before the first request still partitions
+    // after restore, and recording + replay over a fenced world completes with zero divergence (NEXUS §18, §19, I-18).
+    let slots = Slots { clock: "host:clock".into(), world: Some("fenced:1".into()), agency: Some("agency:1".into()), narrative: Some("narrative:1".into()), ..Slots::default() };
+    let obs = Observer::unrestricted("coord");
+    let schemas = &["example:hang", "example:act"];
+
+    let mut world = FencedWorld::new("fenced:1", &["individual:jessen", "individual:thole"], schemas);
+    world.register_actor_lease("individual:jessen", "agency:1");
+    world.register_actor_lease("individual:thole", "agency:1");
+    let mut comp = Composition::new("sess:any_part", &slots, &[&world]).unwrap();
+    comp.assign_execution_authority("example:hang", None, "graph:gallows").unwrap();
+
+    // Checkpoint BEFORE any direct-execution request fired: restored composition holds the assignment and registers
+    // partitions for both leased actors when requests arrive.
+    let saved_before = comp.checkpoint();
+    let mut restored_before = Composition::new("sess:any_part", &slots, &[&world]).unwrap();
+    restored_before.restore(&saved_before).unwrap();
+    let mut world_for_replay = world.clone();
+
+    let mut record = restored_before.begin_run(&world, BTreeMap::new(), Value::Null).unwrap();
+    let mut ag = ScriptedFencedAgency::default();
+    let mut nar = AskingNarrative {
+        requests: vec![
+            graph_request("req:j", "graph:gallows", "example:hang", "individual:jessen"),
+            graph_request("req:t", "graph:gallows", "example:hang", "individual:thole"),
+        ],
+        inputs: Vec::new(),
+    };
+    let r1 = restored_before.step_tick_recorded(None, &mut world, Some(&mut ag), Some(&mut nar), &obs, 1, 100, &mut record).unwrap();
+    assert_eq!(routing(&r1, "req:j"), "queued".into());
+    assert_eq!(routing(&r1, "req:t"), "queued".into());
+    assert_eq!(world.decision_leases.current_scoped("individual:jessen", "example:hang").map(|l| (l.active, l.epoch)), Some((true, 1)));
+    assert_eq!(world.decision_leases.current_scoped("individual:thole", "example:hang").map(|l| (l.active, l.epoch)), Some((true, 1)));
+
+    nar.requests.clear();
+    restored_before.step_tick_recorded(None, &mut world, Some(&mut ag), Some(&mut nar), &obs, 2, 100, &mut record).unwrap();
+    assert!(world.committed.iter().any(|i| i.operation_id == "sess:any_part:request:req:j"));
+    assert!(world.committed.iter().any(|i| i.operation_id == "sess:any_part:request:req:t"));
+
+    // Release the any-actor assignment: next tick revokes BOTH actors' partitions at the world.
+    restored_before.release_execution_authority("example:hang", None).unwrap();
+    restored_before.step_tick_recorded(None, &mut world, Some(&mut ag), Some(&mut nar), &obs, 3, 100, &mut record).unwrap();
+    assert_eq!(world.decision_leases.current_scoped("individual:jessen", "example:hang").map(|l| l.active), Some(false));
+    assert_eq!(world.decision_leases.current_scoped("individual:thole", "example:hang").map(|l| l.active), Some(false));
+
+    // Replay from the record on the cloned start world: zero divergence (I-18).
+    let replayed = Composition::replay_with(&record, &slots, &mut world_for_replay, nexus::record::ReplayParts::default(), &BTreeMap::new(), &Value::Null).unwrap();
+    assert!(replayed.is_ok(), "recorded run with partitioned execution authority and release must replay identically: {replayed:?}");
+    assert_eq!(replayed.unwrap().len(), 3);
+    assert_eq!(nexus::Checkpoint::state_hash(&world_for_replay), nexus::Checkpoint::state_hash(&world), "replayed world hash matches live run");
+
+    // A world partition already held by another active executor cannot be overridden by the narrative, and a malformed
+    // `execution_partitions` entry in a checkpoint is refused with nothing restored (NX-03.T3, ED-A020).
+    let mut world_rival = FencedWorld::new("fenced:1", &["individual:jessen"], schemas);
+    world_rival.decision_leases.grant_scoped("individual:jessen", "example:hang", "rival:executor").unwrap();
+    let mut comp_rival = Composition::new("sess:rival_part", &slots, &[&world_rival]).unwrap();
+    comp_rival.assign_execution_authority("example:hang", Some("individual:jessen"), "graph:gallows").unwrap();
+    let mut nar_rival = AskingNarrative { requests: vec![graph_request("req:rival", "graph:gallows", "example:hang", "individual:jessen")], inputs: Vec::new() };
+    let r_rival = comp_rival.step_tick(&mut world_rival, Some(&mut ag), Some(&mut nar_rival), &obs, 1, 100).unwrap();
+    assert_eq!(routing(&r_rival, "req:rival"), "rejected".into(), "rival holder's partition fences the narrative");
+    assert!(world_rival.committed.is_empty());
+
+    let mut bad_ck = saved_before.clone();
+    if let Value::Map(top) = &mut bad_ck {
+        if let Some(Value::Map(payload)) = top.get_mut("payload") {
+            payload.insert(
+                "execution_partitions".into(),
+                Value::List(vec![Value::map([("actor", "individual:jessen".into()), ("operation", "example:hang".into()), ("epoch", 0.into())])]),
+            );
+        }
+        let h = nexus::json::hash(top.get("payload").unwrap());
+        top.insert("state_hash".into(), h.into());
+    }
+    let mut comp_bad = Composition::new("sess:any_part", &slots, &[&world]).unwrap();
+    let before_bad = comp_bad.checkpoint();
+    assert_eq!(comp_bad.restore(&bad_ck).unwrap_err().code, ErrorCode::InvalidSchema);
+    assert_eq!(comp_bad.checkpoint(), before_bad, "a malformed partition checkpoint restores nothing");
+}

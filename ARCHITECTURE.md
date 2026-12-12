@@ -398,11 +398,19 @@ its findings and what closes it). Since then (fix round 4, D10 and verify round 
   with an Assign button for each uncovered request that names an actor (scribe `0868db0`). The **migration** for content
   written before omen `dd0c9d9`: a graph whose world-action request names an actor and must happen whatever the actor
   decides declares that assignment for its graph id and operation (for Corvasse, `corvasse:hang_stranger` for
-  `individual:jessen`); without it the request is put to the actor's decision authority. What still stops the runs
-  (verify round 5, OM-04.T1 and SYS-05): EDICT's `World::describe` registers as action schemas only its built-in
-  commands and `core:emit`, not its content's actions, so B6 refuses a narrative request for a content action
-  (`corvasse:hang_stranger` is one) `UNKNOWN_REFERENCE`; that is EDICT's to fix, with a host test for SYS-05. Then
-  Corvasse's content declares the assignment (D10: the orchestrator, at Bill's request).
+  `individual:jessen`); without it the request is put to the actor's decision authority. EDICT's `World::describe` now
+  registers every loaded content action among its schemas (edict `9470558`, OM-04.T1 and SYS-05), and the host's SYS-05
+  test exercises a development requesting a content action through the composition (host `e470d8b`). What still stopped
+  a direct-execution request for a leased actor was EDICT's decision-lease fence: the agency held a whole-actor lease on
+  `individual:jessen`, and B6's intent from `<session>:narrative` carried no execution epoch. NEXUS now supplies scoped
+  partitions on `LeaseManager` (`grant_scoped`, `revoke_scoped`, `transfer_scoped`, `current_scoped`, `validate_scoped`,
+  `effective`, `validate_effective`), registers the disjoint operation partition at the world through
+  `core:register_decision_provider {scope, provider, operations}` (ED-A020), sends B6's direct-execution intent under
+  that partition's epoch, revokes released partitions through `core:revoke_decision_provider` before the next tick
+  commits (I-14), and persists and re-registers active partitions across a coordinator checkpoint restore (NEXUS §18).
+  Corvasse's content declares the weekly-gallows `authority_scopes` entry (`Lowfantasyrpgarm/blackaxiom/project.json`,
+  D10); EDICT's half (`operations` on `core:register_decision_provider`, `core:revoke_decision_provider`, and
+  `lease_fence` reading `effective`) closes the fence end to end.
 
 **Specified and not built.**
 

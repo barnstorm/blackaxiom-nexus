@@ -546,6 +546,10 @@ impl Profile {
     }
 }
 
+/// Separator between a lease's base scope (e.g. an actor) and a declared partition (e.g. an operation type) in
+/// [`Lease::scope`] (EDICT Addendum 01 ED-A020: disjoint authority scopes; NEXUS §7, §9, I-14).
+pub const LEASE_SCOPE_SEP: char = '#';
+
 /// Revocable execution lease with monotonic fencing epoch (spec 4, 7, 13, I-14).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Lease {
@@ -553,6 +557,18 @@ pub struct Lease {
     pub holder: String,
     pub epoch: u64,
     pub active: bool,
+}
+
+impl Lease {
+    /// The base scope (actor/entity) of this lease, stripped of any partition suffix.
+    pub fn base_scope(&self) -> &str {
+        LeaseManager::split_scope(&self.scope).0
+    }
+
+    /// The declared partition (e.g. operation type) of this lease, or `None` for a whole-scope lease.
+    pub fn partition(&self) -> Option<&str> {
+        LeaseManager::split_scope(&self.scope).1
+    }
 }
 
 #[derive(Clone, Debug, Default)]
@@ -563,6 +579,31 @@ pub struct LeaseManager {
 impl LeaseManager {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Builds the canonical composite lease key for `(scope, partition)` (ED-A020: explicit disjoint partition of a
+    /// base scope, such as `(actor, operation_type)`). Refuses empty segments or segments containing
+    /// [`LEASE_SCOPE_SEP`] (`InvalidSchema`).
+    pub fn scoped_key(scope: &str, partition: &str) -> Result<String> {
+        if scope.is_empty() || partition.is_empty() {
+            return Err(NexusError::new(ErrorCode::InvalidSchema, "a scoped lease names both a scope and a partition"));
+        }
+        if scope.contains(LEASE_SCOPE_SEP) || partition.contains(LEASE_SCOPE_SEP) {
+            return Err(NexusError::new(
+                ErrorCode::InvalidSchema,
+                format!("a scoped lease's scope and partition must not contain '{LEASE_SCOPE_SEP}'"),
+            ));
+        }
+        Ok(format!("{scope}{LEASE_SCOPE_SEP}{partition}"))
+    }
+
+    /// Splits a lease key into `(base_scope, Some(partition))` for a partitioned lease, or `(key, None)` for a
+    /// whole-scope lease.
+    pub fn split_scope(key: &str) -> (&str, Option<&str>) {
+        match key.split_once(LEASE_SCOPE_SEP) {
+            Some((s, p)) => (s, Some(p)),
+            None => (key, None),
+        }
     }
 
     /// Grants a new lease for `scope` if no active lease exists, incrementing the fencing epoch.
@@ -582,6 +623,14 @@ impl LeaseManager {
         Ok(lease)
     }
 
+    /// Grants a new lease for the disjoint partition `(scope, partition)` (ED-A020; NEXUS §7, §9). Coexists with a
+    /// whole-`scope` lease and with other partitions of `scope`; refuses an already-active lease on the same
+    /// `(scope, partition)` (`DuplicateConflict`), and increments the epoch on re-grant after revocation (I-14).
+    pub fn grant_scoped(&mut self, scope: &str, partition: &str, holder: &str) -> Result<Lease> {
+        let key = Self::scoped_key(scope, partition)?;
+        self.grant(&key, holder)
+    }
+
     /// Revokes the active lease for `scope`.
     pub fn revoke(&mut self, scope: &str) -> Result<Lease> {
         let l = self.leases.get_mut(scope).ok_or_else(|| NexusError::new(ErrorCode::UnknownReference, format!("no lease for {scope}")))?;
@@ -592,12 +641,25 @@ impl LeaseManager {
         Ok(l.clone())
     }
 
+    /// Revokes the active lease for `(scope, partition)` (I-14).
+    pub fn revoke_scoped(&mut self, scope: &str, partition: &str) -> Result<Lease> {
+        let key = Self::scoped_key(scope, partition)?;
+        self.revoke(&key)
+    }
+
     /// Transfers authority at a barrier: revokes the old lease and grants a higher epoch (AUTH-006).
     pub fn transfer(&mut self, scope: &str, new_holder: &str) -> Result<Lease> {
         if self.leases.get(scope).map_or(false, |l| l.active) {
             self.revoke(scope)?;
         }
         self.grant(scope, new_holder)
+    }
+
+    /// Transfers the partition `(scope, partition)` at a barrier: revokes the old lease and grants a higher epoch
+    /// (AUTH-006, I-14).
+    pub fn transfer_scoped(&mut self, scope: &str, partition: &str, new_holder: &str) -> Result<Lease> {
+        let key = Self::scoped_key(scope, partition)?;
+        self.transfer(&key, new_holder)
     }
 
     /// Validates that `holder` holds the current active lease for `scope` at `epoch` (I-14).
@@ -612,8 +674,47 @@ impl LeaseManager {
         Ok(())
     }
 
+    /// Validates that `holder` holds the current active lease for the partition `(scope, partition)` at `epoch` (I-14).
+    pub fn validate_scoped(&self, scope: &str, partition: &str, holder: &str, epoch: u64) -> Result<()> {
+        let key = Self::scoped_key(scope, partition)?;
+        self.validate(&key, holder, epoch)
+    }
+
     pub fn current(&self, scope: &str) -> Option<&Lease> {
         self.leases.get(scope)
+    }
+
+    /// The lease for the partition `(scope, partition)`, if any (active or revoked).
+    pub fn current_scoped(&self, scope: &str, partition: &str) -> Option<&Lease> {
+        Self::scoped_key(scope, partition).ok().and_then(|k| self.leases.get(&k))
+    }
+
+    /// The lease governing `(scope, partition)` at a command fence (ED-A020; NEXUS §7, §9, I-14): an active lease on
+    /// `(scope, partition)` first, then an active whole-`scope` lease second, and if neither is active any revoked
+    /// lease on `(scope, partition)` or `scope` so that stale epochs remain fenced.
+    pub fn effective(&self, scope: &str, partition: &str) -> Option<&Lease> {
+        let scoped = self.current_scoped(scope, partition);
+        if let Some(l) = scoped.filter(|l| l.active) {
+            return Some(l);
+        }
+        let whole = self.current(scope);
+        if let Some(l) = whole.filter(|l| l.active) {
+            return Some(l);
+        }
+        scoped.or(whole)
+    }
+
+    /// Validates `(holder, epoch)` against the [`effective`](Self::effective) lease governing `(scope, partition)`.
+    pub fn validate_effective(&self, scope: &str, partition: &str, holder: &str, epoch: u64) -> Result<()> {
+        let Some(lease) = self.effective(scope, partition) else {
+            return Err(NexusError::new(ErrorCode::NotAuthorised, format!("no lease for {scope} ({partition})")));
+        };
+        self.validate(&lease.scope, holder, epoch)
+    }
+
+    /// Every partitioned lease belonging to `scope`, in key order.
+    pub fn partitions_of<'a>(&'a self, scope: &'a str) -> impl Iterator<Item = &'a Lease> + 'a {
+        self.leases.values().filter(move |l| l.base_scope() == scope && l.partition().is_some())
     }
 
     /// Every lease, in scope order, as a checkpoint records them (NEXUS §18: lease epochs).
