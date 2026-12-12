@@ -6955,9 +6955,10 @@ fn nx01_t2_effective_execution_holder_agrees_with_execution_unauthorised_on_deci
     }
 
     //     3. Legacy pre-round-7 checkpoint `restore` (omitting `holder` on `execution_partitions`):
-    //        restoring an entry for `example:set_belief` under whole-actor `family::DECISIONS` `"graph:a"` (with no
-    //        explicit operation assignment) must NOT infer `"graph:a"` as holder (routed as `RequestMotivation`),
-    //        while `example:act` (and an explicitly assigned `example:set_belief`) still infer `"graph:a"`.
+    //        reconciles fail-closed (NEXUS §18, I-14, NX-03.T3) by queueing EVERY holder-less legacy partition into
+    //        `partition_revocations` (never fabricating a holder from post-change `ownership`), so B3 revokes unverified
+    //        epoch 1 before commit, agency B2 commits unassigned `example:set_belief` without lockout, and `"graph:a"`
+    //        registers fresh holder-tracked epoch 2 at B6 for `example:act` (and explicitly assigned `example:set_belief`).
     for explicit_belief in [false, true] {
         let mut world = FencedWorld::new("fenced:1", &["individual:jessen"], schemas);
         world.register_actor_lease("individual:jessen", "agency:1");
@@ -7005,27 +7006,15 @@ fn nx01_t2_effective_execution_holder_agrees_with_execution_unauthorised_on_deci
             .and_then(|p| p.get("partition_revocations"))
             .and_then(Value::as_list)
             .expect("partition_revocations list");
-        let holder_of = |op_name: &str| {
-            restored_parts
-                .iter()
-                .find(|e| e.get("operation").and_then(Value::as_str) == Some(op_name))
-                .and_then(|e| e.get("holder"))
-                .and_then(Value::as_str)
-        };
-        assert_eq!(holder_of("example:act"), Some("graph:a"), "explicit_belief={explicit_belief}: legacy restore infers graph:a for example:act");
-        if explicit_belief {
-            assert_eq!(holder_of("example:set_belief"), Some("graph:a"), "legacy restore infers graph:a when explicitly assigned");
-            assert!(restored_revs.is_empty());
-        } else {
-            assert_eq!(
-                holder_of("example:set_belief"),
-                None,
-                "legacy restore must NOT infer whole-actor graph:a or keep an ownerless partition for unassigned decision-state write"
-            );
+        // Fail-closed legacy reconciliation (NEXUS §18, I-14, NX-03.T3): NEITHER holder-less entry fabricates a grant
+        // in execution_partitions; BOTH are queued in partition_revocations so B3 revokes unverified epoch 1 first.
+        assert!(restored_parts.is_empty(), "explicit_belief={explicit_belief}: holder-less legacy entries are never inferred into execution_partitions: {restored_parts:?}");
+        for op_name in ["example:act", "example:set_belief"] {
             assert!(
-                restored_revs.iter().any(|e| e.get("actor").and_then(Value::as_str) == Some("individual:jessen")
-                    && e.get("operation").and_then(Value::as_str) == Some("example:set_belief")),
-                "legacy restore queues ownerless decision-state partition for B3 revocation"
+                restored_revs
+                    .iter()
+                    .any(|e| e.get("actor").and_then(Value::as_str) == Some("individual:jessen") && e.get("operation").and_then(Value::as_str) == Some(op_name)),
+                "explicit_belief={explicit_belief}: legacy restore queues {op_name} for B3 revocation"
             );
         }
         let mut ag = ScriptedFencedAgency::default();
@@ -7039,10 +7028,16 @@ fn nx01_t2_effective_execution_holder_agrees_with_execution_unauthorised_on_deci
             inputs: Vec::new(),
         };
         let r1 = comp_r.step_tick(&mut world, Some(&mut ag), Some(&mut nar), &obs, 1, 100).unwrap();
-        assert_eq!(routing(&r1, "req:leg_act"), "queued".into(), "explicit_belief={explicit_belief}: example:act uses restored epoch-1 partition");
+        assert_eq!(routing(&r1, "req:leg_act"), "queued".into(), "explicit_belief={explicit_belief}: example:act obtains fresh epoch-2 partition at B6");
+        assert_eq!(
+            world.decision_leases.current_scoped("individual:jessen", "example:act").map(|l| (l.active, l.epoch)),
+            Some((true, 2)),
+            "explicit_belief={explicit_belief}: B3 revoked unverified epoch 1 and B6 granted fresh holder-tracked epoch 2 for example:act"
+        );
         if explicit_belief {
             assert!(ag.asked.is_empty());
             assert_eq!(routing(&r1, "req:leg_bel"), "queued".into());
+            assert_eq!(world.decision_leases.current_scoped("individual:jessen", "example:set_belief").map(|l| (l.active, l.epoch)), Some((true, 2)));
             assert!(!world.admitted.iter().any(|i| i.operation_id == "op:leg_b2_bel"));
         } else {
             assert_eq!(
@@ -7342,7 +7337,8 @@ fn nx01_t2_agency_executors_excluded_from_direct_execution_and_legacy_checkpoint
         let (expect_other_kept, holder_name, omit_execs, explicit_holder) = match mode {
             LegacyCase::CarveOut { holder, assign_actor, omit_agency_executors } => {
                 comp.assign_execution_authority("example:act", assign_actor, holder).unwrap();
-                (true, holder, omit_agency_executors, false)
+                // Pre-round-7 checkpoints omit `holder` on every partition: fail closed and revoke both!
+                (false, holder, omit_agency_executors, false)
             }
             LegacyCase::ReturnedHandoff { holder } => {
                 comp.hand_off(&mut ho, make_handoff("agent:jessen", "ho:back", "graph:a", holder, 2, 3)).unwrap();
@@ -7350,6 +7346,8 @@ fn nx01_t2_agency_executors_excluded_from_direct_execution_and_legacy_checkpoint
             }
             LegacyCase::ExplicitAgencyHolder { holder } => {
                 comp.assign_execution_authority("example:act", Some("individual:jessen"), holder).unwrap();
+                // Current checkpoint with explicit holders: agency-held `example:act` is revoked while explicit
+                // verified `holder: "graph:a"` control `example:other` stays active!
                 (true, holder, false, true)
             }
         };
@@ -7357,17 +7355,27 @@ fn nx01_t2_agency_executors_excluded_from_direct_execution_and_legacy_checkpoint
         // Synthesize checkpoint with a `<session>:narrative` partition on `("individual:jessen", "example:act")`
         // (and control `("individual:jessen", "example:other")`).
         let mut cp = comp.checkpoint();
-        let act_entry = if explicit_holder {
-            Value::map([
-                ("actor", "individual:jessen".into()),
-                ("operation", "example:act".into()),
-                ("holder", holder_name.into()),
-                ("epoch", 1.into()),
-            ])
+        let (act_entry, other_entry) = if explicit_holder {
+            (
+                Value::map([
+                    ("actor", "individual:jessen".into()),
+                    ("operation", "example:act".into()),
+                    ("holder", holder_name.into()),
+                    ("epoch", 1.into()),
+                ]),
+                Value::map([
+                    ("actor", "individual:jessen".into()),
+                    ("operation", "example:other".into()),
+                    ("holder", "graph:a".into()),
+                    ("epoch", 1.into()),
+                ]),
+            )
         } else {
-            Value::map([("actor", "individual:jessen".into()), ("operation", "example:act".into()), ("epoch", 1.into())])
+            (
+                Value::map([("actor", "individual:jessen".into()), ("operation", "example:act".into()), ("epoch", 1.into())]),
+                Value::map([("actor", "individual:jessen".into()), ("operation", "example:other".into()), ("epoch", 1.into())]),
+            )
         };
-        let other_entry = Value::map([("actor", "individual:jessen".into()), ("operation", "example:other".into()), ("epoch", 1.into())]);
         if let Value::Map(ref mut top) = cp {
             if let Some(Value::Map(ref mut payload)) = top.get_mut("payload") {
                 payload.insert("execution_partitions".into(), Value::List(vec![act_entry, other_entry]));
@@ -8076,6 +8084,692 @@ fn nx03_t3_register_identity_prunes_displaced_partitions_across_actor_names() {
         assert_eq!(comp.register_identity("agent:jessen", "individual:jessen").unwrap_err().code, ErrorCode::DuplicateConflict);
         assert_eq!(comp.checkpoint().get("state_hash"), before.get("state_hash"), "failed register_identity changes nothing");
     }
+}
+
+#[test]
+fn nx03_t3_legacy_holderless_partition_reconciles_fail_closed_across_every_carve_out_and_actor_name() {
+    // NX-03.T3: "An incompatible or incomplete checkpoint is rejected without a partial session restore. A stale
+    // execution lease cannot commit an outcome."
+    // NEXUS §18: "On restore, validate the complete manifest, restore all components without executing decisions,
+    // reconcile pending operations, restore cursors and barriers, then enable dispatch."
+    // NEXUS §9: "Validate an execution epoch at the actual commit boundary, not only at dispatch."
+    // I-14, GEN-04, GEN-05, NEXUS §19.
+    //
+    // A real pre-round-7 (`9170fdf`) coordinator checkpoint omitted `holder` on `execution_partitions`. Because the
+    // world's coordinated lease checkpoint records only `<session>:narrative` as the partition provider and restored
+    // `ownership` records only the post-change holder, a `holder`-less entry is NOT evidence of who obtained epoch 1.
+    // Reconciling by failing closed queues every `holder`-less legacy entry into `partition_revocations` so B3 revokes
+    // the unverified epoch 1 before commit across EVERY carve-out and EVERY actor name:
+    //   1. Carve-out to host claim (`"host"`, `"host:view"`) via `assign_execution_authority` (by entity, agent id, None)
+    //   2. `hand_off` to `"host"` / `"host:view"` (naming agent id and world entity)
+    //   3. `release_execution_authority("example:act", ...)` under an active `"host"` / `"host:view"` claim (by entity, agent id, None)
+    //   4. Carve-out (`assign_execution_authority` by entity, agent id, None) and `hand_off` (by agent id, entity) to `"graph:b"`
+    //   5. Epoch-bumped same graph `"graph:a"` (`hand_off` `"graph:a"` -> `"graph:a"`, naming agent id and entity)
+    //   6. Legacy partition keyed by bare `actor_id` (`"agent:jessen"`)
+    //   7. Already-revoked world lease checkpoint + B3 transient fault on `core:revoke_decision_provider`
+    //   8. GEN-04 checkpoint/restore parity AND NEXUS §19 `Composition::replay_with` parity.
+    let slots = Slots {
+        clock: "host:clock".into(),
+        world: Some("fenced:1".into()),
+        agency: Some("agency:1".into()),
+        narrative: Some("narrative:1".into()),
+        ..Slots::default()
+    };
+    let obs = Observer::unrestricted("coord");
+    let schemas = &["example:act", "example:other"];
+    let make_handoff = |actor: &str, op: &str, from: &str, to: &str, revoked: u64, granted: u64| HandoffRequest {
+        actor_id: actor.into(),
+        operation_id: op.into(),
+        from_executor: from.into(),
+        to_executor: to.into(),
+        revoked_epoch: revoked,
+        granted_epoch: granted,
+        checkpoint_version: 1,
+        checkpoint: Value::map([]),
+        resource_claims: Vec::new(),
+    };
+    let make_agency_intent = |op_id: &str, action: &str, actor: &str, tick: Tick| Intent {
+        operation_id: op_id.into(),
+        issuer_id: "agency:1".into(),
+        actor_ref: Some(actor.into()),
+        action_type: action.into(),
+        schema_version: 1,
+        effective_tick: Some(tick),
+        expected_revisions: BTreeMap::new(),
+        execution_epoch: Some(1),
+        parameters: Value::map([("by", actor.into())]),
+    };
+    let delivered_status = |report: &TickReport, request_id: &str| {
+        report
+            .routed_requests
+            .iter()
+            .find(|r| r.get("request_id").and_then(Value::as_str) == Some(request_id))
+            .and_then(|r| r.get("status").cloned())
+            .unwrap_or(Value::Null)
+    };
+    let rehash_cp = |cp: &mut Value| {
+        if let Value::Map(top) = cp {
+            let h = nexus::json::hash(top.get("payload").unwrap());
+            top.insert("state_hash".into(), h.into());
+        }
+    };
+    let parts_of = |cp: &Value| -> Vec<Value> {
+        cp.get("payload")
+            .and_then(|p| p.get("execution_partitions"))
+            .and_then(Value::as_list)
+            .map(<[Value]>::to_vec)
+            .unwrap_or_default()
+    };
+    let has_rev = |cp: &Value, actor: &str, op: &str| {
+        cp.get("payload")
+            .and_then(|p| p.get("partition_revocations"))
+            .and_then(Value::as_list)
+            .is_some_and(|l| {
+                l.iter()
+                    .any(|e| e.get("actor").and_then(Value::as_str) == Some(actor) && e.get("operation").and_then(Value::as_str) == Some(op))
+            })
+    };
+
+    #[derive(Clone, Copy)]
+    enum OutcomeExpect {
+        HostClaim,
+        GraphDirect(&'static str, &'static str), // (graph_id, request_actor_name)
+    }
+    #[derive(Clone, Copy)]
+    enum CarveKind {
+        AssignOp { holder: &'static str, assign_actor: Option<&'static str> },
+        Handoff { to: &'static str, handoff_actor: &'static str },
+        ReleaseUnderClaim { claim_holder: &'static str, assign_actor: Option<&'static str>, release_actor: Option<&'static str> },
+        EpochBumpSameGraph { handoff_actor: &'static str },
+    }
+
+    let matrix: Vec<(&str, &str, CarveKind, OutcomeExpect)> = vec![
+        // 1. Carve-out to host claim ("host" and "host:view"), by entity, agent id, and None.
+        ("carve-host-entity", "individual:jessen", CarveKind::AssignOp { holder: "host", assign_actor: Some("individual:jessen") }, OutcomeExpect::HostClaim),
+        ("carve-host-agent", "individual:jessen", CarveKind::AssignOp { holder: "host", assign_actor: Some("agent:jessen") }, OutcomeExpect::HostClaim),
+        ("carve-host-any", "individual:jessen", CarveKind::AssignOp { holder: "host", assign_actor: None }, OutcomeExpect::HostClaim),
+        ("carve-hostview-entity", "individual:jessen", CarveKind::AssignOp { holder: "host:view", assign_actor: Some("individual:jessen") }, OutcomeExpect::HostClaim),
+        ("carve-hostview-agent", "individual:jessen", CarveKind::AssignOp { holder: "host:view", assign_actor: Some("agent:jessen") }, OutcomeExpect::HostClaim),
+        ("carve-hostview-any", "individual:jessen", CarveKind::AssignOp { holder: "host:view", assign_actor: None }, OutcomeExpect::HostClaim),
+        // 2. hand_off to "host" and "host:view", naming agent id and world entity.
+        ("handoff-host-agent", "individual:jessen", CarveKind::Handoff { to: "host", handoff_actor: "agent:jessen" }, OutcomeExpect::HostClaim),
+        ("handoff-host-entity", "individual:jessen", CarveKind::Handoff { to: "host", handoff_actor: "individual:jessen" }, OutcomeExpect::HostClaim),
+        ("handoff-hostview-agent", "individual:jessen", CarveKind::Handoff { to: "host:view", handoff_actor: "agent:jessen" }, OutcomeExpect::HostClaim),
+        ("handoff-hostview-entity", "individual:jessen", CarveKind::Handoff { to: "host:view", handoff_actor: "individual:jessen" }, OutcomeExpect::HostClaim),
+        // 3. release_execution_authority under an active "host" / "host:view" claim, by entity, agent id, and None.
+        ("release-under-host-entity", "individual:jessen", CarveKind::ReleaseUnderClaim { claim_holder: "host", assign_actor: Some("individual:jessen"), release_actor: Some("individual:jessen") }, OutcomeExpect::HostClaim),
+        ("release-under-host-agent", "individual:jessen", CarveKind::ReleaseUnderClaim { claim_holder: "host", assign_actor: Some("agent:jessen"), release_actor: Some("agent:jessen") }, OutcomeExpect::HostClaim),
+        ("release-under-host-any", "individual:jessen", CarveKind::ReleaseUnderClaim { claim_holder: "host", assign_actor: None, release_actor: None }, OutcomeExpect::HostClaim),
+        ("release-under-hostview-entity", "individual:jessen", CarveKind::ReleaseUnderClaim { claim_holder: "host:view", assign_actor: Some("individual:jessen"), release_actor: Some("agent:jessen") }, OutcomeExpect::HostClaim),
+        ("release-under-hostview-agent", "individual:jessen", CarveKind::ReleaseUnderClaim { claim_holder: "host:view", assign_actor: Some("agent:jessen"), release_actor: Some("individual:jessen") }, OutcomeExpect::HostClaim),
+        ("release-under-hostview-any", "individual:jessen", CarveKind::ReleaseUnderClaim { claim_holder: "host:view", assign_actor: None, release_actor: None }, OutcomeExpect::HostClaim),
+        // 4. Carve-out & hand_off to another graph "graph:b", by entity, agent id, and None.
+        ("carve-graphb-entity", "individual:jessen", CarveKind::AssignOp { holder: "graph:b", assign_actor: Some("individual:jessen") }, OutcomeExpect::GraphDirect("graph:b", "individual:jessen")),
+        ("carve-graphb-agent", "individual:jessen", CarveKind::AssignOp { holder: "graph:b", assign_actor: Some("agent:jessen") }, OutcomeExpect::GraphDirect("graph:b", "agent:jessen")),
+        ("carve-graphb-any", "individual:jessen", CarveKind::AssignOp { holder: "graph:b", assign_actor: None }, OutcomeExpect::GraphDirect("graph:b", "agent:jessen")),
+        ("handoff-graphb-agent", "individual:jessen", CarveKind::Handoff { to: "graph:b", handoff_actor: "agent:jessen" }, OutcomeExpect::GraphDirect("graph:b", "agent:jessen")),
+        ("handoff-graphb-entity", "individual:jessen", CarveKind::Handoff { to: "graph:b", handoff_actor: "individual:jessen" }, OutcomeExpect::GraphDirect("graph:b", "individual:jessen")),
+        // 5. Epoch-bumped same graph "graph:a", naming agent id and world entity.
+        ("bump-grapha-agent", "individual:jessen", CarveKind::EpochBumpSameGraph { handoff_actor: "agent:jessen" }, OutcomeExpect::GraphDirect("graph:a", "agent:jessen")),
+        ("bump-grapha-entity", "individual:jessen", CarveKind::EpochBumpSameGraph { handoff_actor: "individual:jessen" }, OutcomeExpect::GraphDirect("graph:a", "individual:jessen")),
+        // 6. Legacy partition keyed by bare actor_id ("agent:jessen").
+        ("legacy-alias-key-host", "agent:jessen", CarveKind::AssignOp { holder: "host:view", assign_actor: Some("agent:jessen") }, OutcomeExpect::HostClaim),
+        ("legacy-alias-key-graphb", "agent:jessen", CarveKind::AssignOp { holder: "graph:b", assign_actor: Some("individual:jessen") }, OutcomeExpect::GraphDirect("graph:b", "agent:jessen")),
+    ];
+
+    for (label, part_actor, kind, expect) in matrix {
+        let mut world = FencedWorld::new("fenced:1", &["individual:jessen", "agent:jessen"], schemas);
+        world.register_actor_lease("individual:jessen", "agency:1");
+        if part_actor == "agent:jessen" {
+            world.register_actor_lease("agent:jessen", "agency:1");
+        }
+        let mut comp = Composition::new("sess:leg9170", &slots, &[&world]).unwrap();
+        comp.register_decision_controller("agent:jessen", "agency:1").unwrap();
+        comp.register_identity("agent:jessen", "individual:jessen").unwrap();
+        let mut ho = HandoffAgency { leases: LeaseManager::new(), checkpoints: Vec::new(), supports: 1 };
+        ho.leases.grant("agent:jessen", "executor:default").unwrap();
+        ho.leases.grant("individual:jessen", "executor:default").unwrap();
+
+        match kind {
+            CarveKind::AssignOp { holder, assign_actor } => {
+                comp.hand_off(&mut ho, make_handoff("agent:jessen", "ho:to_ga", "executor:default", "graph:a", 1, 2)).unwrap();
+                comp.assign_execution_authority("example:act", assign_actor, holder).unwrap();
+            }
+            CarveKind::Handoff { to, handoff_actor } => {
+                comp.hand_off(&mut ho, make_handoff(handoff_actor, "ho:to_ga", "executor:default", "graph:a", 1, 2)).unwrap();
+                comp.hand_off(&mut ho, make_handoff(handoff_actor, "ho:to_new", "graph:a", to, 2, 3)).unwrap();
+            }
+            CarveKind::ReleaseUnderClaim { claim_holder, assign_actor, release_actor } => {
+                comp.hand_off(&mut ho, make_handoff("agent:jessen", "ho:claim", "executor:default", claim_holder, 1, 2)).unwrap();
+                comp.assign_execution_authority("example:act", assign_actor, "graph:a").unwrap();
+                comp.release_execution_authority("example:act", release_actor).unwrap();
+            }
+            CarveKind::EpochBumpSameGraph { handoff_actor } => {
+                comp.hand_off(&mut ho, make_handoff(handoff_actor, "ho:to_ga", "executor:default", "graph:a", 1, 2)).unwrap();
+                comp.hand_off(&mut ho, make_handoff(handoff_actor, "ho:bump_ga", "graph:a", "graph:a", 2, 3)).unwrap();
+            }
+        }
+
+        // Synthesize the real `9170fdf` checkpoint: `execution_partitions` carries `{actor, operation, epoch: 1}`
+        // omitting `holder`, and `partition_revocations` is empty.
+        let mut legacy_cp = comp.checkpoint();
+        if let Value::Map(ref mut top) = legacy_cp {
+            if let Some(Value::Map(ref mut payload)) = top.get_mut("payload") {
+                payload.insert(
+                    "execution_partitions".into(),
+                    Value::List(vec![Value::map([
+                        ("actor", part_actor.into()),
+                        ("operation", "example:act".into()),
+                        ("epoch", 1.into()),
+                    ])]),
+                );
+                payload.insert("partition_revocations".into(), Value::List(Vec::new()));
+            }
+        }
+        rehash_cp(&mut legacy_cp);
+
+        // World holds the matching `<session>:narrative` epoch-1 partition AND `"graph:a"`'s stale epoch-1 intent queued!
+        world.decision_leases.grant_scoped(part_actor, "example:act", "sess:leg9170:narrative").unwrap();
+        let stale_ga = Intent {
+            operation_id: "req:ga_stale".into(),
+            issuer_id: "sess:leg9170:narrative".into(),
+            actor_ref: Some(part_actor.into()),
+            action_type: "example:act".into(),
+            schema_version: 1,
+            effective_tick: Some(1),
+            expected_revisions: BTreeMap::new(),
+            execution_epoch: Some(1),
+            parameters: Value::map([("by", "graph:a".into())]),
+        };
+        assert_eq!(world.submit(&stale_ga).unwrap().status, Status::Queued, "{label}: stale epoch-1 intent queued before restore");
+
+        let mut comp_r = Composition::new("sess:leg9170", &slots, &[&world]).unwrap();
+        comp_r.restore(&legacy_cp).unwrap();
+        let restored_cp = comp_r.checkpoint();
+
+        // Fail-closed reconciliation (NEXUS §18, I-14, NX-03.T3): NO fabricated grant in `execution_partitions`,
+        // and `(part_actor, "example:act")` MUST be queued in `partition_revocations`!
+        assert!(
+            parts_of(&restored_cp).is_empty(),
+            "{label}: restore MUST NOT fabricate a holder grant from post-change ownership for a holder-less legacy partition: {:?}",
+            parts_of(&restored_cp)
+        );
+        assert!(
+            has_rev(&restored_cp, part_actor, "example:act"),
+            "{label}: restore MUST queue holder-less legacy partition into partition_revocations"
+        );
+        // Round-trip `checkpoint()` -> `restore()` matches bit-for-bit (GEN-04).
+        let mut comp_r2 = Composition::new("sess:leg9170", &slots, &[&world]).unwrap();
+        comp_r2.restore(&restored_cp).unwrap();
+        assert_eq!(comp_r2.checkpoint().get("state_hash"), restored_cp.get("state_hash"), "{label}: round-trip checkpoint/restore matches");
+
+        // Record & replay parity on representative host-claim and graph:b cases.
+        let check_replay = matches!(label, "carve-hostview-entity" | "release-under-host-agent" | "carve-graphb-entity" | "bump-grapha-agent");
+        let replay_world = if check_replay { Some(world.clone()) } else { None };
+        let mut record = if check_replay { Some(comp_r.begin_run(&world, BTreeMap::new(), Value::Null).unwrap()) } else { None };
+
+        match expect {
+            OutcomeExpect::HostClaim => {
+                // Host claim submits its own authorized action under `agency:1`'s whole-actor decision lease (as
+                // `blackaxiom-host` does in `fence_actor_command`/`submit_held_intent`); agency's B2 is still fenced!
+                let host_act = make_agency_intent("op:host_claim_ok", "example:act", "individual:jessen", 1);
+                let mut ag = ScriptedFencedAgency::default();
+                ag.script.insert(1, vec![make_agency_intent("op:ag_b2_refused", "example:act", "individual:jessen", 1)]);
+                // Step tick 1: B3 revokes stale epoch 1 -> `req:ga_stale` rejected NOT_AUTHORISED (zero commit),
+                // agency B2 `op:ag_b2_refused` refused NOT_AUTHORISED at B3.
+                let r1 = if let Some(ref mut rec) = record {
+                    comp_r.step_tick_recorded(None, &mut world, Some(&mut ag), None, &obs, 1, 100, rec).unwrap()
+                } else {
+                    comp_r.step_tick(&mut world, Some(&mut ag), None, &obs, 1, 100).unwrap()
+                };
+                assert_eq!(
+                    world.decision_leases.current_scoped(part_actor, "example:act").map(|l| (l.active, l.epoch)),
+                    Some((false, 1)),
+                    "{label}: B3 revokes unverified legacy epoch 1"
+                );
+                assert_eq!(
+                    world.receipts.get("req:ga_stale").map(|r| (r.status, r.code)),
+                    Some((Status::Rejected, Some(ErrorCode::NotAuthorised))),
+                    "{label}: stale epoch-1 intent rejected NOT_AUTHORISED at commit boundary (I-14)"
+                );
+                assert!(
+                    !world.committed.iter().any(|i| i.operation_id == "req:ga_stale"),
+                    "{label}: zero unauthorized commit for stale epoch-1 intent"
+                );
+                assert_eq!(
+                    r1.submitted_receipts.iter().find(|r| r.operation_id == "op:ag_b2_refused").map(|r| (r.status, r.code)),
+                    Some((Status::Rejected, Some(ErrorCode::NotAuthorised))),
+                    "{label}: agency B2 still fenced under host claim"
+                );
+
+                // Now host claim submits its action at tick 2 under `agency:1`'s whole-actor decision lease: commits
+                // ONCE without permanent partition lockout!
+                let host_act_t2 = Intent { effective_tick: Some(2), ..host_act };
+                let host_rc = if let Some(ref mut rec) = record {
+                    comp_r.submit_recorded("fenced:1", family::ENTITIES, None, &mut world, &host_act_t2, rec).unwrap()
+                } else {
+                    world.submit(&host_act_t2).unwrap()
+                };
+                assert_eq!(host_rc.status, Status::Queued, "{label}: host claim action admitted without partition lockout: {host_rc:?}");
+                ag.script.clear();
+                // Mid-run GEN-04 checkpoint/restore before tick 2.
+                let mid_cp = comp_r.checkpoint();
+                let mut mid_world = world.clone();
+                let mut mid_comp = Composition::new("sess:leg9170", &slots, &[&mid_world]).unwrap();
+                mid_comp.restore(&mid_cp).unwrap();
+
+                if let Some(ref mut rec) = record {
+                    comp_r.step_tick_recorded(None, &mut world, Some(&mut ag), None, &obs, 2, 100, rec).unwrap();
+                } else {
+                    comp_r.step_tick(&mut world, Some(&mut ag), None, &obs, 2, 100).unwrap();
+                }
+                mid_comp.step_tick(&mut mid_world, Some(&mut ag), None, &obs, 2, 100).unwrap();
+                assert_eq!(
+                    world.committed.iter().filter(|i| i.operation_id == "op:host_claim_ok").count(),
+                    1,
+                    "{label}: host claim action commits once under agency whole-actor lease"
+                );
+                assert_eq!(nexus::Checkpoint::state_hash(&mid_world), nexus::Checkpoint::state_hash(&world), "{label}: GEN-04 restore matches uninterrupted");
+                assert_eq!(mid_comp.checkpoint().get("state_hash"), comp_r.checkpoint().get("state_hash"), "{label}: GEN-04 coordinator hash matches");
+            }
+            OutcomeExpect::GraphDirect(target_graph, req_actor) => {
+                let mut ag = ScriptedFencedAgency::default();
+                let mut nar = AskingNarrative {
+                    requests: vec![graph_request("req:new_direct", target_graph, "example:act", req_actor)],
+                    inputs: Vec::new(),
+                };
+                let r1 = if let Some(ref mut rec) = record {
+                    comp_r.step_tick_recorded(None, &mut world, Some(&mut ag), Some(&mut nar), &obs, 1, 100, rec).unwrap()
+                } else {
+                    comp_r.step_tick(&mut world, Some(&mut ag), Some(&mut nar), &obs, 1, 100).unwrap()
+                };
+                // Stale epoch-1 intent rejected NOT_AUTHORISED (zero commit).
+                assert_eq!(
+                    world.receipts.get("req:ga_stale").map(|r| (r.status, r.code)),
+                    Some((Status::Rejected, Some(ErrorCode::NotAuthorised))),
+                    "{label}: stale epoch-1 intent rejected NOT_AUTHORISED at B3 commit boundary (I-14)"
+                );
+                assert!(!world.committed.iter().any(|i| i.operation_id == "req:ga_stale"), "{label}: zero unauthorized commit");
+                // B6 registers a FRESH epoch 2 (or epoch 1 on `individual:jessen` when legacy partition was on `agent:jessen`)
+                // tracked under `target_graph` — NEVER reusing stale epoch 1 on `part_actor`!
+                let expected_new_epoch = if part_actor == "individual:jessen" { 2 } else { 1 };
+                assert_eq!(routing(&r1, "req:new_direct"), "queued".into(), "{label}: new graph request queued");
+                let admitted_new = world.admitted.iter().find(|i| i.operation_id == "sess:leg9170:request:req:new_direct").expect("admitted new graph intent");
+                assert_eq!(
+                    admitted_new.execution_epoch,
+                    Some(expected_new_epoch),
+                    "{label}: {target_graph} must obtain fresh epoch {expected_new_epoch}, never stale epoch 1"
+                );
+                let cp_t1 = comp_r.checkpoint();
+                let t1_parts = parts_of(&cp_t1);
+                assert_eq!(
+                    t1_parts,
+                    vec![Value::map([
+                        ("actor", "individual:jessen".into()),
+                        ("operation", "example:act".into()),
+                        ("holder", target_graph.into()),
+                        ("epoch", (expected_new_epoch as i64).into()),
+                    ])],
+                    "{label}: checkpoint now records verified holder {target_graph} at fresh epoch {expected_new_epoch}"
+                );
+                if part_actor == "agent:jessen" {
+                    assert_eq!(
+                        world.decision_leases.current_scoped("agent:jessen", "example:act").map(|l| (l.active, l.epoch)),
+                        Some((false, 1)),
+                        "{label}: legacy alias partition on agent:jessen revoked"
+                    );
+                }
+
+                // Mid-run GEN-04 checkpoint/restore after tick 1 before tick 2 commit.
+                let mut mid_world = world.clone();
+                let mut mid_comp = Composition::new("sess:leg9170", &slots, &[&mid_world]).unwrap();
+                mid_comp.restore(&cp_t1).unwrap();
+
+                nar.requests.clear();
+                let mut mid_nar = AskingNarrative { requests: Vec::new(), inputs: Vec::new() };
+                let r2 = if let Some(ref mut rec) = record {
+                    comp_r.step_tick_recorded(None, &mut world, Some(&mut ag), Some(&mut nar), &obs, 2, 100, rec).unwrap()
+                } else {
+                    comp_r.step_tick(&mut world, Some(&mut ag), Some(&mut nar), &obs, 2, 100).unwrap()
+                };
+                let r2_mid = mid_comp.step_tick(&mut mid_world, Some(&mut ag), Some(&mut mid_nar), &obs, 2, 100).unwrap();
+                assert_eq!(delivered_status(&r2, "req:new_direct"), "completed".into(), "{label}: fresh epoch intent commits once");
+                assert_eq!(delivered_status(&r2_mid, "req:new_direct"), "completed".into(), "{label}: restored tick 2 commits once");
+                assert_eq!(world.committed.iter().filter(|i| i.operation_id == "sess:leg9170:request:req:new_direct").count(), 1, "{label}");
+                assert_eq!(nexus::Checkpoint::state_hash(&mid_world), nexus::Checkpoint::state_hash(&world), "{label}: GEN-04 world hash matches");
+                assert_eq!(mid_comp.checkpoint().get("state_hash"), comp_r.checkpoint().get("state_hash"), "{label}: GEN-04 coordinator hash matches");
+            }
+        }
+
+        if let (Some(rec), Some(mut rw)) = (record, replay_world) {
+            let replayed = Composition::replay_with(&rec, &slots, &mut rw, nexus::record::ReplayParts::default(), &BTreeMap::new(), &Value::Null).unwrap();
+            assert!(replayed.is_ok(), "{label}: NEXUS §19 replay_with must succeed without divergence: {replayed:?}");
+            assert_eq!(nexus::Checkpoint::state_hash(&rw), nexus::Checkpoint::state_hash(&world), "{label}: replayed world hash matches live");
+        }
+    }
+
+    // 7a. Already-revoked world lease checkpoint + holder-less legacy coordinator checkpoint: B3 handles
+    //     `UnknownReference`/`InvalidTransition` cleanly without reviving any partition, stale intent still rejected.
+    {
+        let mut world = FencedWorld::new("fenced:1", &["individual:jessen"], schemas);
+        world.register_actor_lease("individual:jessen", "agency:1");
+        world.decision_leases.grant_scoped("individual:jessen", "example:act", "sess:already_rev:narrative").unwrap();
+        let stale = Intent {
+            operation_id: "req:stale_already_rev".into(),
+            issuer_id: "sess:already_rev:narrative".into(),
+            actor_ref: Some("individual:jessen".into()),
+            action_type: "example:act".into(),
+            schema_version: 1,
+            effective_tick: Some(1),
+            expected_revisions: BTreeMap::new(),
+            execution_epoch: Some(1),
+            parameters: Value::map([]),
+        };
+        assert_eq!(world.submit(&stale).unwrap().status, Status::Queued);
+        // World's own coordinated lease checkpoint already revoked epoch 1 before restore.
+        world.decision_leases.revoke_scoped("individual:jessen", "example:act").unwrap();
+
+        let mut comp = Composition::new("sess:already_rev", &slots, &[&world]).unwrap();
+        comp.register_decision_controller("agent:jessen", "agency:1").unwrap();
+        comp.register_identity("agent:jessen", "individual:jessen").unwrap();
+        comp.assign_execution_authority("example:act", Some("individual:jessen"), "host:view").unwrap();
+        let mut cp = comp.checkpoint();
+        if let Value::Map(ref mut top) = cp {
+            if let Some(Value::Map(ref mut payload)) = top.get_mut("payload") {
+                payload.insert("execution_partitions".into(), Value::List(vec![Value::map([("actor", "individual:jessen".into()), ("operation", "example:act".into()), ("epoch", 1.into())])]));
+                payload.insert("partition_revocations".into(), Value::List(Vec::new()));
+            }
+        }
+        rehash_cp(&mut cp);
+
+        let mut comp_r = Composition::new("sess:already_rev", &slots, &[&world]).unwrap();
+        comp_r.restore(&cp).unwrap();
+        assert!(parts_of(&comp_r.checkpoint()).is_empty());
+        assert!(has_rev(&comp_r.checkpoint(), "individual:jessen", "example:act"));
+        let mut ag = ScriptedFencedAgency::default();
+        comp_r.step_tick(&mut world, Some(&mut ag), None, &obs, 1, 100).unwrap();
+        assert!(!has_rev(&comp_r.checkpoint(), "individual:jessen", "example:act"), "already-revoked world lease clears pending revocation cleanly");
+        assert_eq!(world.receipts.get("req:stale_already_rev").map(|r| (r.status, r.code)), Some((Status::Rejected, Some(ErrorCode::NotAuthorised))));
+        assert!(world.committed.is_empty());
+    }
+
+    // 7b. B3 transient fault (`ProviderUnavailable`) on `core:revoke_decision_provider` after restoring a holder-less
+    //     legacy checkpoint: tick aborts before commit (zero stale commit), pending revocation stays durable in
+    //     `checkpoint()`, and retry after recovery revokes epoch 1 and rejects the stale intent (I-14, NX-03.T4).
+    {
+        let mut world = FencedWorld::new("fenced:1", &["individual:jessen"], schemas);
+        world.register_actor_lease("individual:jessen", "agency:1");
+        world.decision_leases.grant_scoped("individual:jessen", "example:act", "sess:fault_leg:narrative").unwrap();
+        let stale = Intent {
+            operation_id: "req:stale_fault".into(),
+            issuer_id: "sess:fault_leg:narrative".into(),
+            actor_ref: Some("individual:jessen".into()),
+            action_type: "example:act".into(),
+            schema_version: 1,
+            effective_tick: Some(1),
+            expected_revisions: BTreeMap::new(),
+            execution_epoch: Some(1),
+            parameters: Value::map([]),
+        };
+        assert_eq!(world.submit(&stale).unwrap().status, Status::Queued);
+
+        let mut comp = Composition::new("sess:fault_leg", &slots, &[&world]).unwrap();
+        comp.register_decision_controller("agent:jessen", "agency:1").unwrap();
+        comp.register_identity("agent:jessen", "individual:jessen").unwrap();
+        comp.assign_execution_authority("example:act", Some("individual:jessen"), "host:view").unwrap();
+        let mut cp = comp.checkpoint();
+        if let Value::Map(ref mut top) = cp {
+            if let Some(Value::Map(ref mut payload)) = top.get_mut("payload") {
+                payload.insert("execution_partitions".into(), Value::List(vec![Value::map([("actor", "individual:jessen".into()), ("operation", "example:act".into()), ("epoch", 1.into())])]));
+                payload.insert("partition_revocations".into(), Value::List(Vec::new()));
+            }
+        }
+        rehash_cp(&mut cp);
+
+        let mut comp_r = Composition::new("sess:fault_leg", &slots, &[&world]).unwrap();
+        comp_r.restore(&cp).unwrap();
+        world.fail_revoke = Some(("individual:jessen".into(), ErrorCode::ProviderUnavailable));
+        let mut ag = ScriptedFencedAgency::default();
+        assert_eq!(comp_r.step_tick(&mut world, Some(&mut ag), None, &obs, 1, 100).unwrap_err().code, ErrorCode::ProviderUnavailable);
+        assert!(world.committed.is_empty(), "B3 revoke fault aborts before commit: stale intent did not commit");
+        assert!(has_rev(&comp_r.checkpoint(), "individual:jessen", "example:act"), "pending revocation preserved across fault");
+        world.fail_revoke = None;
+        comp_r.step_tick(&mut world, Some(&mut ag), None, &obs, 1, 100).unwrap();
+        assert_eq!(world.receipts.get("req:stale_fault").map(|r| (r.status, r.code)), Some((Status::Rejected, Some(ErrorCode::NotAuthorised))));
+        assert!(world.committed.is_empty(), "stale epoch-1 intent rejected on retry");
+    }
+}
+
+#[test]
+fn nx01_t2_unified_execution_authority_rule_and_host_queries_agree_across_every_site() {
+    // NX-01.T2: "An unauthorized or rejected intent does not mutate the world. The caller receives a defined outcome."
+    // NEXUS §7: "Register ownership of each mutable field family and operation type ... Separate write authority,
+    // read authority, decision authority, and execution authority."
+    // NEXUS §13, §14, AUTH-001, AUTH-005, AUTH-006, ED-A020, I-14, GEN-04.
+    //
+    // Proves that EVERY site answering "who may carry out an operation for an actor" — public
+    // `Composition::execution_assignment`, public `Composition::authorise_execution`, live B3 (`unauthorised`),
+    // live B6 (`effective_execution_holder` / `executes_directly`), `handle_narrative_request` (`Some` and `None`),
+    // `prune_released_partitions`, and `hand_off` epoch-bump revocation — routes through the one shared rule and
+    // agrees across every actor name (`agent:jessen`, `individual:jessen`, `None`), before and after `register_identity`,
+    // and across `checkpoint()` / `restore()`.
+    let slots = Slots {
+        clock: "host:clock".into(),
+        world: Some("fenced:1".into()),
+        agency: Some("agency:1".into()),
+        narrative: Some("narrative:1".into()),
+        ..Slots::default()
+    };
+    let obs = Observer::unrestricted("coord");
+    let schemas = &["example:work", "example:respond", "example:set_belief", "example:set_goal", "example:other"];
+    let vocab = || {
+        let mut v = nexus::Vocabulary::new();
+        for (id, fam) in [("example:set_belief", family::BELIEFS), ("example:set_goal", family::GOALS)] {
+            v.define(nexus::Symbol::new(nexus::SymbolKind::Action, id, "test:pkg", "1.0.0", Value::map([("authority", fam.into())])).unwrap()).unwrap();
+        }
+        for id in ["example:work", "example:respond", "example:other"] {
+            v.define(nexus::Symbol::new(nexus::SymbolKind::Action, id, "test:pkg", "1.0.0", Value::map([("authority", family::FACTS.into())])).unwrap()).unwrap();
+        }
+        v
+    };
+    let make_handoff = |actor: &str, op: &str, from: &str, to: &str, revoked: u64, granted: u64| HandoffRequest {
+        actor_id: actor.into(),
+        operation_id: op.into(),
+        from_executor: from.into(),
+        to_executor: to.into(),
+        revoked_epoch: revoked,
+        granted_epoch: granted,
+        checkpoint_version: 1,
+        checkpoint: Value::map([]),
+        resource_claims: Vec::new(),
+    };
+    let make_direct_req = |id: &str, graph: &str, actor: Option<&str>, action: &str| NarrativeRequest {
+        request_id: id.into(),
+        class: InterventionClass::DirectExecution,
+        graph_id: graph.into(),
+        occurrence_id: "occ:1".into(),
+        role_id: Some("role:target".into()),
+        actor_id: actor.map(str::to_string),
+        action_type: action.into(),
+        parameters: Value::map([]),
+        expiry_tick: Some(20),
+        correlation_id: format!("corr:{id}"),
+    };
+
+    let mut world = FencedWorld::new("fenced:1", &["individual:jessen"], schemas);
+    world.register_actor_lease("individual:jessen", "agency:1");
+    let mut comp = Composition::new("sess:unified", &slots, &[&world]).unwrap();
+    comp.register_decision_controller("agent:jessen", "agency:1").unwrap();
+    comp.register_agency_executor("executor:default");
+    comp.declare_operations(&vocab()).unwrap();
+    comp.register_identity("agent:jessen", "individual:jessen").unwrap();
+
+    // 1. Unclaimed actor, no operation assignment: agency executors are authorised, external executors refused.
+    for actor in ["agent:jessen", "individual:jessen"] {
+        assert_eq!(comp.execution_assignment(Some(actor), "example:work"), None);
+        assert_eq!(comp.execution_assignment(Some(actor), "example:respond"), None);
+        assert!(comp.authorise_execution("agency:1", Some(actor), "example:work").is_ok());
+        assert!(comp.authorise_execution("executor:default", Some(actor), "example:work").is_ok());
+        assert_eq!(comp.authorise_execution("host", Some(actor), "example:work").unwrap_err().code, ErrorCode::NotAuthorised);
+        assert_eq!(comp.authorise_execution("graph:a", Some(actor), "example:work").unwrap_err().code, ErrorCode::NotAuthorised);
+        assert_eq!(
+            comp.handle_narrative_request::<fn(&NarrativeRequest) -> InterventionDecision>(&make_direct_req("r0", "graph:a", Some(actor), "example:work"), None),
+            InterventionDecision::Refuse { reason: "NO_EXECUTION_AUTHORITY".into() }
+        );
+    }
+
+    // Edge inputs: state families in family::ALL and empty names.
+    assert_eq!(comp.execution_assignment(Some("agent:jessen"), family::DECISIONS), None);
+    assert_eq!(comp.execution_assignment(Some("agent:jessen"), ""), None);
+    assert_eq!(comp.execution_assignment(Some(""), "example:work"), None);
+    assert_eq!(comp.authorise_execution("", Some("agent:jessen"), "example:work").unwrap_err().code, ErrorCode::NotAuthorised);
+    assert_eq!(comp.authorise_execution("host", Some("agent:jessen"), "").unwrap_err().code, ErrorCode::NotAuthorised);
+    assert_eq!(comp.authorise_execution("host", Some(""), "example:work").unwrap_err().code, ErrorCode::NotAuthorised);
+
+    // 2. Host claims actor (`family::DECISIONS` -> `"host"`), while `"example:rework_assigned"` owns `example:work`
+    //    for `individual:jessen` (the exact host-lane scenario of FINDING NX-01.T2 | host).
+    let mut ho = HandoffAgency { leases: LeaseManager::new(), checkpoints: Vec::new(), supports: 1 };
+    ho.leases.grant("agent:jessen", "executor:default").unwrap();
+    comp.hand_off(&mut ho, make_handoff("agent:jessen", "ho:claim_host", "executor:default", "host", 1, 2)).unwrap();
+
+    for (tag, assign_actor) in [
+        ("entity", Some("individual:jessen")),
+        ("agent", Some("agent:jessen")),
+        ("any", None),
+    ] {
+        comp.assign_execution_authority("example:work", assign_actor, "example:rework_assigned").unwrap();
+        for actor in ["agent:jessen", "individual:jessen"] {
+            // Explicit operation assignment stands across both actor names!
+            assert_eq!(comp.execution_assignment(Some(actor), "example:work"), Some("example:rework_assigned"), "{tag}/{actor}");
+            assert_eq!(comp.execution_assignment(Some(actor), "example:respond"), None, "{tag}/{actor}");
+            // Host claim is REFUSED for `example:work` (explicitly assigned to `example:rework_assigned`),
+            // while still AUTHORISED for unassigned `example:respond`, and REFUSED for declared decision-state writes!
+            let e_host = comp.authorise_execution("host", Some(actor), "example:work").unwrap_err();
+            assert_eq!(e_host.code, ErrorCode::NotAuthorised, "{tag}/{actor}");
+            assert_eq!(e_host.details.get("holder").and_then(Value::as_str), Some("example:rework_assigned"), "{tag}/{actor}");
+            assert_eq!(comp.authorise_execution("host:view", Some(actor), "example:work").unwrap_err().code, ErrorCode::NotAuthorised, "{tag}/{actor}");
+            assert_eq!(comp.authorise_execution("agency:1", Some(actor), "example:work").unwrap_err().code, ErrorCode::NotAuthorised, "{tag}/{actor}");
+            assert!(comp.authorise_execution("example:rework_assigned", Some(actor), "example:work").is_ok(), "{tag}/{actor}");
+            assert!(comp.authorise_execution("host", Some(actor), "example:respond").is_ok(), "{tag}/{actor}");
+            assert_eq!(comp.authorise_execution("host:view", Some(actor), "example:respond").unwrap_err().code, ErrorCode::NotAuthorised, "{tag}/{actor}");
+            assert_eq!(comp.authorise_execution("agency:1", Some(actor), "example:respond").unwrap_err().code, ErrorCode::NotAuthorised, "{tag}/{actor}");
+            // Decision-state writes (`example:set_belief`, `example:set_goal`) stay under Authority::Decision (agency),
+            // never captured by `"host"`'s whole-actor `family::DECISIONS` claim!
+            for ds in ["example:set_belief", "example:set_goal"] {
+                assert_eq!(comp.execution_assignment(Some(actor), ds), None, "{tag}/{actor}/{ds}");
+                assert_eq!(comp.authorise_execution("host", Some(actor), ds).unwrap_err().code, ErrorCode::NotAuthorised, "{tag}/{actor}/{ds}");
+                assert!(comp.authorise_execution("agency:1", Some(actor), ds).is_ok(), "{tag}/{actor}/{ds}");
+                assert!(comp.authorise_execution("executor:default", Some(actor), ds).is_ok(), "{tag}/{actor}/{ds}");
+                assert_eq!(
+                    comp.handle_narrative_request::<fn(&NarrativeRequest) -> InterventionDecision>(&make_direct_req("r_ds", "host", Some(actor), ds), None),
+                    InterventionDecision::Refuse { reason: "NO_EXECUTION_AUTHORITY".into() },
+                    "{tag}/{actor}/{ds}"
+                );
+            }
+            // `handle_narrative_request` agrees with `authorise_execution` for external holders.
+            assert_eq!(
+                comp.handle_narrative_request::<fn(&NarrativeRequest) -> InterventionDecision>(&make_direct_req("r_rw", "example:rework_assigned", Some(actor), "example:work"), None),
+                InterventionDecision::Accept,
+                "{tag}/{actor}"
+            );
+            assert_eq!(
+                comp.handle_narrative_request::<fn(&NarrativeRequest) -> InterventionDecision>(&make_direct_req("r_hw", "host", Some(actor), "example:work"), None),
+                InterventionDecision::Refuse { reason: "NO_EXECUTION_AUTHORITY".into() },
+                "{tag}/{actor}"
+            );
+        }
+        // Unpartitioned (`actor: None`) query matches `assign_actor == None`.
+        if assign_actor.is_none() {
+            assert_eq!(comp.execution_assignment(None, "example:work"), Some("example:rework_assigned"));
+            assert!(comp.authorise_execution("example:rework_assigned", None, "example:work").is_ok());
+            assert_eq!(comp.authorise_execution("host", None, "example:work").unwrap_err().code, ErrorCode::NotAuthorised);
+            assert_eq!(
+                comp.handle_narrative_request::<fn(&NarrativeRequest) -> InterventionDecision>(&make_direct_req("r_none", "example:rework_assigned", None, "example:work"), None),
+                InterventionDecision::Accept
+            );
+        } else {
+            assert_eq!(comp.execution_assignment(None, "example:work"), None);
+            assert_eq!(comp.authorise_execution("example:rework_assigned", None, "example:work").unwrap_err().code, ErrorCode::NotAuthorised);
+        }
+        // Checkpoint/restore preserves exact `execution_assignment` and `authorise_execution` answers (GEN-04).
+        let cp = comp.checkpoint();
+        let mut comp_r = Composition::new("sess:unified", &slots, &[&world]).unwrap();
+        comp_r.restore(&cp).unwrap();
+        assert_eq!(comp_r.execution_assignment(Some("agent:jessen"), "example:work"), Some("example:rework_assigned"), "{tag}: restored assignment");
+        assert_eq!(comp_r.authorise_execution("host", Some("agent:jessen"), "example:work").unwrap_err().code, ErrorCode::NotAuthorised, "{tag}: restored host refusal");
+        assert!(comp_r.authorise_execution("host", Some("agent:jessen"), "example:respond").is_ok(), "{tag}: restored host respond ok");
+
+        // Releasing `example:work` restores `"host"`'s execution authority over `example:work`!
+        comp.release_execution_authority("example:work", assign_actor).unwrap();
+        for actor in ["agent:jessen", "individual:jessen"] {
+            assert_eq!(comp.execution_assignment(Some(actor), "example:work"), None, "{tag}/{actor}: released");
+            assert!(comp.authorise_execution("host", Some(actor), "example:work").is_ok(), "{tag}/{actor}: host unblocked after release");
+        }
+    }
+
+    // 3. Explicit operation carve-out to an agency executor (`"agency:1"` or `"executor:default"`) while `"host"` holds
+    //    whole-actor `family::DECISIONS`: host is REFUSED, agency is AUTHORISED, and `handle_narrative_request` still
+    //    refuses `DirectExecution` (agency never executes via `<session>:narrative` partition).
+    for ag_holder in ["agency:1", "executor:default"] {
+        comp.assign_execution_authority("example:work", Some("individual:jessen"), ag_holder).unwrap();
+        for actor in ["agent:jessen", "individual:jessen"] {
+            assert_eq!(comp.execution_assignment(Some(actor), "example:work"), Some(ag_holder));
+            assert_eq!(comp.authorise_execution("host", Some(actor), "example:work").unwrap_err().code, ErrorCode::NotAuthorised);
+            assert!(comp.authorise_execution("agency:1", Some(actor), "example:work").is_ok());
+            assert!(comp.authorise_execution("executor:default", Some(actor), "example:work").is_ok());
+            assert_eq!(
+                comp.handle_narrative_request::<fn(&NarrativeRequest) -> InterventionDecision>(&make_direct_req("r_ag", ag_holder, Some(actor), "example:work"), None),
+                InterventionDecision::Refuse { reason: "NO_EXECUTION_AUTHORITY".into() }
+            );
+        }
+        comp.release_execution_authority("example:work", Some("individual:jessen")).unwrap();
+    }
+
+    // 4. Explicit operation assignment to `"host:view"` while `"host"` holds whole-actor `family::DECISIONS`:
+    //    `"host:view"` is authorised for `example:work`, `"host"` is refused for `example:work` and authorised for `example:respond`.
+    comp.assign_execution_authority("example:work", Some("individual:jessen"), "host:view").unwrap();
+    for actor in ["agent:jessen", "individual:jessen"] {
+        assert_eq!(comp.execution_assignment(Some(actor), "example:work"), Some("host:view"));
+        assert!(comp.authorise_execution("host:view", Some(actor), "example:work").is_ok());
+        assert_eq!(comp.authorise_execution("host", Some(actor), "example:work").unwrap_err().code, ErrorCode::NotAuthorised);
+        assert!(comp.authorise_execution("host", Some(actor), "example:respond").is_ok());
+    }
+    comp.release_execution_authority("example:work", Some("individual:jessen")).unwrap();
+
+    // 5. `hand_off` epoch-bump (`"graph:a"` -> `"graph:a"`) revokes whole-actor `family::DECISIONS` partition
+    //    (`example:respond`) while preserving explicit operation assignment partition (`example:other` -> `"graph:a"`),
+    //    routing through `operation_execution_owner` across both actor names.
+    comp.hand_off(&mut ho, make_handoff("agent:jessen", "ho:to_ga", "host", "graph:a", 2, 3)).unwrap();
+    comp.assign_execution_authority("example:other", Some("individual:jessen"), "graph:a").unwrap();
+    let mut ag = ScriptedFencedAgency::default();
+    let mut nar = AskingNarrative {
+        requests: vec![
+            graph_request("req:ga_resp", "graph:a", "example:respond", "agent:jessen"),
+            graph_request("req:ga_oth", "graph:a", "example:other", "agent:jessen"),
+        ],
+        inputs: Vec::new(),
+    };
+    comp.step_tick(&mut world, Some(&mut ag), Some(&mut nar), &obs, 1, 100).unwrap();
+    comp.hand_off(&mut ho, make_handoff("agent:jessen", "ho:bump_ga", "graph:a", "graph:a", 3, 4)).unwrap();
+    let cp_after_bump = comp.checkpoint();
+    let active_ops: Vec<String> = cp_after_bump
+        .get("payload")
+        .and_then(|p| p.get("execution_partitions"))
+        .and_then(Value::as_list)
+        .unwrap()
+        .iter()
+        .filter_map(|e| e.get("operation").and_then(Value::as_str).map(str::to_string))
+        .collect();
+    let rev_ops: Vec<String> = cp_after_bump
+        .get("payload")
+        .and_then(|p| p.get("partition_revocations"))
+        .and_then(Value::as_list)
+        .unwrap()
+        .iter()
+        .filter_map(|e| e.get("operation").and_then(Value::as_str).map(str::to_string))
+        .collect();
+    assert_eq!(active_ops, vec!["example:other".to_string()], "explicit op assignment survives whole-actor epoch bump");
+    assert_eq!(rev_ops, vec!["example:respond".to_string()], "whole-actor partition revoked on epoch bump");
 }
 
 

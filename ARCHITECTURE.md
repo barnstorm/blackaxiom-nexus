@@ -412,12 +412,15 @@ its findings and what closes it). Since then (fix round 4, D10 and verify round 
   partitions on restore (relying on the restored world's §18 lease checkpoint), records `partition_revocations` in step
   scheduling (alongside `agency_executors`) for replay (NEXUS §19), verifies decision authority (AUTH-005) before calling
   `DecisionCollector::narrative_request` on motivation requests and checks disjoint execution authority (one shared
-  rule for `effective_execution_holder`, `execution_unauthorised`, `executes_directly`, `handle_narrative_request`,
-  `prune_released_partitions`, `register_agency_executor`, `register_identity` (pruning both non-world-entity alias
-  partitions and any entity-keyed partition displaced across the linked actor names), and checkpoint `restore`: an agency executor —
-  `agency_scope` or `agency_executors` — is never an external execution holder; explicit operation assignment takes
-  precedence over whole-actor `family::DECISIONS`, then declared `agent.beliefs`/`agent.goals` decision-state writes
-  have no execution holder and stay under decision authority, then non-agency whole-actor `family::DECISIONS`) before
+  rule across `execution_assignment`, `authorise_execution`, `effective_execution_holder`, `execution_unauthorised`,
+  `executes_directly`, `handle_narrative_request`, `prune_released_partitions`, `register_agency_executor`,
+  `register_identity` (pruning both non-world-entity alias partitions and any entity-keyed partition displaced across
+  the linked actor names), `hand_off`, and checkpoint `restore`: an agency executor — `agency_scope` or
+  `agency_executors` — is never an external execution holder; explicit operation assignment takes precedence over
+  whole-actor `family::DECISIONS`, then declared `agent.beliefs`/`agent.goals` decision-state writes have no execution
+  holder and stay under decision authority, then whole-actor `family::DECISIONS`; pre-round-7 legacy
+  `execution_partitions` entries omitting `holder` fail closed into `partition_revocations` at the first B3 rather than
+  inferring a holder from post-change `ownership`, NEXUS §18, I-14, NX-03.T3) before
   querying `DecisionCollector::decision_authorization`, and
   rejects state families
   (`family::ALL`, including `family::DECISIONS`) and empty names in `release_execution_authority` so whole-actor
