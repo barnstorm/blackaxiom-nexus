@@ -315,12 +315,10 @@ pub struct Composition {
     /// Direct-execution intents at B6 carry that partition's fencing epoch only for its `holder` so the world validates
     /// them at commit and any release, hand-off or carve-out of that holder revokes the partition (I-14).
     execution_partitions: BTreeMap<(String, String), PartitionGrant>,
-    /// Partitions whose execution assignment was released (`release_execution_authority` or `hand_off`) and must be
-    /// revoked at the world (`core:revoke_decision_provider`) before the next tick commits (I-14).
+    /// Partitions whose execution assignment was released (`release_execution_authority`) or superseded by a hand-over
+    /// or carve-out and that must be revoked at the world (`core:revoke_decision_provider`) before the next tick
+    /// commits (I-14). Entries stay here until the world confirms revocation or reports that no active lease remains.
     partition_revocations: BTreeSet<(String, String)>,
-    /// Set on `restore` when `execution_partitions` is non-empty so the restored composition re-registers its saved
-    /// partitions at the world before the first restored tick commits (NEXUS §18). Never saved.
-    needs_partition_sync: bool,
 }
 
 impl Composition {
@@ -410,7 +408,6 @@ impl Composition {
             entities: BTreeMap::new(),
             execution_partitions: BTreeMap::new(),
             partition_revocations: BTreeSet::new(),
-            needs_partition_sync: false,
         })
     }
 
@@ -900,48 +897,67 @@ impl Composition {
         }
     }
 
-    /// Flushes pending partition revocations and (after a restore, NEXUS §18) re-registers active partitions from the
-    /// coordinator checkpoint at `world` before B3 commits intents. Worlds that do not declare the corresponding
-    /// schema are left untouched (Rule 1).
-    fn sync_world_partitions<W: Provider + ?Sized>(&mut self, world: &mut W, target_tick: Tick) {
-        if self.partition_revocations.is_empty() && !self.needs_partition_sync {
-            return;
+    /// Flushes pending world execution-partition revocations before B3 submits intents or commits the world tick
+    /// (NEXUS §9, I-14, NX-03.T4, GEN-05). Each entry stays in `partition_revocations` until the world confirms it
+    /// (`Completed`) or explicitly reports that no active lease remains (`UnknownReference`, `InvalidTransition`). Any
+    /// other error (such as `ProviderUnavailable` or `NotAuthorised`) retains the unrevoked entries and returns `Err`
+    /// so B3 aborts before `world.advance_to` commits a stale epoch. Worlds that do not declare
+    /// `core:revoke_decision_provider` are left untouched (Rule 1).
+    ///
+    /// On a coordinated restore (NEXUS §18, NX-03.T2), the restored world already carries its own lease checkpoint
+    /// (active or revoked, EDICT E12.3); the composition restores `execution_partitions` and `partition_revocations`
+    /// and never blindly re-grants partitions on restore, so a partition revoked directly at the world stays revoked.
+    fn flush_partition_revocations<W: Provider + ?Sized>(&mut self, world: &mut W, target_tick: Tick) -> Result<()> {
+        if self.partition_revocations.is_empty() {
+            return Ok(());
         }
         let schemas = world.describe().schemas;
-        if !self.partition_revocations.is_empty() {
-            let pending = std::mem::take(&mut self.partition_revocations);
-            if schemas.iter().any(|s| s == REVOKE_DECISION_PROVIDER_ACTION) {
-                let narrative_issuer = format!("{}:narrative", self.coordinator.session_id);
-                for (scope, operation) in pending {
-                    let intent = Intent {
-                        operation_id: format!("{}:partition:revoke:{scope}:{operation}:{target_tick}", self.coordinator.session_id),
-                        issuer_id: narrative_issuer.clone(),
-                        actor_ref: None,
-                        action_type: REVOKE_DECISION_PROVIDER_ACTION.into(),
-                        schema_version: 1,
-                        effective_tick: None,
-                        expected_revisions: BTreeMap::new(),
-                        execution_epoch: None,
-                        parameters: Value::map([
-                            ("scope", scope.as_str().into()),
-                            ("provider", narrative_issuer.as_str().into()),
-                            ("operations", Value::List(vec![operation.as_str().into()])),
-                        ]),
-                    };
-                    let _ = world.submit(&intent);
+        if !schemas.iter().any(|s| s == REVOKE_DECISION_PROVIDER_ACTION) {
+            self.partition_revocations.clear();
+            return Ok(());
+        }
+        let narrative_issuer = format!("{}:narrative", self.coordinator.session_id);
+        let pending: Vec<(String, String)> = self.partition_revocations.iter().cloned().collect();
+        for (scope, operation) in pending {
+            let intent = Intent {
+                operation_id: format!("{}:partition:revoke:{scope}:{operation}:{target_tick}:{}", self.coordinator.session_id, self.tx_counter),
+                issuer_id: narrative_issuer.clone(),
+                actor_ref: None,
+                action_type: REVOKE_DECISION_PROVIDER_ACTION.into(),
+                schema_version: 1,
+                effective_tick: None,
+                expected_revisions: BTreeMap::new(),
+                execution_epoch: None,
+                parameters: Value::map([
+                    ("scope", scope.as_str().into()),
+                    ("provider", narrative_issuer.as_str().into()),
+                    ("operations", Value::List(vec![operation.as_str().into()])),
+                ]),
+            };
+            match world.submit(&intent) {
+                Ok(r) if r.status == Status::Completed => {
+                    self.partition_revocations.remove(&(scope, operation));
                 }
+                Ok(r) if matches!(r.code, Some(ErrorCode::UnknownReference | ErrorCode::InvalidTransition)) => {
+                    self.partition_revocations.remove(&(scope, operation));
+                }
+                Ok(r) => {
+                    return Err(NexusError::new(
+                        r.code.unwrap_or(ErrorCode::Internal),
+                        if r.message.is_empty() {
+                            format!("revoking execution partition {scope}#{operation} returned status {}", r.status.as_str())
+                        } else {
+                            r.message
+                        },
+                    ));
+                }
+                Err(e) if matches!(e.code, ErrorCode::UnknownReference | ErrorCode::InvalidTransition) => {
+                    self.partition_revocations.remove(&(scope, operation));
+                }
+                Err(e) => return Err(e),
             }
         }
-        if self.needs_partition_sync {
-            self.needs_partition_sync = false;
-            if schemas.iter().any(|s| s == REGISTER_DECISION_PROVIDER_ACTION) {
-                let active: Vec<(String, String, String)> =
-                    self.execution_partitions.iter().map(|((s, o), g)| (s.clone(), o.clone(), g.holder.clone())).collect();
-                for (scope, operation, holder) in active {
-                    let _ = self.register_partition(world, &scope, &operation, &holder, target_tick, "sync");
-                }
-            }
-        }
+        Ok(())
     }
 
     /// Whether `graph` executes `action_type` directly for the actor a request names (NEXUS 14): it is the effective
@@ -1475,7 +1491,6 @@ impl Composition {
         self.owed_receipts = owed_receipts;
         self.ownership = ownership;
         self.coordinator = coordinator;
-        self.needs_partition_sync = !execution_partitions.is_empty();
         self.execution_partitions = execution_partitions;
         self.partition_revocations = partition_revocations;
         Ok(())
@@ -2633,7 +2648,10 @@ impl Composition {
         // world-changing requests"): it is asked to take no intent and not to advance; the tick is its own frontier.
         let observed = self.world_clock_mode == ClockMode::Observed;
         if !observed {
-            self.sync_world_partitions(world, target_tick);
+            if let Err(e) = self.flush_partition_revocations(world, target_tick) {
+                self.abort_tx(&tx_id, agency.as_deref_mut().filter(|_| agency_active));
+                return Err(e);
+            }
         }
         let mut submitted_receipts = Vec::with_capacity(collected.len());
         // The operations whose receipt is the composition's own: the world never saw them (NX-03.T4).

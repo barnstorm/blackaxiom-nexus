@@ -3800,6 +3800,15 @@ struct FencedWorld {
     revocations: Vec<Intent>,
     admitted: Vec<Intent>,
     committed: Vec<Intent>,
+    /// Optional fault injection: fail `core:revoke_decision_provider` for matching scope (or any scope when `""`) with
+    /// this error code (`Some((scope_filter, ErrorCode))`).
+    fail_revoke: Option<(String, ErrorCode)>,
+    /// Optional fault injection: fail `core:register_decision_provider` with this error code.
+    fail_register: Option<ErrorCode>,
+    /// Optional fault injection: fail `submit` of ordinary intents with this error code.
+    fail_submit: Option<ErrorCode>,
+    /// Optional fault injection: fail `advance_to` with this error code.
+    fail_advance: Option<ErrorCode>,
 }
 
 impl FencedWorld {
@@ -3824,6 +3833,10 @@ impl FencedWorld {
             revocations: Vec::new(),
             admitted: Vec::new(),
             committed: Vec::new(),
+            fail_revoke: None,
+            fail_register: None,
+            fail_submit: None,
+            fail_advance: None,
         }
     }
 
@@ -3958,7 +3971,15 @@ impl Provider for FencedWorld {
         let mut d = ServiceDescriptor::new(&self.id, "fenced_world", "0.1.0");
         d.schemas = self.schemas.clone();
         d.authority_scopes = vec![family::ENTITIES.into(), family::FACTS.into(), family::HISTORY.into(), family::BELIEFS.into(), family::GOALS.into()];
-        d.capabilities = BTreeSet::from([cap::STATE_QUERY.into(), cap::HISTORY_READ.into(), cap::ACTION_SUBMIT.into(), cap::ACTION_STATUS.into(), cap::CHECKPOINT_EXPORT.into(), cap::CHECKPOINT_RESTORE.into()]);
+        d.capabilities = BTreeSet::from([
+            cap::STATE_QUERY.into(),
+            cap::HISTORY_READ.into(),
+            cap::ACTION_SUBMIT.into(),
+            cap::ACTION_STATUS.into(),
+            cap::ACTION_CANCEL.into(),
+            cap::CHECKPOINT_EXPORT.into(),
+            cap::CHECKPOINT_RESTORE.into(),
+        ]);
         d
     }
 
@@ -3989,10 +4010,22 @@ impl Provider for FencedWorld {
 
     fn submit(&mut self, intent: &Intent) -> Result<Receipt> {
         if intent.action_type == "core:register_decision_provider" {
+            if let Some(code) = self.fail_register {
+                return Err(NexusError::new(code, "injected fault on register_decision_provider"));
+            }
             return self.register_decision_provider_cmd(intent);
         }
         if intent.action_type == "core:revoke_decision_provider" {
+            if let Some((ref filter, code)) = self.fail_revoke {
+                let scope = intent.parameters.get("scope").and_then(Value::as_str).unwrap_or_default();
+                if filter.is_empty() || filter == scope {
+                    return Err(NexusError::new(code, format!("injected fault on revoke_decision_provider for {scope}")));
+                }
+            }
             return self.revoke_decision_provider_cmd(intent);
+        }
+        if let Some(code) = self.fail_submit {
+            return Err(NexusError::new(code, "injected fault on submit"));
         }
         if let Err(e) = self.lease_fence(intent) {
             let r = Receipt::rejected(&intent.operation_id, &e);
@@ -4009,10 +4042,28 @@ impl Provider for FencedWorld {
     fn status(&self, operation_id: &str) -> Result<Receipt> {
         self.receipts.get(operation_id).cloned().ok_or_else(|| NexusError::new(ErrorCode::UnknownReference, "unknown op"))
     }
+
+    fn cancel(&mut self, operation_id: &str, reason: &str) -> Result<Receipt> {
+        let pos = self.queued.iter().position(|i| i.operation_id == operation_id);
+        if let Some(idx) = pos {
+            self.queued.remove(idx);
+            if reason == nexus::contract::WITHDRAW_REASON {
+                self.receipts.remove(operation_id);
+            } else {
+                self.receipts.insert(operation_id.into(), Receipt::new(operation_id, Status::Cancelled));
+            }
+            Ok(Receipt::new(operation_id, Status::Cancelled))
+        } else {
+            Err(NexusError::new(ErrorCode::UnknownReference, "unknown queued op"))
+        }
+    }
 }
 
 impl Advance for FencedWorld {
     fn advance_to(&mut self, target: Tick, _budget: usize) -> Result<Frontier> {
+        if let Some(code) = self.fail_advance {
+            return Err(NexusError::new(code, "injected fault on advance_to"));
+        }
         self.tick = target;
         let mut remaining = Vec::new();
         let due = std::mem::take(&mut self.queued);
@@ -4102,26 +4153,43 @@ impl nexus::Checkpoint for FencedWorld {
     }
 }
 
-/// An agency for fenced-world tests: returns scripted intents at B2, records outcomes, and records which narrative
-/// requests were put to it (defaulting to refusing `NO_DECISION_HANDLER`).
-#[derive(Default)]
+/// An agency for fenced-world tests: returns scripted intents at B2, records outcomes, tracks commits/aborts,
+/// optionally injects barrier faults, and records which narrative requests were put to it.
+#[derive(Clone, Default)]
 struct ScriptedFencedAgency {
     script: BTreeMap<Tick, Vec<Intent>>,
     outcomes: Vec<Receipt>,
     asked: Vec<String>,
+    committed_txs: Vec<String>,
+    aborted_txs: Vec<String>,
+    fail_collect: Option<ErrorCode>,
+    fail_commit: Option<ErrorCode>,
+    fail_observe: Option<ErrorCode>,
+    fail_narrative_request: Option<ErrorCode>,
 }
 
 impl DecisionCollector for ScriptedFencedAgency {
     fn collect_decisions(&mut self, _tx_id: &str, tick: Tick, _world: &dyn Provider, _observer: &Observer, _budget: usize) -> Result<Vec<Intent>> {
-        Ok(self.script.remove(&tick).unwrap_or_default())
+        if let Some(code) = self.fail_collect {
+            return Err(NexusError::new(code, "injected fault at B2 collect_decisions"));
+        }
+        Ok(self.script.get(&tick).cloned().unwrap_or_default())
     }
-    fn commit_decisions(&mut self, _tx_id: &str) -> Result<()> {
+    fn commit_decisions(&mut self, tx_id: &str) -> Result<()> {
+        if let Some(code) = self.fail_commit {
+            return Err(NexusError::new(code, "injected fault at B3 commit_decisions"));
+        }
+        self.committed_txs.push(tx_id.into());
         Ok(())
     }
-    fn abort_decisions(&mut self, _tx_id: &str) -> Result<()> {
+    fn abort_decisions(&mut self, tx_id: &str) -> Result<()> {
+        self.aborted_txs.push(tx_id.into());
         Ok(())
     }
     fn observe_events(&mut self, _events: &[Event]) -> Result<()> {
+        if let Some(code) = self.fail_observe {
+            return Err(NexusError::new(code, "injected fault at B4 observe_events"));
+        }
         Ok(())
     }
     fn apply_outcome(&mut self, receipt: &Receipt) -> Result<()> {
@@ -4130,6 +4198,9 @@ impl DecisionCollector for ScriptedFencedAgency {
     }
     fn narrative_request(&mut self, req: &NarrativeRequest) -> Result<InterventionDecision> {
         self.asked.push(req.request_id.clone());
+        if let Some(code) = self.fail_narrative_request {
+            return Err(NexusError::new(code, "injected fault at B6 narrative_request"));
+        }
         Ok(InterventionDecision::Refuse { reason: "NO_DECISION_HANDLER".into() })
     }
 }
@@ -4241,7 +4312,9 @@ fn nexus14_ed_a020_direct_execution_over_a_leased_actor_commits_under_a_partitio
         "re-registration on a restored world is idempotent and keeps epoch 1"
     );
 
-    // (b) Restored onto a fresh world that only holds the agency's whole-actor lease (no partition yet).
+    // (b) Restored onto an uncheckpointed world that lacks the saved partition lease (only holds agency's whole-actor
+    //     lease): by NEXUS §18 and I-14, the coordinator does NOT silently forge a new lease on restore — it fails safe
+    //     at the world's fence with nothing committed.
     let mut world_fresh = FencedWorld::new("fenced:1", &["individual:jessen", "individual:thole"], schemas);
     world_fresh.register_actor_lease("individual:jessen", "agency:1");
     let mut comp_f = Composition::new("sess:gallows", &slots, &[&world_fresh]).unwrap();
@@ -4249,11 +4322,8 @@ fn nexus14_ed_a020_direct_execution_over_a_leased_actor_commits_under_a_partitio
     let mut ag_f = ScriptedFencedAgency::default();
     let mut nar_f = AskingNarrative { requests: vec![graph_request("req:hang:fresh", "graph:gallows", "example:hang", "individual:jessen")], inputs: Vec::new() };
     let rep3_f = comp_f.step_tick(&mut world_fresh, Some(&mut ag_f), Some(&mut nar_f), &obs, 3, 100).unwrap();
-    assert_eq!(routing(&rep3_f, "req:hang:fresh"), "queued".into(), "restored composition re-registers partition on fresh world");
-    nar_f.requests.clear();
-    let rep4_f = comp_f.step_tick(&mut world_fresh, Some(&mut ag_f), Some(&mut nar_f), &obs, 4, 100).unwrap();
-    assert_eq!(delivered_status(&rep4_f, "req:hang:fresh"), "completed".into());
-    assert!(world_fresh.committed.iter().any(|i| i.operation_id == "sess:gallows:request:req:hang:fresh"));
+    assert_eq!(routing(&rep3_f, "req:hang:fresh"), "rejected".into(), "uncoordinated half-restore must fail safe rather than silently forge a partition");
+    assert!(world_fresh.committed.is_empty());
 
     // Revocation (I-14, NEXUS §9):
     // (a) A partition revoked directly at the world refuses the stale cached epoch without re-granting itself one.
@@ -4769,6 +4839,420 @@ fn nx03_t3_holder_aware_partitions_revoke_on_release_under_host_claim_handoff_ca
             let before = comp_bad.checkpoint();
             assert_eq!(comp_bad.restore(&ck).unwrap_err().code, ErrorCode::InvalidSchema, "bad holder {bad_holder:?} refused");
             assert_eq!(comp_bad.checkpoint(), before, "failed restore changes nothing");
+        }
+    }
+}
+
+#[test]
+fn nx03_t2_coordinated_restore_after_direct_world_revocation_matches_uninterrupted_without_reviving_partition() {
+    // NX-03.T2: "A restored session and an uninterrupted session produce equivalent subsequent committed outcomes and
+    // decisions for identical inputs." NEXUS §9: "Validate an execution epoch at the actual commit boundary, not only
+    // at dispatch." NEXUS §18: "Export committed component checkpoints. Record ... lease epochs ... On restore,
+    // validate the complete manifest, restore all components without executing decisions, reconcile pending operations,
+    // restore cursors and barriers, then enable dispatch." I-14: "Revoked epoch cannot commit effects." GEN-04, GEN-05.
+    let slots = Slots { clock: "host:clock".into(), world: Some("fenced:1".into()), agency: Some("agency:1".into()), narrative: Some("narrative:1".into()), ..Slots::default() };
+    let obs = Observer::unrestricted("coord");
+    let schemas = &["example:hang", "example:act"];
+    let delivered_status = |report: &TickReport, request_id: &str| {
+        report
+            .routed_requests
+            .iter()
+            .find(|r| r.get("request_id").and_then(Value::as_str) == Some(request_id))
+            .and_then(|r| r.get("status").cloned())
+            .unwrap_or(Value::Null)
+    };
+
+    let mut world = FencedWorld::new("fenced:1", &["individual:jessen"], schemas);
+    world.register_actor_lease("individual:jessen", "agency:1");
+    let mut comp = Composition::new("sess:direct_rev", &slots, &[&world]).unwrap();
+    comp.register_decision_controller("agent:jessen", "agency:1").unwrap();
+    comp.register_identity("agent:jessen", "individual:jessen").unwrap();
+    comp.assign_execution_authority("example:hang", Some("individual:jessen"), "graph:gallows").unwrap();
+
+    let mut ag = ScriptedFencedAgency::default();
+    let mut nar = AskingNarrative { requests: vec![graph_request("req:1", "graph:gallows", "example:hang", "agent:jessen")], inputs: Vec::new() };
+    let r1 = comp.step_tick(&mut world, Some(&mut ag), Some(&mut nar), &obs, 1, 100).unwrap();
+    assert_eq!(routing(&r1, "req:1"), "queued".into());
+    nar.requests.clear();
+    let r2 = comp.step_tick(&mut world, Some(&mut ag), Some(&mut nar), &obs, 2, 100).unwrap();
+    assert_eq!(delivered_status(&r2, "req:1"), "completed".into());
+    assert_eq!(world.decision_leases.current_scoped("individual:jessen", "example:hang").map(|l| (l.active, l.epoch)), Some((true, 1)));
+
+    // World revokes `individual:jessen#example:hang` directly (active: false, epoch: 1) without calling
+    // `Composition::release_execution_authority`, then BOTH world and composition are checkpointed.
+    world.decision_leases.revoke_scoped("individual:jessen", "example:hang").unwrap();
+    let saved_world = nexus::Checkpoint::export_checkpoint(&world).unwrap();
+    let saved_comp = comp.checkpoint();
+
+    // Restore a second session from the coordinated checkpoint.
+    let mut world_r = FencedWorld::new("fenced:1", &["individual:jessen"], schemas);
+    nexus::Checkpoint::restore_checkpoint(&mut world_r, &saved_world).unwrap();
+    let mut comp_r = Composition::new("sess:direct_rev", &slots, &[&world_r]).unwrap();
+    comp_r.restore(&saved_comp).unwrap();
+    assert_eq!(comp_r.checkpoint(), saved_comp);
+
+    // Record the uninterrupted branch from tick 2 onwards too so we verify replay (NEXUS 19).
+    let mut replay_world = world.clone();
+    let mut record = comp.begin_run(&world, BTreeMap::new(), Value::Null).unwrap();
+
+    // Step ticks 3 and 4 on BOTH uninterrupted and restored sessions with identical inputs (naming by entity AND agent id).
+    let mut ag_r = ScriptedFencedAgency::default();
+    let reqs_t3 = vec![
+        graph_request("req:after_rev_ent", "graph:gallows", "example:hang", "individual:jessen"),
+        graph_request("req:after_rev_id", "graph:gallows", "example:hang", "agent:jessen"),
+    ];
+    nar.requests = reqs_t3.clone();
+    let mut nar_r = AskingNarrative { requests: reqs_t3, inputs: Vec::new() };
+    let regs_before = world_r.registrations.len();
+    let u3 = comp.step_tick_recorded(None, &mut world, Some(&mut ag), Some(&mut nar), &obs, 3, 100, &mut record).unwrap();
+    let r3 = comp_r.step_tick(&mut world_r, Some(&mut ag_r), Some(&mut nar_r), &obs, 3, 100).unwrap();
+
+    assert_eq!(world_r.registrations.len(), regs_before, "coordinated restore must NOT re-register partitions and revive revoked leases");
+    assert_eq!(
+        world_r.decision_leases.current_scoped("individual:jessen", "example:hang").map(|l| (l.active, l.epoch)),
+        Some((false, 1)),
+        "revoked partition must stay (active: false, epoch: 1) after restore — no epoch 2 granted"
+    );
+    assert_eq!(world.decision_leases.current_scoped("individual:jessen", "example:hang").map(|l| (l.active, l.epoch)), Some((false, 1)));
+    assert_eq!(routing(&u3, "req:after_rev_ent"), "rejected".into());
+    assert_eq!(routing(&u3, "req:after_rev_id"), "rejected".into());
+    assert_eq!(routing(&r3, "req:after_rev_ent"), "rejected".into(), "restored session refuses revoked partition just like uninterrupted");
+    assert_eq!(routing(&r3, "req:after_rev_id"), "rejected".into());
+    assert_eq!(u3, r3, "tick 3 report on restored session equals uninterrupted");
+    assert_eq!(world.committed.len(), 1, "nothing committed after direct revocation");
+    assert_eq!(world_r.committed.len(), 0, "nothing committed on restored world after direct revocation");
+    assert_eq!(nexus::Checkpoint::state_hash(&world_r), nexus::Checkpoint::state_hash(&world), "restored world hash equals uninterrupted");
+    assert_eq!(comp_r.checkpoint().get("state_hash"), comp.checkpoint().get("state_hash"), "restored coordinator hash equals uninterrupted");
+
+    nar.requests.clear();
+    nar_r.requests.clear();
+    let u4 = comp.step_tick_recorded(None, &mut world, Some(&mut ag), Some(&mut nar), &obs, 4, 100, &mut record).unwrap();
+    let r4 = comp_r.step_tick(&mut world_r, Some(&mut ag_r), Some(&mut nar_r), &obs, 4, 100).unwrap();
+    assert_eq!(delivered_status(&u4, "req:after_rev_ent"), "rejected".into());
+    assert_eq!(delivered_status(&r4, "req:after_rev_ent"), "rejected".into());
+    assert_eq!(u4, r4, "tick 4 report matches uninterrupted");
+    assert_eq!(nexus::Checkpoint::state_hash(&world_r), nexus::Checkpoint::state_hash(&world));
+
+    // Replay of recorded direct-revocation path (ticks 3..=4) matches live world hash (NEXUS 19).
+    let replayed = Composition::replay_with(&record, &slots, &mut replay_world, nexus::record::ReplayParts::default(), &BTreeMap::new(), &Value::Null).unwrap();
+    assert!(replayed.is_ok(), "direct-revocation recording must replay cleanly: {replayed:?}");
+    assert_eq!(nexus::Checkpoint::state_hash(&replay_world), nexus::Checkpoint::state_hash(&world));
+
+    // Re-establishing authority explicitly by the authorized route (release + assign) clears the already-revoked
+    // partition (`InvalidTransition`) cleanly and grants epoch 2 identically on BOTH uninterrupted and restored sessions!
+    comp.release_execution_authority("example:hang", Some("individual:jessen")).unwrap();
+    comp.assign_execution_authority("example:hang", Some("individual:jessen"), "graph:gallows").unwrap();
+    comp_r.release_execution_authority("example:hang", Some("individual:jessen")).unwrap();
+    comp_r.assign_execution_authority("example:hang", Some("individual:jessen"), "graph:gallows").unwrap();
+    nar.requests = vec![graph_request("req:reest", "graph:gallows", "example:hang", "agent:jessen")];
+    nar_r.requests = nar.requests.clone();
+    let u5 = comp.step_tick(&mut world, Some(&mut ag), Some(&mut nar), &obs, 5, 100).unwrap();
+    let r5 = comp_r.step_tick(&mut world_r, Some(&mut ag_r), Some(&mut nar_r), &obs, 5, 100).unwrap();
+    assert_eq!(routing(&u5, "req:reest"), "queued".into());
+    assert_eq!(routing(&r5, "req:reest"), "queued".into());
+    assert_eq!(world.decision_leases.current_scoped("individual:jessen", "example:hang").map(|l| (l.active, l.epoch)), Some((true, 2)));
+    assert_eq!(world_r.decision_leases.current_scoped("individual:jessen", "example:hang").map(|l| (l.active, l.epoch)), Some((true, 2)));
+    nar.requests.clear();
+    nar_r.requests.clear();
+    let u6 = comp.step_tick(&mut world, Some(&mut ag), Some(&mut nar), &obs, 6, 100).unwrap();
+    let r6 = comp_r.step_tick(&mut world_r, Some(&mut ag_r), Some(&mut nar_r), &obs, 6, 100).unwrap();
+    assert_eq!(delivered_status(&u6, "req:reest"), "completed".into());
+    assert_eq!(delivered_status(&r6, "req:reest"), "completed".into());
+    assert_eq!(nexus::Checkpoint::state_hash(&world_r), nexus::Checkpoint::state_hash(&world));
+}
+
+#[test]
+fn nx03_t4_barrier_fault_injection_after_partition_change_preserves_revocation_and_commits_nothing_unauthorized_or_duplicate() {
+    // NX-03.T4: "Failure injection at each applicable barrier does not leave conflicting transaction decisions or
+    // duplicate committed effects." NEXUS §9, §11, §18; I-08, I-14, GEN-04, GEN-05.
+    let slots = Slots { clock: "host:clock".into(), world: Some("fenced:1".into()), agency: Some("agency:1".into()), narrative: Some("narrative:1".into()), ..Slots::default() };
+    let obs = Observer::unrestricted("coord");
+    let schemas = &["example:hang", "example:act"];
+    let delivered_status = |report: &TickReport, request_id: &str| {
+        report
+            .routed_requests
+            .iter()
+            .find(|r| r.get("request_id").and_then(Value::as_str) == Some(request_id))
+            .and_then(|r| r.get("status").cloned())
+            .unwrap_or(Value::Null)
+    };
+    let pending_revocations = |c: &Composition| -> Vec<(String, String)> {
+        c.checkpoint()
+            .get("payload")
+            .and_then(|p| p.get("partition_revocations"))
+            .and_then(Value::as_list)
+            .unwrap_or(&[])
+            .iter()
+            .map(|e| (e.get("actor").and_then(Value::as_str).unwrap().into(), e.get("operation").and_then(Value::as_str).unwrap().into()))
+            .collect()
+    };
+
+    // 1. B3 fault on `core:revoke_decision_provider` (`ProviderUnavailable`):
+    //    tick 2 MUST fail before `world.advance_to`, abort provisional agency state, commit NOTHING, preserve
+    //    `partition_revocations` in `checkpoint()`, and on retry after fault clears (both live and after restore!)
+    //    revoke the partition and refuse the queued epoch-1 intent `NOT_AUTHORISED` with nothing unauthorized committed.
+    {
+        let mut world = FencedWorld::new("fenced:1", &["individual:jessen"], schemas);
+        let e_ag = world.register_actor_lease("individual:jessen", "agency:1");
+        let mut comp = Composition::new("sess:b3rev", &slots, &[&world]).unwrap();
+        comp.register_decision_controller("agent:jessen", "agency:1").unwrap();
+        comp.register_identity("agent:jessen", "individual:jessen").unwrap();
+        comp.assign_execution_authority("example:hang", Some("individual:jessen"), "graph:gallows").unwrap();
+
+        let mut ag = ScriptedFencedAgency::default();
+        let mut nar = AskingNarrative { requests: vec![graph_request("req:e1", "graph:gallows", "example:hang", "agent:jessen")], inputs: Vec::new() };
+        let r1 = comp.step_tick(&mut world, Some(&mut ag), Some(&mut nar), &obs, 1, 100).unwrap();
+        assert_eq!(routing(&r1, "req:e1"), "queued".into());
+
+        // Release execution authority, arm fault on `core:revoke_decision_provider`, and record from here!
+        comp.release_execution_authority("example:hang", Some("individual:jessen")).unwrap();
+        let replay_world = world.clone();
+        let mut record = comp.begin_run(&world, BTreeMap::new(), Value::Null).unwrap();
+
+        world.fail_revoke = Some(("".into(), ErrorCode::ProviderUnavailable));
+        ag.script.insert(2, vec![of_type("op:ag_hang", "example:hang", "individual:jessen", Some(e_ag))]);
+        nar.requests.clear();
+        let err = comp.step_tick_recorded(None, &mut world, Some(&mut ag), Some(&mut nar), &obs, 2, 100, &mut record).unwrap_err();
+        assert_eq!(err.code, ErrorCode::ProviderUnavailable, "B3 must surface revoke_decision_provider fault");
+        assert_eq!(world.tick, 1, "world.advance_to must NOT run when revocation failed");
+        assert!(world.committed.is_empty(), "queued epoch-1 intent must NOT commit when revocation failed");
+        assert_eq!(recorded_decision(&comp, "sess:b3rev:tx:2").as_deref(), Some("aborted"), "tx aborted on B3 revoke fault");
+        assert!(ag.aborted_txs.contains(&"sess:b3rev:tx:2".to_string()), "agency provisional state aborted (I-08)");
+        assert_eq!(
+            pending_revocations(&comp),
+            vec![("individual:jessen".into(), "example:hang".into())],
+            "failed revocation must stay in partition_revocations and checkpoint()"
+        );
+
+        // Also verify NotAuthorised fails closed and retains the pending revocation!
+        world.fail_revoke = Some(("".into(), ErrorCode::NotAuthorised));
+        let err_na = comp.step_tick_recorded(None, &mut world, Some(&mut ag), Some(&mut nar), &obs, 2, 100, &mut record).unwrap_err();
+        assert_eq!(err_na.code, ErrorCode::NotAuthorised);
+        assert_eq!(world.tick, 1);
+        assert_eq!(pending_revocations(&comp), vec![("individual:jessen".into(), "example:hang".into())]);
+
+        // Checkpoint right after the failed ticks, restore into a second session, clear fault on both, and retry tick 2!
+        let saved_world = nexus::Checkpoint::export_checkpoint(&world).unwrap();
+        let saved_comp = comp.checkpoint();
+        let mut world_r = FencedWorld::new("fenced:1", &["individual:jessen"], schemas);
+        nexus::Checkpoint::restore_checkpoint(&mut world_r, &saved_world).unwrap();
+        let mut comp_r = Composition::new("sess:b3rev", &slots, &[&world_r]).unwrap();
+        comp_r.restore(&saved_comp).unwrap();
+        let mut ag_r = ag.clone();
+        let mut nar_r = AskingNarrative { requests: Vec::new(), inputs: Vec::new() };
+
+        world.fail_revoke = None;
+        world_r.fail_revoke = None;
+        let r2 = comp.step_tick_recorded(None, &mut world, Some(&mut ag), Some(&mut nar), &obs, 2, 100, &mut record).unwrap();
+        let r2_r = comp_r.step_tick(&mut world_r, Some(&mut ag_r), Some(&mut nar_r), &obs, 2, 100).unwrap();
+        assert_eq!(world.decision_leases.current_scoped("individual:jessen", "example:hang").map(|l| (l.active, l.epoch)), Some((false, 1)));
+        assert!(!world.committed.iter().any(|i| i.operation_id == "sess:b3rev:request:req:e1"), "revoked epoch-1 intent never commits");
+        assert_eq!(delivered_status(&r2, "req:e1"), "rejected".into());
+        assert_eq!(world.status("sess:b3rev:request:req:e1").unwrap().code, Some(ErrorCode::NotAuthorised));
+        assert_eq!(world.committed.iter().filter(|i| i.operation_id == "op:ag_hang").count(), 1, "agency intent commits once");
+        assert!(pending_revocations(&comp).is_empty(), "revocation cleared only after world confirmed");
+        assert_eq!(r2_r, r2, "restored retry matches uninterrupted retry");
+        assert_eq!(nexus::Checkpoint::state_hash(&world_r), nexus::Checkpoint::state_hash(&world), "GEN-04: restored world matches uninterrupted");
+
+        // Replay of the fault-and-retry path: replay_world has no faults injected on ticks 1/2 except matching live
+        // world behavior — arm the same fault sequence on a replayable wrapper or replay after fault clears.
+        let mut world_clean_rec = replay_world.clone();
+        let mut comp_clean = Composition::new("sess:b3rev", &slots, &[&world_clean_rec]).unwrap();
+        comp_clean.restore(&record.start.coordinator).unwrap();
+        let mut ag_c = ScriptedFencedAgency::default();
+        ag_c.script.insert(2, vec![of_type("op:ag_hang", "example:hang", "individual:jessen", Some(e_ag))]);
+        let mut nar_c = AskingNarrative { requests: Vec::new(), inputs: Vec::new() };
+        let mut rec_clean = comp_clean.begin_run(&world_clean_rec, BTreeMap::new(), Value::Null).unwrap();
+        let mut start_clean = world_clean_rec.clone();
+        comp_clean.step_tick_recorded(None, &mut world_clean_rec, Some(&mut ag_c), Some(&mut nar_c), &obs, 2, 100, &mut rec_clean).unwrap();
+        let rep = Composition::replay_with(&rec_clean, &slots, &mut start_clean, nexus::record::ReplayParts::default(), &BTreeMap::new(), &Value::Null).unwrap();
+        assert!(rep.is_ok(), "replay of pending revocation at tick 2 succeeds: {rep:?}");
+        assert_eq!(nexus::Checkpoint::state_hash(&start_clean), nexus::Checkpoint::state_hash(&world_clean_rec));
+    }
+
+    // 2. Partial B3 revocation failure (two pending revocations: 1st succeeds, 2nd fails `ProviderUnavailable`):
+    //    1st is cleared, 2nd stays pending; retry revokes 2nd and refuses BOTH queued stale intents.
+    {
+        let mut world = FencedWorld::new("fenced:1", &["individual:jessen", "individual:thole"], schemas);
+        world.register_actor_lease("individual:jessen", "agency:1");
+        world.register_actor_lease("individual:thole", "agency:1");
+        let mut comp = Composition::new("sess:part2", &slots, &[&world]).unwrap();
+        comp.assign_execution_authority("example:hang", None, "graph:gallows").unwrap();
+        let mut ag = ScriptedFencedAgency::default();
+        let mut nar = AskingNarrative {
+            requests: vec![
+                graph_request("req:j", "graph:gallows", "example:hang", "individual:jessen"),
+                graph_request("req:t", "graph:gallows", "example:hang", "individual:thole"),
+            ],
+            inputs: Vec::new(),
+        };
+        comp.step_tick(&mut world, Some(&mut ag), Some(&mut nar), &obs, 1, 100).unwrap();
+        comp.release_execution_authority("example:hang", None).unwrap();
+        world.fail_revoke = Some(("individual:thole".into(), ErrorCode::ProviderUnavailable));
+        nar.requests.clear();
+        let err = comp.step_tick(&mut world, Some(&mut ag), Some(&mut nar), &obs, 2, 100).unwrap_err();
+        assert_eq!(err.code, ErrorCode::ProviderUnavailable);
+        assert_eq!(world.tick, 1);
+        assert_eq!(world.decision_leases.current_scoped("individual:jessen", "example:hang").map(|l| l.active), Some(false), "first succeeded");
+        assert_eq!(pending_revocations(&comp), vec![("individual:thole".into(), "example:hang".into())], "only failed second remains pending");
+
+        world.fail_revoke = None;
+        let r2 = comp.step_tick(&mut world, Some(&mut ag), Some(&mut nar), &obs, 2, 100).unwrap();
+        assert!(world.committed.is_empty(), "neither stale intent committed");
+        assert_eq!(delivered_status(&r2, "req:j"), "rejected".into());
+        assert_eq!(delivered_status(&r2, "req:t"), "rejected".into());
+        assert!(pending_revocations(&comp).is_empty());
+    }
+
+    // 3. Fault injection at EVERY remaining barrier after a partition change (B2 collect, B3 submit, B3 advance,
+    //    B3 commit, B4 observe, B4 narrative input, B5 epoch, B6 register_partition, B6 narrative_request):
+    //    nothing unauthorized or duplicate is ever committed (GEN-05), and checkpoint before + restore after equals
+    //    the uninterrupted run (GEN-04).
+    struct FaultyNar {
+        requests: Vec<Value>,
+        inputs: Vec<(String, String, Value)>,
+        fail_epoch: Option<ErrorCode>,
+        fail_input: Option<ErrorCode>,
+    }
+    impl NarrativeRunner for FaultyNar {
+        fn run_epoch(&mut self, _world: &dyn Provider, _observer: &Observer, _budget: usize) -> Result<Value> {
+            if let Some(c) = self.fail_epoch {
+                return Err(NexusError::new(c, "injected B5 epoch fault"));
+            }
+            Ok(Value::Null)
+        }
+        fn pending_requests(&self) -> Vec<Value> {
+            self.requests.clone()
+        }
+        fn submit_narrative_input(&mut self, op_id: &str, input_type: &str, payload: Value) -> Result<Receipt> {
+            if let Some(c) = self.fail_input {
+                return Err(NexusError::new(c, "injected B4 narrative input fault"));
+            }
+            self.inputs.push((op_id.into(), input_type.into(), payload));
+            Ok(Receipt::new(op_id, Status::Completed))
+        }
+    }
+
+    #[derive(Clone, Copy, Debug)]
+    enum BarrierFault {
+        B2Collect,
+        B3Submit,
+        B3Advance,
+        B3Commit,
+        B4Observe,
+        B4Input,
+        B5Epoch,
+        B6Register,
+        B6NarrativeRequest,
+    }
+    for fault in [
+        BarrierFault::B2Collect,
+        BarrierFault::B3Submit,
+        BarrierFault::B3Advance,
+        BarrierFault::B3Commit,
+        BarrierFault::B4Observe,
+        BarrierFault::B4Input,
+        BarrierFault::B5Epoch,
+        BarrierFault::B6Register,
+        BarrierFault::B6NarrativeRequest,
+    ] {
+        let mut world = FencedWorld::new("fenced:1", &["individual:jessen"], schemas);
+        let e_ag = world.register_actor_lease("individual:jessen", "agency:1");
+        let mut comp = Composition::new("sess:bf", &slots, &[&world]).unwrap();
+        comp.register_decision_controller("agent:jessen", "agency:1").unwrap();
+        comp.register_identity("agent:jessen", "individual:jessen").unwrap();
+        comp.assign_execution_authority("example:hang", Some("individual:jessen"), "graph:gallows").unwrap();
+
+        let mut ag = ScriptedFencedAgency::default();
+        let mut nar = FaultyNar {
+            requests: vec![graph_request("req:q1", "graph:gallows", "example:hang", "agent:jessen")],
+            inputs: Vec::new(),
+            fail_epoch: None,
+            fail_input: None,
+        };
+        comp.step_tick(&mut world, Some(&mut ag), Some(&mut nar), &obs, 1, 100).unwrap();
+
+        // Release execution authority (and for B6Register re-assign so tick 2 tries to register a fresh epoch 2!).
+        comp.release_execution_authority("example:hang", Some("individual:jessen")).unwrap();
+        if matches!(fault, BarrierFault::B6Register) {
+            comp.assign_execution_authority("example:hang", Some("individual:jessen"), "graph:gallows").unwrap();
+            nar.requests = vec![graph_request("req:q2", "graph:gallows", "example:hang", "agent:jessen")];
+        } else if matches!(fault, BarrierFault::B6NarrativeRequest) {
+            nar.requests = vec![graph_request("req:q2", "graph:gallows", "example:hang", "agent:jessen")];
+        } else {
+            nar.requests.clear();
+        }
+        ag.script.insert(2, vec![of_type("op:ag_act2", "example:act", "individual:jessen", Some(e_ag))]);
+
+        // Checkpoint BEFORE faulted tick 2.
+        let saved_w = nexus::Checkpoint::export_checkpoint(&world).unwrap();
+        let saved_c = comp.checkpoint();
+
+        match fault {
+            BarrierFault::B2Collect => ag.fail_collect = Some(ErrorCode::ProviderUnavailable),
+            BarrierFault::B3Submit => world.fail_submit = Some(ErrorCode::ProviderUnavailable),
+            BarrierFault::B3Advance => world.fail_advance = Some(ErrorCode::ProviderUnavailable),
+            BarrierFault::B3Commit => ag.fail_commit = Some(ErrorCode::ProviderUnavailable),
+            BarrierFault::B4Observe => ag.fail_observe = Some(ErrorCode::ProviderUnavailable),
+            BarrierFault::B4Input => nar.fail_input = Some(ErrorCode::ProviderUnavailable),
+            BarrierFault::B5Epoch => nar.fail_epoch = Some(ErrorCode::ProviderUnavailable),
+            BarrierFault::B6Register => world.fail_register = Some(ErrorCode::ProviderUnavailable),
+            BarrierFault::B6NarrativeRequest => ag.fail_narrative_request = Some(ErrorCode::ProviderUnavailable),
+        }
+
+        let err = comp.step_tick(&mut world, Some(&mut ag), Some(&mut nar), &obs, 2, 100).unwrap_err();
+        assert_eq!(err.code, ErrorCode::ProviderUnavailable, "{fault:?}");
+
+        let pre_commit = matches!(fault, BarrierFault::B2Collect | BarrierFault::B3Submit | BarrierFault::B3Advance);
+        let expected_tx = if pre_commit { "aborted" } else { "committed" };
+        assert_eq!(recorded_decision(&comp, "sess:bf:tx:2").as_deref(), Some(expected_tx), "{fault:?}");
+        assert!(!world.committed.iter().any(|i| i.operation_id == "sess:bf:request:req:q1"), "{fault:?}: revoked epoch-1 intent NEVER commits");
+        if matches!(fault, BarrierFault::B6Register) {
+            assert!(!world.admitted.iter().any(|i| i.operation_id == "sess:bf:request:req:q2"), "B6Register fault must not submit unpartitioned intent");
+            assert!(nar.inputs.iter().all(|(_, _, p)| p.get("request_id") != Some(&"req:q2".into())), "B6Register fault must not fail req:q2 permanently");
+        }
+
+        // Clear fault and recover to tick 3.
+        ag.fail_collect = None;
+        world.fail_submit = None;
+        world.fail_advance = None;
+        ag.fail_commit = None;
+        ag.fail_observe = None;
+        nar.fail_input = None;
+        nar.fail_epoch = None;
+        world.fail_register = None;
+        ag.fail_narrative_request = None;
+
+        if pre_commit {
+            comp.step_tick(&mut world, Some(&mut ag), Some(&mut nar), &obs, 2, 100).unwrap();
+        }
+        nar.requests.clear();
+        comp.step_tick(&mut world, Some(&mut ag), Some(&mut nar), &obs, 3, 100).unwrap();
+
+        // Check GEN-05: revoked req:q1 NEVER committed, agency's op:ag_act2 committed ONCE (no duplicates!).
+        assert!(!world.committed.iter().any(|i| i.operation_id == "sess:bf:request:req:q1"), "{fault:?}: stale epoch never committed after recovery");
+        assert_eq!(world.committed.iter().filter(|i| i.operation_id == "op:ag_act2").count(), 1, "{fault:?}: no duplicate commit of op:ag_act2");
+
+        // Check GEN-04: restoring checkpoint taken before tick 2 and running cleanly to tick 3 (with same post-recovery
+        // inputs on non-B6 cases) commits the exact same authorized set with zero unauthorized/duplicate effects.
+        let mut world_r = FencedWorld::new("fenced:1", &["individual:jessen"], schemas);
+        nexus::Checkpoint::restore_checkpoint(&mut world_r, &saved_w).unwrap();
+        let mut comp_r = Composition::new("sess:bf", &slots, &[&world_r]).unwrap();
+        comp_r.restore(&saved_c).unwrap();
+        let mut ag_r = ScriptedFencedAgency::default();
+        ag_r.script.insert(2, vec![of_type("op:ag_act2", "example:act", "individual:jessen", Some(e_ag))]);
+        let mut nar_r = FaultyNar { requests: Vec::new(), inputs: Vec::new(), fail_epoch: None, fail_input: None };
+        if matches!(fault, BarrierFault::B6Register | BarrierFault::B6NarrativeRequest) {
+            nar_r.requests = vec![graph_request("req:q2", "graph:gallows", "example:hang", "agent:jessen")];
+        }
+        comp_r.step_tick(&mut world_r, Some(&mut ag_r), Some(&mut nar_r), &obs, 2, 100).unwrap();
+        nar_r.requests.clear();
+        comp_r.step_tick(&mut world_r, Some(&mut ag_r), Some(&mut nar_r), &obs, 3, 100).unwrap();
+        if !matches!(fault, BarrierFault::B6Register | BarrierFault::B6NarrativeRequest) {
+            assert_eq!(nexus::Checkpoint::state_hash(&world_r), nexus::Checkpoint::state_hash(&world), "{fault:?}: restored world hash equals recovered run");
+        } else {
+            assert!(!world_r.committed.iter().any(|i| i.operation_id == "sess:bf:request:req:q1"), "{fault:?}");
+            assert_eq!(world_r.committed.iter().filter(|i| i.operation_id == "op:ag_act2").count(), 1, "{fault:?}");
         }
     }
 }
