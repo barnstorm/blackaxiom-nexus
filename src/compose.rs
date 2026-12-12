@@ -593,9 +593,14 @@ impl Composition {
         self.narrative_scope.as_deref().map_or(false, |s| self.coordinator.is_scope_suspended(s))
     }
 
-    /// Registers who holds decision authority for one actor (AUTH-005). Refuses a second active controller.
+    /// Registers who holds decision authority for one actor (AUTH-005). Refuses a second active controller, including
+    /// across an actor's registered agent id and world entity.
     pub fn register_decision_controller(&mut self, actor_id: &str, controller: &str) -> Result<()> {
-        self.ownership.register(family::DECISIONS, Authority::Decision, controller, Some(actor_id))
+        let mut ownership = self.ownership.clone();
+        ownership.register(family::DECISIONS, Authority::Decision, controller, Some(actor_id))?;
+        Self::check_names_agree(&ownership, &self.identities)?;
+        self.ownership = ownership;
+        Ok(())
     }
 
     /// Registers the observer the agency reads the world through at B2 and is shown events by at B4 (NEXUS 8: "Use an
@@ -768,11 +773,32 @@ impl Composition {
     }
 
     /// Ends an assignment made by [`assign_execution_authority`](Self::assign_execution_authority) or declared by content,
-    /// returning its holder; `UnknownReference` where there is none. Requests naming the actor are put to its decision
-    /// authority again, and any world execution partition no longer covered by an assignment is queued for revocation
-    /// before the next tick commits (I-14).
+    /// returning its holder; `UnknownReference` where there is none. When `actor` is named, grants keyed by either its
+    /// agent id or its registered world entity (`register_identity`) are released together so no stale alias remains.
+    /// Requests naming the actor are put to its decision authority again, and any world execution partition no longer
+    /// covered by an assignment is queued for revocation before the next tick commits (I-14).
     pub fn release_execution_authority(&mut self, operation: &str, actor: Option<&str>) -> Result<Option<String>> {
-        let prev = self.ownership.revoke(operation, Authority::Execution, actor)?;
+        let prev = match actor {
+            None => self.ownership.revoke(operation, Authority::Execution, None)?,
+            Some(named) => {
+                let names: Vec<String> = self.names_of(named).1.into_iter().map(str::to_string).collect();
+                let mut revoked: Option<String> = None;
+                for name in &names {
+                    if let Ok(Some(holder)) = self.ownership.revoke(operation, Authority::Execution, Some(name)) {
+                        revoked = Some(holder);
+                    }
+                }
+                match revoked {
+                    Some(holder) => Some(holder),
+                    None => {
+                        return Err(NexusError::new(
+                            ErrorCode::UnknownReference,
+                            format!("no {} authority over {operation}[{named}] to revoke", Authority::Execution.as_str()),
+                        ));
+                    }
+                }
+            }
+        };
         self.prune_released_partitions();
         Ok(prev)
     }
@@ -811,12 +837,13 @@ impl Composition {
 
     /// Registers a disjoint execution-authority partition for `(scope, operation)` at `world` through
     /// `core:register_decision_provider {scope, provider, operations: [operation]}` (ED-A020; NEXUS §7, §9, §14).
-    /// Returns the granted (or idempotently returned) fencing epoch when the world confirms it; `None` when the world
-    /// declines or does not support partitioned leases (Rule 1).
-    fn register_partition<W: Provider + ?Sized>(&mut self, world: &mut W, scope: &str, operation: &str, tick: Tick, tag: &str) -> Option<u64> {
+    /// Returns `Ok(Some(epoch))` when the world confirms the lease, `Ok(None)` on an expected domain refusal or
+    /// unsupported schema (so the world's fence governs submission, Rule 1), and `Err(e)` on a transient provider
+    /// failure so B6 does not submit an unpartitioned intent or mark the request permanently failed.
+    fn register_partition<W: Provider + ?Sized>(&mut self, world: &mut W, scope: &str, operation: &str, tick: Tick, tag: &str) -> Result<Option<u64>> {
         let narrative_issuer = format!("{}:narrative", self.coordinator.session_id);
         let intent = Intent {
-            operation_id: format!("{}:partition:{tag}:{scope}:{operation}:{tick}", self.coordinator.session_id),
+            operation_id: format!("{}:partition:{tag}:{scope}:{operation}:{tick}:{}", self.coordinator.session_id, self.tx_counter),
             issuer_id: narrative_issuer.clone(),
             actor_ref: None,
             action_type: REGISTER_DECISION_PROVIDER_ACTION.into(),
@@ -830,13 +857,37 @@ impl Composition {
                 ("operations", Value::List(vec![operation.into()])),
             ]),
         };
+        let is_domain_refusal = |code: ErrorCode| {
+            matches!(
+                code,
+                ErrorCode::DuplicateConflict
+                    | ErrorCode::NotAuthorised
+                    | ErrorCode::UnknownReference
+                    | ErrorCode::Unsupported
+                    | ErrorCode::MissingCapability
+                    | ErrorCode::InvalidSchema
+            )
+        };
         match world.submit(&intent) {
             Ok(r) => {
-                let epoch = lease_epoch(&r)?;
-                self.execution_partitions.insert((scope.to_string(), operation.to_string()), epoch);
-                Some(epoch)
+                if let Some(epoch) = lease_epoch(&r) {
+                    self.execution_partitions.insert((scope.to_string(), operation.to_string()), epoch);
+                    Ok(Some(epoch))
+                } else if r.code.is_some_and(is_domain_refusal) || r.status == Status::Completed {
+                    Ok(None)
+                } else {
+                    Err(NexusError::new(
+                        r.code.unwrap_or(ErrorCode::Internal),
+                        if r.message.is_empty() {
+                            format!("registering execution partition {scope}#{operation} returned status {}", r.status.as_str())
+                        } else {
+                            r.message
+                        },
+                    ))
+                }
             }
-            Err(_) => None,
+            Err(e) if is_domain_refusal(e.code) => Ok(None),
+            Err(e) => Err(e),
         }
     }
 
@@ -967,6 +1018,13 @@ impl Composition {
         let mut identities = self.identities.clone();
         identities.insert(entity.to_string(), actor_id.to_string());
         Self::check_names_agree(&self.ownership, &identities)?;
+        if actor_id != entity {
+            let stale: Vec<(String, String)> = self.execution_partitions.keys().filter(|(a, _)| a == actor_id).cloned().collect();
+            for key in stale {
+                self.execution_partitions.remove(&key);
+                self.partition_revocations.insert(key);
+            }
+        }
         self.set_identities(identities);
         Ok(())
     }
@@ -2992,13 +3050,16 @@ impl Composition {
                     continue;
                 }
             }
+            // NEXUS §13, ED-A020: resolve the actor to its registered world entity so the world's decision-lease
+            // fence, entity denials/restrictions, and emitted events all see the world entity consistently with the
+            // registered execution partition.
+            let world_actor = actor.as_deref().map(|a| self.world_entity_of(a).to_string());
             let execution_epoch = if class == InterventionClass::DirectExecution {
-                if let Some(a) = actor.as_deref() {
-                    let world_actor = self.world_entity_of(a).to_string();
-                    if let Some(&epoch) = self.execution_partitions.get(&(world_actor.clone(), r.action_type.clone())) {
+                if let Some(wa) = world_actor.as_deref() {
+                    if let Some(&epoch) = self.execution_partitions.get(&(wa.to_string(), r.action_type.clone())) {
                         Some(epoch)
                     } else if !observed && registered.iter().any(|s| s == REGISTER_DECISION_PROVIDER_ACTION) {
-                        self.register_partition(world, &world_actor, &r.action_type, target_tick, "grant")
+                        self.register_partition(world, wa, &r.action_type, target_tick, "grant")?
                     } else {
                         None
                     }
@@ -3011,7 +3072,7 @@ impl Composition {
             let intent = Intent {
                 operation_id: operation_id.clone(),
                 issuer_id: format!("{}:narrative", self.coordinator.session_id),
-                actor_ref: actor.clone(),
+                actor_ref: world_actor,
                 action_type: r.action_type.clone(),
                 schema_version: 1,
                 // The world's next tick, in its own unit (NEXUS 11: the next permitted boundary).

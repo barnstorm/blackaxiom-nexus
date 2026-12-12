@@ -4382,3 +4382,151 @@ fn nexus14_ed_a020_any_actor_partition_pre_request_restore_and_recorded_replay()
     assert_eq!(comp_bad.restore(&bad_ck).unwrap_err().code, ErrorCode::InvalidSchema);
     assert_eq!(comp_bad.checkpoint(), before_bad, "a malformed partition checkpoint restores nothing");
 }
+
+#[test]
+fn nx01_t2_om04_t1_b6_translates_actor_ref_to_world_entity_across_every_actor_name_rival_lease_and_midflight_release() {
+    // NX-01.T2: "An unauthorized or rejected intent does not mutate the world. The caller receives a defined outcome."
+    // OM-04.T1: "A committed outcome of one development changes the eligibility or resolution of another through shared
+    // state." NEXUS §9: "Validate an execution epoch at the actual commit boundary, not only at dispatch."
+    // NEXUS §13: "Preserve entity identity." NEXUS §14: "Direct execution requires assigned authority and an executor."
+    // ED-A020, I-14, GEN-04, GEN-05.
+    let slots = Slots { clock: "host:clock".into(), world: Some("fenced:1".into()), agency: Some("agency:1".into()), narrative: Some("narrative:1".into()), ..Slots::default() };
+    let obs = Observer::unrestricted("coord");
+    let schemas = &["example:hang", "example:act"];
+    let delivered_status = |report: &TickReport, request_id: &str| {
+        report
+            .routed_requests
+            .iter()
+            .find(|r| r.get("request_id").and_then(Value::as_str) == Some(request_id))
+            .and_then(|r| r.get("status").cloned())
+            .unwrap_or(Value::Null)
+    };
+
+    // 1. Every way a request names the actor (registered agent id, registered world entity, unregistered leased name)
+    //    and every way an assignment can be keyed (by entity, by agent id, or any-actor None):
+    //    - submits `actor_ref == Some(expected_world_actor)` and commits event with `actor_id == Some(expected_world_actor)`;
+    //    - checkpoint before + restore after matches the uninterrupted run (GEN-04);
+    //    - recorded run replays with zero divergence and identical final world hash (NEXUS 19).
+    let commit_cases: [(&str, Option<&str>, &str, &str); 5] = [
+        ("agent-id-assigned-entity", Some("individual:jessen"), "agent:jessen", "individual:jessen"),
+        ("agent-id-assigned-agent", Some("agent:jessen"), "agent:jessen", "individual:jessen"),
+        ("agent-id-assigned-any", None, "agent:jessen", "individual:jessen"),
+        ("world-entity-assigned-agent", Some("agent:jessen"), "individual:jessen", "individual:jessen"),
+        ("unregistered-name", Some("stranger:1"), "stranger:1", "stranger:1"),
+    ];
+    for (label, assign_actor, request_actor, expected_world_actor) in commit_cases {
+        let mut world = FencedWorld::new("fenced:1", &["individual:jessen", "stranger:1"], schemas);
+        world.register_actor_lease("individual:jessen", "agency:1");
+        world.register_actor_lease("stranger:1", "agency:1");
+        let mut comp = Composition::new("sess:trans", &slots, &[&world]).unwrap();
+        comp.register_decision_controller("agent:jessen", "agency:1").unwrap();
+        comp.register_identity("agent:jessen", "individual:jessen").unwrap();
+        comp.assign_execution_authority("example:hang", assign_actor, "graph:gallows").unwrap();
+
+        let saved_world = nexus::Checkpoint::export_checkpoint(&world).unwrap();
+        let saved_comp = comp.checkpoint();
+        let mut replay_world = world.clone();
+        let mut record = comp.begin_run(&world, BTreeMap::new(), Value::Null).unwrap();
+
+        let mut ag = ScriptedFencedAgency::default();
+        let mut nar = AskingNarrative { requests: vec![graph_request("req:1", "graph:gallows", "example:hang", request_actor)], inputs: Vec::new() };
+        let r1 = comp.step_tick_recorded(None, &mut world, Some(&mut ag), Some(&mut nar), &obs, 1, 100, &mut record).unwrap();
+        assert_eq!(routing(&r1, "req:1"), "queued".into(), "{label}");
+        let queued = world.admitted.iter().find(|i| i.operation_id == "sess:trans:request:req:1").unwrap();
+        assert_eq!(queued.actor_ref.as_deref(), Some(expected_world_actor), "{label}: submitted Intent actor_ref must be world entity");
+        assert_eq!(queued.execution_epoch, Some(1), "{label}: partition epoch attached");
+
+        nar.requests.clear();
+        let r2 = comp.step_tick_recorded(None, &mut world, Some(&mut ag), Some(&mut nar), &obs, 2, 100, &mut record).unwrap();
+        assert_eq!(delivered_status(&r2, "req:1"), "completed".into(), "{label}");
+        let committed_ev = world.events.iter().find(|e| e.event_type == "example:hang").expect("committed event");
+        assert_eq!(committed_ev.actor_id.as_deref(), Some(expected_world_actor), "{label}: committed event actor_id must be world entity");
+
+        // Restored run equals uninterrupted run (GEN-04).
+        let mut world_r = FencedWorld::new("fenced:1", &["individual:jessen", "stranger:1"], schemas);
+        nexus::Checkpoint::restore_checkpoint(&mut world_r, &saved_world).unwrap();
+        let mut comp_r = Composition::new("sess:trans", &slots, &[&world_r]).unwrap();
+        comp_r.restore(&saved_comp).unwrap();
+        let mut ag_r = ScriptedFencedAgency::default();
+        let mut nar_r = AskingNarrative { requests: vec![graph_request("req:1", "graph:gallows", "example:hang", request_actor)], inputs: Vec::new() };
+        comp_r.step_tick(&mut world_r, Some(&mut ag_r), Some(&mut nar_r), &obs, 1, 100).unwrap();
+        nar_r.requests.clear();
+        comp_r.step_tick(&mut world_r, Some(&mut ag_r), Some(&mut nar_r), &obs, 2, 100).unwrap();
+        assert_eq!(nexus::Checkpoint::state_hash(&world_r), nexus::Checkpoint::state_hash(&world), "{label}: restored world hash matches uninterrupted");
+
+        // Replay of recorded run matches live run (NEXUS 19).
+        let replayed = Composition::replay_with(&record, &slots, &mut replay_world, nexus::record::ReplayParts::default(), &BTreeMap::new(), &Value::Null).unwrap();
+        assert!(replayed.is_ok(), "{label}: replay must succeed: {replayed:?}");
+        assert_eq!(nexus::Checkpoint::state_hash(&replay_world), nexus::Checkpoint::state_hash(&world), "{label}: replayed world hash matches live");
+    }
+
+    // 2. Rival active partition on `individual:jessen#example:hang` fences a direct-execution request naming
+    //    `agent:jessen` (ED-A020, AUTH-005): nothing admitted or committed.
+    for (label, request_actor, assign_actor) in [
+        ("rival-agent-id-entity-assign", "agent:jessen", Some("individual:jessen")),
+        ("rival-agent-id-any-assign", "agent:jessen", None),
+        ("rival-entity-name", "individual:jessen", Some("individual:jessen")),
+    ] {
+        let mut world = FencedWorld::new("fenced:1", &["individual:jessen"], schemas);
+        world.register_actor_lease("individual:jessen", "agency:1");
+        world.decision_leases.grant_scoped("individual:jessen", "example:hang", "rival:executor").unwrap();
+        let mut comp = Composition::new("sess:rival_id", &slots, &[&world]).unwrap();
+        comp.register_decision_controller("agent:jessen", "agency:1").unwrap();
+        comp.register_identity("agent:jessen", "individual:jessen").unwrap();
+        comp.assign_execution_authority("example:hang", assign_actor, "graph:gallows").unwrap();
+        let mut ag = ScriptedFencedAgency::default();
+        let mut nar = AskingNarrative { requests: vec![graph_request("req:rival", "graph:gallows", "example:hang", request_actor)], inputs: Vec::new() };
+        let r1 = comp.step_tick(&mut world, Some(&mut ag), Some(&mut nar), &obs, 1, 100).unwrap();
+        assert_eq!(routing(&r1, "req:rival"), "rejected".into(), "{label}: rival partition must fence request naming {request_actor}");
+        assert!(world.admitted.is_empty(), "{label}: rival-fenced intent must not be admitted");
+        nar.requests.clear();
+        comp.step_tick(&mut world, Some(&mut ag), Some(&mut nar), &obs, 2, 100).unwrap();
+        assert!(world.committed.is_empty(), "{label}: rival-fenced intent must commit nothing");
+    }
+
+    // 3. Mid-flight release after tick 1 queued a direct-execution intent naming `agent:jessen` revokes
+    //    `individual:jessen#example:hang` before tick 2 commits and refuses the queued intent `NOT_AUTHORISED`
+    //    (I-14, NEXUS §9, GEN-05), whether assigned & released by entity, by agent id, or any-actor `None`.
+    for (label, assign_actor, release_actor, request_actor) in [
+        ("release-entity-queued-agent", Some("individual:jessen"), Some("individual:jessen"), "agent:jessen"),
+        ("release-agent-queued-agent", Some("individual:jessen"), Some("agent:jessen"), "agent:jessen"),
+        ("release-any-queued-agent", None, None, "agent:jessen"),
+        ("release-unregistered", Some("stranger:1"), Some("stranger:1"), "stranger:1"),
+    ] {
+        let mut world = FencedWorld::new("fenced:1", &["individual:jessen", "stranger:1"], schemas);
+        world.register_actor_lease("individual:jessen", "agency:1");
+        world.register_actor_lease("stranger:1", "agency:1");
+        let mut comp = Composition::new("sess:midrel", &slots, &[&world]).unwrap();
+        comp.register_decision_controller("agent:jessen", "agency:1").unwrap();
+        comp.register_identity("agent:jessen", "individual:jessen").unwrap();
+        comp.assign_execution_authority("example:hang", assign_actor, "graph:gallows").unwrap();
+
+        let mut ag = ScriptedFencedAgency::default();
+        let mut nar = AskingNarrative { requests: vec![graph_request("req:mid", "graph:gallows", "example:hang", request_actor)], inputs: Vec::new() };
+        let r1 = comp.step_tick(&mut world, Some(&mut ag), Some(&mut nar), &obs, 1, 100).unwrap();
+        assert_eq!(routing(&r1, "req:mid"), "queued".into(), "{label}");
+
+        // Release mid-flight before tick 2 commits!
+        let prev = comp.release_execution_authority("example:hang", release_actor).unwrap();
+        assert_eq!(prev.as_deref(), Some("graph:gallows"), "{label}: release returns prior holder");
+
+        nar.requests.clear();
+        let r2 = comp.step_tick(&mut world, Some(&mut ag), Some(&mut nar), &obs, 2, 100).unwrap();
+        assert!(world.committed.is_empty(), "{label}: released partition's queued intent must NOT commit (I-14)");
+        assert_eq!(delivered_status(&r2, "req:mid"), "rejected".into(), "{label}: commit-boundary fence must reject revoked epoch");
+        let rec = world.status("sess:midrel:request:req:mid").unwrap();
+        assert_eq!(rec.code, Some(ErrorCode::NotAuthorised), "{label}: refusal code is NOT_AUTHORISED");
+    }
+
+    // 4. An unregistered name unknown to the world fails registration cleanly (UnknownReference -> no partition cached)
+    //    and reaches the world with its own name (no spurious identity corruption).
+    let mut world = FencedWorld::new("fenced:1", &["individual:jessen"], schemas);
+    let mut comp = Composition::new("sess:unk", &slots, &[&world]).unwrap();
+    comp.assign_execution_authority("example:hang", Some("ghost:1"), "graph:gallows").unwrap();
+    let mut ag = ScriptedFencedAgency::default();
+    let mut nar = AskingNarrative { requests: vec![graph_request("req:ghost", "graph:gallows", "example:hang", "ghost:1")], inputs: Vec::new() };
+    let r1 = comp.step_tick(&mut world, Some(&mut ag), Some(&mut nar), &obs, 1, 100).unwrap();
+    assert_eq!(routing(&r1, "req:ghost"), "queued".into());
+    let q = world.admitted.iter().find(|i| i.operation_id == "sess:unk:request:req:ghost").unwrap();
+    assert_eq!((q.actor_ref.as_deref(), q.execution_epoch), (Some("ghost:1"), None));
+}
