@@ -7737,4 +7737,346 @@ fn nx01_t2_agency_executors_excluded_from_direct_execution_and_legacy_checkpoint
     }
 }
 
+#[test]
+fn nx03_t3_register_identity_prunes_displaced_partitions_across_actor_names() {
+    // NX-03.T3: "An incompatible or incomplete checkpoint is rejected without a partial session restore. A stale
+    // execution lease cannot commit an outcome."
+    // NEXUS §9: "Validate an execution epoch at the actual commit boundary, not only at dispatch."
+    // NEXUS §13: "Preserve entity identity."
+    // NEXUS §7, §14, §18, §19; AUTH-005, AUTH-006, ED-A020, I-14, GEN-04, GEN-05.
+    //
+    // `Composition::register_identity(actor_id, entity)` links an actor's two names; after updating the identity map,
+    // it must run `prune_released_partitions()` so BOTH non-world-entity `actor_id`-keyed partitions AND any
+    // entity-keyed partition displaced by a pre-existing authority grant on `actor_id` (explicit operation assignment
+    // via host or content `declare_operations`, whether to another graph `"graph:b"` or an agency executor
+    // `"agency:1"` / `"executor:default"`) are immediately moved out of `execution_partitions` into
+    // `partition_revocations` before the next tick commits (I-14).
+    let slots = Slots {
+        clock: "host:clock".into(),
+        world: Some("fenced:1".into()),
+        agency: Some("agency:1".into()),
+        narrative: Some("narrative:1".into()),
+        ..Slots::default()
+    };
+    let obs = Observer::unrestricted("coord");
+    let schemas = &["example:act", "example:other"];
+    let make_handoff = |actor: &str, op: &str, from: &str, to: &str, revoked: u64, granted: u64| HandoffRequest {
+        actor_id: actor.into(),
+        operation_id: op.into(),
+        from_executor: from.into(),
+        to_executor: to.into(),
+        revoked_epoch: revoked,
+        granted_epoch: granted,
+        checkpoint_version: 1,
+        checkpoint: Value::map([]),
+        resource_claims: Vec::new(),
+    };
+    let make_agency_intent = |op_id: &str, action: &str, actor: &str, tick: Tick| Intent {
+        operation_id: op_id.into(),
+        issuer_id: "agency:1".into(),
+        actor_ref: Some(actor.into()),
+        action_type: action.into(),
+        schema_version: 1,
+        effective_tick: Some(tick),
+        expected_revisions: BTreeMap::new(),
+        execution_epoch: Some(1),
+        parameters: Value::map([("by", actor.into())]),
+    };
+    let delivered_status = |report: &TickReport, request_id: &str| {
+        report
+            .routed_requests
+            .iter()
+            .find(|r| r.get("request_id").and_then(Value::as_str) == Some(request_id))
+            .and_then(|r| r.get("status").cloned())
+            .unwrap_or(Value::Null)
+    };
+    let has_partition = |cp: &Value, actor: &str, op: &str| {
+        cp.get("payload")
+            .and_then(|p| p.get("execution_partitions"))
+            .and_then(Value::as_list)
+            .is_some_and(|l| {
+                l.iter()
+                    .any(|e| e.get("actor").and_then(Value::as_str) == Some(actor) && e.get("operation").and_then(Value::as_str) == Some(op))
+            })
+    };
+    let has_revocation = |cp: &Value, actor: &str, op: &str| {
+        cp.get("payload")
+            .and_then(|p| p.get("partition_revocations"))
+            .and_then(Value::as_list)
+            .is_some_and(|l| {
+                l.iter()
+                    .any(|e| e.get("actor").and_then(Value::as_str) == Some(actor) && e.get("operation").and_then(Value::as_str) == Some(op))
+            })
+    };
+
+    // (a) Before `register_identity("agent:jessen", "individual:jessen")`, hand `"individual:jessen"` to `"graph:a"`
+    //     (`hand_off`), step tick 1 so `"graph:a"` registers world partition `("individual:jessen", "example:act")`
+    //     epoch 1 and queues a second epoch-1 intent (`req:ga_stale`); then assign `example:act` on
+    //     `Some("agent:jessen")` to `"graph:b"` (host API AND content `declare_operations`), `"agency:1"`, or
+    //     `"executor:default"`, and call `register_identity("agent:jessen", "individual:jessen")`.
+    //     Also exercises GEN-04 checkpoint/restore right after `register_identity` and NEXUS §19 `replay_with`!
+    enum Displacer {
+        GraphBHost,
+        GraphBContent,
+        AgencyScope,
+        AgencyExecutor,
+    }
+    for (label, displacer) in [
+        ("graph-b-host", Displacer::GraphBHost),
+        ("graph-b-content", Displacer::GraphBContent),
+        ("agency-scope", Displacer::AgencyScope),
+        ("agency-executor", Displacer::AgencyExecutor),
+    ] {
+        let mut world = FencedWorld::new("fenced:1", &["individual:jessen"], schemas);
+        world.register_actor_lease("individual:jessen", "agency:1");
+        let mut comp = Composition::new("sess:id_prune", &slots, &[&world]).unwrap();
+        comp.register_decision_controller("agent:jessen", "agency:1").unwrap();
+        let mut ho = HandoffAgency { leases: LeaseManager::new(), checkpoints: Vec::new(), supports: 1 };
+        ho.leases.grant("individual:jessen", "executor:default").unwrap();
+
+        let mut replay_world = world.clone();
+        let mut record = comp.begin_run(&world, BTreeMap::new(), Value::Null).unwrap();
+
+        // Hand `"individual:jessen"` to `"graph:a"` (epoch 1 -> 2; learns `"executor:default"` in `agency_executors`).
+        comp.hand_off_recorded(&mut ho, make_handoff("individual:jessen", "ho:ent_ga", "executor:default", "graph:a", 1, 2), &mut record)
+            .unwrap();
+
+        // Tick 1: `"graph:a"` registers world partition `("individual:jessen", "example:act")` epoch 1 and queues
+        // `req:ga_stale` at epoch 1 for tick 2.
+        let mut ag = ScriptedFencedAgency::default();
+        ag.decision_auth.insert("agent:jessen".into(), ("agency:1".into(), 1));
+        ag.narrative_answers.insert("req:ag_mot".into(), InterventionDecision::Accept);
+        let mut nar = AskingNarrative {
+            requests: vec![graph_request("req:ga_stale", "graph:a", "example:act", "individual:jessen")],
+            inputs: Vec::new(),
+        };
+        let r1 = comp.step_tick_recorded(None, &mut world, Some(&mut ag), Some(&mut nar), &obs, 1, 100, &mut record).unwrap();
+        assert_eq!(routing(&r1, "req:ga_stale"), "queued".into(), "{label}");
+        assert_eq!(world.decision_leases.current_scoped("individual:jessen", "example:act").map(|l| (l.active, l.epoch)), Some((true, 1)), "{label}");
+        assert!(has_partition(&comp.checkpoint(), "individual:jessen", "example:act"), "{label}");
+
+        // Assign `example:act` on `Some("agent:jessen")` BEFORE `register_identity`.
+        match displacer {
+            Displacer::GraphBHost => comp.assign_execution_authority("example:act", Some("agent:jessen"), "graph:b").unwrap(),
+            Displacer::GraphBContent => {
+                let mut v = nexus::Vocabulary::new();
+                v.define(nexus::Symbol::new(nexus::SymbolKind::Action, "example:act", "example:world", "1", Value::map([])).unwrap()).unwrap();
+                v.define(
+                    nexus::Symbol::new(
+                        nexus::SymbolKind::AuthorityScope,
+                        "scope:gb",
+                        "example:nar",
+                        "1",
+                        Value::map([
+                            ("authority", "execution".into()),
+                            ("holder", "graph:b".into()),
+                            ("operations", Value::List(vec!["example:act".into()])),
+                            ("actors", Value::List(vec!["agent:jessen".into()])),
+                        ]),
+                    )
+                    .unwrap(),
+                )
+                .unwrap();
+                comp.declare_operations(&v).unwrap();
+            }
+            Displacer::AgencyScope => comp.assign_execution_authority("example:act", Some("agent:jessen"), "agency:1").unwrap(),
+            Displacer::AgencyExecutor => comp.assign_execution_authority("example:act", Some("agent:jessen"), "executor:default").unwrap(),
+        }
+        // Names are not linked yet: `"graph:a"`'s partition still stands until `register_identity`.
+        assert!(has_partition(&comp.checkpoint(), "individual:jessen", "example:act"), "{label}: before register_identity");
+        assert!(!has_revocation(&comp.checkpoint(), "individual:jessen", "example:act"), "{label}: before register_identity");
+
+        // Link `"agent:jessen"` <-> `"individual:jessen"`: displaced entity partition MUST be queued for revocation IMMEDIATELY!
+        comp.register_identity("agent:jessen", "individual:jessen").unwrap();
+        let cp_after_id = comp.checkpoint();
+        assert!(
+            !has_partition(&cp_after_id, "individual:jessen", "example:act"),
+            "{label}: register_identity must remove displaced entity partition from execution_partitions immediately"
+        );
+        assert!(
+            has_revocation(&cp_after_id, "individual:jessen", "example:act"),
+            "{label}: register_identity must queue displaced entity partition into partition_revocations immediately"
+        );
+
+        // Save mid-run coordinated checkpoint RIGHT AFTER `register_identity` (before tick 2)!
+        let saved_w_mid = nexus::Checkpoint::export_checkpoint(&world).unwrap();
+        let saved_c_mid = cp_after_id.clone();
+
+        // Tick 2: B3 revokes epoch 1 -> `req:ga_stale` is rejected `NOT_AUTHORISED` (zero unauthorized commit, I-14)!
+        let is_graph_b = matches!(displacer, Displacer::GraphBHost | Displacer::GraphBContent);
+        ag.asked.clear();
+        ag.script.insert(2, vec![make_agency_intent("op:b2_t2", "example:act", "individual:jessen", 2)]);
+        nar.requests = if is_graph_b {
+            vec![graph_request("req:gb_exec", "graph:b", "example:act", "agent:jessen")]
+        } else {
+            let g_name = if matches!(displacer, Displacer::AgencyScope) { "agency:1" } else { "executor:default" };
+            vec![graph_request("req:ag_mot", g_name, "example:act", "agent:jessen")]
+        };
+        let r2 = comp.step_tick_recorded(None, &mut world, Some(&mut ag), Some(&mut nar), &obs, 2, 100, &mut record).unwrap();
+        assert_eq!(delivered_status(&r2, "req:ga_stale"), "rejected".into(), "{label}: graph:a stale epoch-1 intent must be rejected NOT_AUTHORISED (I-14)");
+        assert!(
+            !world.committed.iter().any(|i| i.operation_id == "sess:id_prune:request:req:ga_stale"),
+            "{label}: zero unauthorized commit from graph:a"
+        );
+
+        if is_graph_b {
+            // B3 fenced agency B2 `example:act`; B6 registered FRESH epoch 2 for `"graph:b"` and attached `Some(2)` (NOT `None`!).
+            assert!(!world.admitted.iter().any(|i| i.operation_id == "op:b2_t2"), "{label}: agency B2 fenced under graph:b");
+            assert!(ag.asked.is_empty(), "{label}: graph:b executes directly");
+            assert_eq!(routing(&r2, "req:gb_exec"), "queued".into(), "{label}");
+            assert_eq!(
+                world.decision_leases.current_scoped("individual:jessen", "example:act").map(|l| (l.active, l.epoch)),
+                Some((true, 2)),
+                "{label}: graph:b must register fresh epoch 2 partition (not keep stale epoch 1)"
+            );
+            let adm_gb = world.admitted.iter().find(|i| i.operation_id == "sess:id_prune:request:req:gb_exec").expect("admitted gb");
+            assert_eq!(adm_gb.execution_epoch, Some(2), "{label}: graph:b intent carries fresh epoch 2, not None");
+            assert_eq!(adm_gb.actor_ref.as_deref(), Some("individual:jessen"), "{label}");
+        } else {
+            // Agency carve-out: world partition revoked (active: false, epoch: 1), agency B2 commits once without lockout,
+            // and narrative request routes as RequestMotivation under `agency:1`'s lease with ZERO narrative partition!
+            assert_eq!(
+                world.decision_leases.current_scoped("individual:jessen", "example:act").map(|l| (l.active, l.epoch)),
+                Some((false, 1)),
+                "{label}: partition revoked and not revived"
+            );
+            assert_eq!(world.committed.iter().filter(|i| i.operation_id == "op:b2_t2").count(), 1, "{label}: agency B2 commits once without lockout");
+            assert_eq!(ag.asked, vec!["req:ag_mot"], "{label}: agency-carve-out request routed as RequestMotivation");
+            assert_eq!(routing(&r2, "req:ag_mot"), "queued".into(), "{label}");
+            let adm_mot = world.admitted.iter().find(|i| i.operation_id == "sess:id_prune:request:req:ag_mot").expect("admitted mot");
+            assert_eq!(adm_mot.issuer_id, "agency:1", "{label}");
+            assert_eq!(adm_mot.execution_epoch, Some(1), "{label}");
+        }
+
+        // Tick 3: tick-2 queued intent (`req:gb_exec` or `req:ag_mot`) commits ONCE!
+        ag.script.clear();
+        nar.requests.clear();
+        let r3 = comp.step_tick_recorded(None, &mut world, Some(&mut ag), Some(&mut nar), &obs, 3, 100, &mut record).unwrap();
+        let expected_req = if is_graph_b { "req:gb_exec" } else { "req:ag_mot" };
+        assert_eq!(delivered_status(&r3, expected_req), "completed".into(), "{label}: tick-2 intent commits once on tick 3");
+        assert_eq!(
+            world.committed.iter().filter(|i| i.operation_id == format!("sess:id_prune:request:{expected_req}")).count(),
+            1,
+            "{label}"
+        );
+
+        // GEN-04: restore mid-run checkpoint (saved right after `register_identity`) and run ticks 2..=3 -> bit-for-bit parity!
+        let mut world_r = FencedWorld::new("fenced:1", &["individual:jessen"], schemas);
+        nexus::Checkpoint::restore_checkpoint(&mut world_r, &saved_w_mid).unwrap();
+        let mut comp_r = Composition::new("sess:id_prune", &slots, &[&world_r]).unwrap();
+        comp_r.restore(&saved_c_mid).unwrap();
+        assert_eq!(comp_r.checkpoint().get("state_hash"), saved_c_mid.get("state_hash"), "{label}: restored checkpoint matches saved");
+        let mut ag_r = ScriptedFencedAgency::default();
+        ag_r.decision_auth.insert("agent:jessen".into(), ("agency:1".into(), 1));
+        ag_r.narrative_answers.insert("req:ag_mot".into(), InterventionDecision::Accept);
+        ag_r.script.insert(2, vec![make_agency_intent("op:b2_t2", "example:act", "individual:jessen", 2)]);
+        let mut nar_r = AskingNarrative {
+            requests: if is_graph_b {
+                vec![graph_request("req:gb_exec", "graph:b", "example:act", "agent:jessen")]
+            } else {
+                let g_name = if matches!(displacer, Displacer::AgencyScope) { "agency:1" } else { "executor:default" };
+                vec![graph_request("req:ag_mot", g_name, "example:act", "agent:jessen")]
+            },
+            inputs: Vec::new(),
+        };
+        let r2_r = comp_r.step_tick(&mut world_r, Some(&mut ag_r), Some(&mut nar_r), &obs, 2, 100).unwrap();
+        assert_eq!(r2_r.routed_requests, r2.routed_requests, "{label}: restored tick 2 matches");
+        ag_r.script.clear();
+        nar_r.requests.clear();
+        let r3_r = comp_r.step_tick(&mut world_r, Some(&mut ag_r), Some(&mut nar_r), &obs, 3, 100).unwrap();
+        assert_eq!(r3_r.routed_requests, r3.routed_requests, "{label}: restored tick 3 matches");
+        assert_eq!(nexus::Checkpoint::state_hash(&world_r), nexus::Checkpoint::state_hash(&world), "{label}: GEN-04 world hash == uninterrupted");
+        assert_eq!(comp_r.checkpoint().get("state_hash"), comp.checkpoint().get("state_hash"), "{label}: GEN-04 coordinator hash == uninterrupted");
+
+        // NEXUS §19: `Composition::replay_with` (zero live dispatch) matches bit-for-bit!
+        let replayed = Composition::replay_with(&record, &slots, &mut replay_world, nexus::record::ReplayParts::default(), &BTreeMap::new(), &Value::Null).unwrap();
+        assert!(replayed.is_ok(), "{label}: NEXUS §19 replay_with must succeed: {replayed:?}");
+        assert_eq!(nexus::Checkpoint::state_hash(&replay_world), nexus::Checkpoint::state_hash(&world), "{label}: NEXUS §19 replay world hash == live");
+    }
+
+    // (b) Sibling cases of `register_identity` + checkpoint restore of bare `actor_id` / displaced partitions:
+    //     1. Both names hold active partitions before linking: `("agent:jessen", "example:other")` (non-world-entity alias)
+    //        AND `("individual:jessen", "example:act")` (displaced by `agent:jessen` -> `"graph:b"`) are BOTH pruned,
+    //        while an explicit entity-keyed `("individual:jessen", "example:other")` held by `"graph:c"` survives.
+    //     2. Idempotent repeat `register_identity` keeps valid entity-keyed partitions untouched.
+    //     3. Conflicting same-family assignment (`DuplicateConflict`) leaves partitions and identities untouched.
+    //     4. Restoring a legacy/pre-fix checkpoint whose `execution_partitions` still holds a bare `actor_id` partition
+    //        or a displaced entity partition moves both into `partition_revocations` on restore.
+    {
+        let mut world = FencedWorld::new("fenced:1", &["individual:jessen", "agent:jessen"], schemas);
+        world.register_actor_lease("individual:jessen", "agency:1");
+        world.register_actor_lease("agent:jessen", "agency:1");
+        let mut comp = Composition::new("sess:id_sib", &slots, &[&world]).unwrap();
+        let mut ho = HandoffAgency { leases: LeaseManager::new(), checkpoints: Vec::new(), supports: 1 };
+        ho.leases.grant("individual:jessen", "executor:default").unwrap();
+        comp.hand_off(&mut ho, make_handoff("individual:jessen", "ho:sib", "executor:default", "graph:a", 1, 2)).unwrap();
+        comp.assign_execution_authority("example:other", Some("agent:jessen"), "graph:c").unwrap();
+        comp.assign_execution_authority("example:other", Some("individual:jessen"), "graph:c").unwrap();
+
+        let mut ag = ScriptedFencedAgency::default();
+        let mut nar = AskingNarrative {
+            requests: vec![
+                graph_request("req:s_ent_act", "graph:a", "example:act", "individual:jessen"),
+                graph_request("req:s_ag_oth", "graph:c", "example:other", "agent:jessen"),
+                graph_request("req:s_ent_oth", "graph:c", "example:other", "individual:jessen"),
+            ],
+            inputs: Vec::new(),
+        };
+        comp.step_tick(&mut world, Some(&mut ag), Some(&mut nar), &obs, 1, 100).unwrap();
+        assert!(has_partition(&comp.checkpoint(), "individual:jessen", "example:act"));
+        assert!(has_partition(&comp.checkpoint(), "agent:jessen", "example:other"));
+        assert!(has_partition(&comp.checkpoint(), "individual:jessen", "example:other"));
+
+        // Add conflicting `example:act` on `agent:jessen` -> `"graph:b"` (displaces `individual:jessen`'s whole-actor `"graph:a"`).
+        comp.assign_execution_authority("example:act", Some("agent:jessen"), "graph:b").unwrap();
+
+        // Snapshot a synthetic pre-fix checkpoint BEFORE linking (with identities injected) to test restore pruning too.
+        let mut stale_cp = comp.checkpoint();
+        if let Value::Map(ref mut top) = stale_cp {
+            if let Some(Value::Map(ref mut payload)) = top.get_mut("payload") {
+                payload.insert("identities".into(), Value::map([("individual:jessen", "agent:jessen".into())]));
+            }
+            let h = nexus::json::hash(top.get("payload").unwrap());
+            top.insert("state_hash".into(), h.into());
+        }
+        let mut comp_from_stale = Composition::new("sess:id_sib", &slots, &[&world]).unwrap();
+        comp_from_stale.restore(&stale_cp).unwrap();
+        let restored_stale_cp = comp_from_stale.checkpoint();
+        assert!(!has_partition(&restored_stale_cp, "agent:jessen", "example:other"), "restore prunes non-world-entity alias partition");
+        assert!(has_revocation(&restored_stale_cp, "agent:jessen", "example:other"), "restore queues alias partition for revocation");
+        assert!(!has_partition(&restored_stale_cp, "individual:jessen", "example:act"), "restore prunes displaced entity partition");
+        assert!(has_revocation(&restored_stale_cp, "individual:jessen", "example:act"), "restore queues displaced entity partition for revocation");
+        assert!(has_partition(&restored_stale_cp, "individual:jessen", "example:other"), "restore keeps valid entity partition");
+
+        // Live `register_identity("agent:jessen", "individual:jessen")`: matches restored pruning!
+        comp.register_identity("agent:jessen", "individual:jessen").unwrap();
+        let cp_live = comp.checkpoint();
+        assert!(!has_partition(&cp_live, "agent:jessen", "example:other"));
+        assert!(has_revocation(&cp_live, "agent:jessen", "example:other"));
+        assert!(!has_partition(&cp_live, "individual:jessen", "example:act"));
+        assert!(has_revocation(&cp_live, "individual:jessen", "example:act"));
+        assert!(has_partition(&cp_live, "individual:jessen", "example:other"), "valid non-displaced entity partition stays active");
+
+        // Idempotent second call leaves partitions and revocations identical!
+        comp.register_identity("agent:jessen", "individual:jessen").unwrap();
+        assert_eq!(comp.checkpoint().get("state_hash"), cp_live.get("state_hash"), "idempotent register_identity changes nothing");
+    }
+
+    // Conflicting same-family assignment (`DuplicateConflict`) rejects `register_identity` atomically with zero partition change.
+    {
+        let mut world = FencedWorld::new("fenced:1", &["individual:jessen"], schemas);
+        world.register_actor_lease("individual:jessen", "agency:1");
+        let mut comp = Composition::new("sess:id_conf", &slots, &[&world]).unwrap();
+        comp.assign_execution_authority("example:act", Some("individual:jessen"), "graph:a").unwrap();
+        comp.assign_execution_authority("example:act", Some("agent:jessen"), "graph:b").unwrap();
+        let mut ag = ScriptedFencedAgency::default();
+        let mut nar = AskingNarrative { requests: vec![graph_request("req:c1", "graph:a", "example:act", "individual:jessen")], inputs: Vec::new() };
+        comp.step_tick(&mut world, Some(&mut ag), Some(&mut nar), &obs, 1, 100).unwrap();
+        let before = comp.checkpoint();
+        assert_eq!(comp.register_identity("agent:jessen", "individual:jessen").unwrap_err().code, ErrorCode::DuplicateConflict);
+        assert_eq!(comp.checkpoint().get("state_hash"), before.get("state_hash"), "failed register_identity changes nothing");
+    }
+}
+
+
 

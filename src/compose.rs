@@ -926,13 +926,16 @@ impl Composition {
         .map(ExecutionGrant::holder)
     }
 
-    /// Moves any tracked world partition whose recorded `holder` no longer governs `(actor, op)` into
-    /// `partition_revocations` so the world revokes its epoch before the next tick commits (I-14).
+    /// Moves any tracked world partition keyed by a non-world-entity actor alias (`world_entity_of(actor) != actor`)
+    /// or whose recorded `holder` no longer governs `(actor, op)` into `partition_revocations` so the world revokes
+    /// its epoch before the next tick commits (I-14).
     fn prune_released_partitions(&mut self) {
         let released: Vec<(String, String)> = self
             .execution_partitions
             .iter()
-            .filter(|((actor, op), grant)| !self.executes_directly(&grant.holder, actor, op))
+            .filter(|((actor, op), grant)| {
+                self.world_entity_of(actor) != actor.as_str() || !self.executes_directly(&grant.holder, actor, op)
+            })
             .map(|(key, _)| key.clone())
             .collect();
         for key in released {
@@ -1128,6 +1131,9 @@ impl Composition {
     /// so that B3 judges an intent naming the entity as the actor's (NEXUS 7: one controller per agent, whichever
     /// identifier names it; NEXUS 13: "Preserve entity identity"), and so that an authority keyed by either name (a
     /// hand-over, a decision controller, an execution assignment) is found for an intent or a request naming the other.
+    /// After updating the identity map, prunes any non-world-entity alias partition and any tracked world partition
+    /// across the actor's names whose recorded holder no longer governs `(actor, op)` into `partition_revocations` so
+    /// B3 revokes stale epochs before the next tick commits (I-14).
     /// The same pair again changes nothing; refused (`DuplicateConflict`), with nothing registered: an actor or an
     /// entity already registered with another, and a pair that would join two holders of one exclusive authority (one
     /// keyed by the agent id, the other by the entity; AUTH-005). An empty name is refused (`InvalidSchema`).
@@ -1144,14 +1150,8 @@ impl Composition {
         let mut identities = self.identities.clone();
         identities.insert(entity.to_string(), actor_id.to_string());
         Self::check_names_agree(&self.ownership, &identities)?;
-        if actor_id != entity {
-            let stale: Vec<(String, String)> = self.execution_partitions.keys().filter(|(a, _)| a == actor_id).cloned().collect();
-            for key in stale {
-                self.execution_partitions.remove(&key);
-                self.partition_revocations.insert(key);
-            }
-        }
         self.set_identities(identities);
+        self.prune_released_partitions();
         Ok(())
     }
 

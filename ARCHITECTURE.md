@@ -413,7 +413,8 @@ its findings and what closes it). Since then (fix round 4, D10 and verify round 
   scheduling (alongside `agency_executors`) for replay (NEXUS §19), verifies decision authority (AUTH-005) before calling
   `DecisionCollector::narrative_request` on motivation requests and checks disjoint execution authority (one shared
   rule for `effective_execution_holder`, `execution_unauthorised`, `executes_directly`, `handle_narrative_request`,
-  `prune_released_partitions`, `register_agency_executor`, and checkpoint `restore`: an agency executor —
+  `prune_released_partitions`, `register_agency_executor`, `register_identity` (pruning both non-world-entity alias
+  partitions and any entity-keyed partition displaced across the linked actor names), and checkpoint `restore`: an agency executor —
   `agency_scope` or `agency_executors` — is never an external execution holder; explicit operation assignment takes
   precedence over whole-actor `family::DECISIONS`, then declared `agent.beliefs`/`agent.goals` decision-state writes
   have no execution holder and stay under decision authority, then non-agency whole-actor `family::DECISIONS`) before
