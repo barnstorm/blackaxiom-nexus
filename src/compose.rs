@@ -786,7 +786,23 @@ impl Composition {
     /// agent id or its registered world entity (`register_identity`) are released together so no stale alias remains.
     /// Requests naming the actor are put to its decision authority again, and any world execution partition no longer
     /// covered by an assignment is queued for revocation before the next tick commits (I-14).
+    ///
+    /// Refused (`InvalidSchema`), with nothing changed: an empty operation or actor name, or a state family in
+    /// [`family::ALL`] (including [`family::DECISIONS`]): an actor's whole execution authority moves only by a
+    /// hand-over ([`hand_off`](Self::hand_off), NEXUS §13, AUTH-006).
     pub fn release_execution_authority(&mut self, operation: &str, actor: Option<&str>) -> Result<Option<String>> {
+        if operation.is_empty() || actor == Some("") {
+            return Err(NexusError::new(
+                ErrorCode::InvalidSchema,
+                "releasing an execution assignment names an operation type and, if any, an actor",
+            ));
+        }
+        if family::ALL.contains(&operation) {
+            return Err(NexusError::new(
+                ErrorCode::InvalidSchema,
+                format!("{operation} is a state family, not an operation type: an actor's whole execution authority moves by a hand-over (NEXUS 13)"),
+            ));
+        }
         let prev = match actor {
             None => self.ownership.revoke(operation, Authority::Execution, None)?,
             Some(named) => {
