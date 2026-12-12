@@ -339,7 +339,12 @@ impl OwnershipMap {
         for g in req(v, "grants")?.as_list().ok_or_else(|| invalid("grants must be a list"))? {
             let name = req_str(g, "authority")?;
             let authority = Authority::parse(&name).ok_or_else(|| invalid(format!("unknown authority {name:?}")))?;
-            map.register(&req_str(g, "family")?, authority, &req_str(g, "owner")?, g.get("partition").and_then(Value::as_str))?;
+            let partition = match g.get("partition") {
+                None | Some(Value::Null) => None,
+                Some(Value::Str(p)) => Some(p.as_str()),
+                Some(_) => return Err(invalid("a grant's partition is text or null")),
+            };
+            map.register(&req_str(g, "family")?, authority, &req_str(g, "owner")?, partition)?;
         }
         Ok(map)
     }

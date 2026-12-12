@@ -1607,11 +1607,15 @@ impl Composition {
         // The receipts the composition made itself and owes (NX-03.T4). A checkpoint written before they were kept has
         // none.
         let mut owed_receipts = BTreeMap::new();
-        if let Some(Value::List(list)) = p.get("owed_receipts") {
-            for r in list {
-                let r = Receipt::from_value(r)?;
-                owed_receipts.insert(r.operation_id.clone(), r);
+        match p.get("owed_receipts") {
+            None | Some(Value::Null) => {}
+            Some(Value::List(list)) => {
+                for r in list {
+                    let r = Receipt::from_value(r)?;
+                    owed_receipts.insert(r.operation_id.clone(), r);
+                }
             }
+            Some(_) => return Err(NexusError::new(ErrorCode::InvalidSchema, "owed_receipts must be a list")),
         }
         let ownership = OwnershipMap::from_value(req(p, "ownership")?)?;
         let mut coordinator = self.coordinator.clone();
@@ -1654,9 +1658,15 @@ impl Composition {
             None | Some(Value::Null) => None,
             Some(i) => Some(Self::identities_from(i)?),
         };
+        // AUTH-005, I-05, NX-03.T3: reject any checkpoint whose restored exclusive authorities conflict across an
+        // actor's linked names (whether `identities` came from the checkpoint or were pre-registered before restoring
+        // a legacy checkpoint omitting `identities`) atomically before mutating `self`.
+        let effective_ids = identities.as_ref().unwrap_or(&self.identities);
+        Self::check_names_agree(&ownership, effective_ids)?;
         // World execution-authority partitions and pending revocations (ED-A020; NEXUS §18). A checkpoint written
         // before they were kept has none.
         let mut execution_partitions = BTreeMap::new();
+        let mut seen_partitions = BTreeSet::new();
         let effective_agency_executors = agency_executors.as_ref().unwrap_or(&self.agency_executors);
         let mut partition_revocations = match p.get("partition_revocations") {
             None | Some(Value::Null) => BTreeSet::new(),
@@ -1676,6 +1686,12 @@ impl Composition {
                         return Err(NexusError::new(ErrorCode::InvalidSchema, "execution_partitions entry requires non-empty actor and operation"));
                     }
                     let key = (actor, operation);
+                    if !seen_partitions.insert(key.clone()) {
+                        return Err(NexusError::new(
+                            ErrorCode::DuplicateConflict,
+                            format!("execution_partitions lists duplicate entry for ({}, {})", key.0, key.1),
+                        ));
+                    }
                     match entry.get("holder") {
                         Some(Value::Str(h)) if !h.is_empty() => {
                             // An agency executor is never an external execution holder, and a key already queued in
@@ -1706,8 +1722,9 @@ impl Composition {
             Some(_) => return Err(NexusError::new(ErrorCode::InvalidSchema, "execution_partitions must be a list")),
         }
         let journaled_suspended: BTreeSet<String> = match p.get("journaled_suspended") {
+            None | Some(Value::Null) => coordinator.suspended_scopes().map(str::to_string).collect(),
             Some(Value::List(_)) => str_list(p, "journaled_suspended")?.into_iter().collect(),
-            _ => coordinator.suspended_scopes().map(str::to_string).collect(),
+            Some(_) => return Err(NexusError::new(ErrorCode::InvalidSchema, "journaled_suspended must be a list")),
         };
         self.coordinator_journal = coordinator_journal;
         self.presentation_journal = presentation_journal;
@@ -2067,12 +2084,28 @@ impl Composition {
         Ok(operation_scopes)
     }
 
-    /// Reads what [`identities_value`](Self::identities_value) wrote.
+    /// Reads what [`identities_value`](Self::identities_value) wrote (NEXUS §13, §18, AUTH-005, NX-03.T3).
+    /// Rejects non-object values, non-string or empty entity/actor names (`InvalidSchema`), and two world entities
+    /// mapped to the same actor id (`DuplicateConflict`), matching [`register_identity`](Self::register_identity).
     fn identities_from(v: &Value) -> Result<BTreeMap<String, String>> {
         let invalid = |m: &str| NexusError::new(ErrorCode::InvalidSchema, format!("identities: {m}"));
         let mut identities = BTreeMap::new();
+        let mut seen_actors: BTreeMap<String, String> = BTreeMap::new();
         for (entity, actor) in v.as_map().ok_or_else(|| invalid("an object by world entity"))? {
-            identities.insert(entity.clone(), actor.as_str().ok_or_else(|| invalid("an identity's actor is text"))?.to_string());
+            if entity.is_empty() {
+                return Err(invalid("a world entity name must not be empty"));
+            }
+            let actor = actor.as_str().ok_or_else(|| invalid("an identity's actor is text"))?;
+            if actor.is_empty() {
+                return Err(invalid("an identity's actor must not be empty"));
+            }
+            if let Some(other_entity) = seen_actors.insert(actor.to_string(), entity.clone()) {
+                return Err(NexusError::new(
+                    ErrorCode::DuplicateConflict,
+                    format!("identities: actor {actor} is mapped to both world entity {other_entity} and {entity}"),
+                ));
+            }
+            identities.insert(entity.clone(), actor.to_string());
         }
         Ok(identities)
     }
@@ -2183,6 +2216,17 @@ impl Composition {
             None | Some(Value::Null) => BTreeSet::new(),
             Some(pr) => Self::partition_revocations_from(pr)?,
         };
+        // Validate cross-name authority agreement, observer scope, and journal retention before mutating `self`
+        // (AUTH-005, I-05, I-06, NX-03.T3).
+        Self::check_names_agree(&ownership, &identities)?;
+        if let Some(o) = &decision_observer {
+            if o.unrestricted {
+                return Err(NexusError::new(
+                    ErrorCode::NotAuthorised,
+                    "a decision module reads through a scoped observer: the coordinator does not pass it an unrestricted one (NEXUS 8, I-06)",
+                ));
+            }
+        }
         self.set_journal_retention(retention)?;
         self.coordinator.set_clock_owner(clock_owner);
         self.agency_schedule = agency_schedule;

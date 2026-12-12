@@ -8772,5 +8772,266 @@ fn nx01_t2_unified_execution_authority_rule_and_host_queries_agree_across_every_
     assert_eq!(rev_ops, vec!["example:respond".to_string()], "whole-actor partition revoked on epoch bump");
 }
 
+#[test]
+fn nx03_t3_restore_and_replay_reject_malformed_identities_and_cross_name_authority_conflicts_atomically() {
+    // NX-03.T3: "An incompatible or incomplete checkpoint is rejected without a partial session restore. A stale
+    // execution lease cannot commit an outcome."
+    // NEXUS §7, §13, §18, §19; AUTH-005: "Decision authority shall have one active controller per agent and scope";
+    // I-05: "Overlapping ownership is rejected"; I-14, GEN-05.
+    //
+    // Proves that BOTH `Composition::restore` AND `Composition::replay_with` (`apply_scheduling`) reject atomically
+    // (leaving `Composition` and world state completely untouched):
+    //   1. `identities` with empty world entity (`InvalidSchema`), empty actor id (`InvalidSchema`), non-string actor
+    //      (`InvalidSchema`), non-object `identities` (`InvalidSchema`), and two world entities mapped to the same
+    //      actor id (`DuplicateConflict`);
+    //   2. Conflicting exclusive `ownership` across an actor's linked names (`example:act` Execution, `family::DECISIONS`
+    //      Decision, `family::DECISIONS` Execution) — BOTH when `identities` is inside the checkpoint AND when a
+    //      legacy checkpoint omitting `identities` is restored after the host called `register_identity`;
+    //   3. Duplicate `(actor, operation)` entries in `execution_partitions` (`DuplicateConflict`), non-list
+    //      `owed_receipts` / `journaled_suspended` (`InvalidSchema`), and non-string `partition` in
+    //      `OwnershipMap::from_value` (`InvalidSchema`);
+    //   4. A checkpoint carrying the same `(actor, operation)` in BOTH explicit-holder `execution_partitions` and
+    //      `partition_revocations` fails closed (pending revocation wins; B3 revokes epoch 1 before commit, I-14).
+    let slots = Slots {
+        clock: "host:clock".into(),
+        world: Some("fenced:1".into()),
+        agency: Some("agency:1".into()),
+        narrative: Some("narrative:1".into()),
+        ..Slots::default()
+    };
+    let obs = Observer::unrestricted("coord");
+    let schemas = &["example:act"];
+    let rehash_cp = |cp: &mut Value| {
+        if let Value::Map(top) = cp {
+            let h = nexus::json::hash(top.get("payload").unwrap());
+            top.insert("state_hash".into(), h.into());
+        }
+    };
+    let world = FencedWorld::new("fenced:1", &["individual:jessen"], schemas);
+    let base_comp = Composition::new("sess:val_id", &slots, &[&world]).unwrap();
+
+    // 1. Malformed `identities` in `Composition::restore`: rejected atomically with zero state change.
+    let bad_identities: [(&str, Value, ErrorCode); 5] = [
+        ("empty-entity", Value::map([("", "agent:jessen".into())]), ErrorCode::InvalidSchema),
+        ("empty-actor", Value::map([("individual:jessen", "".into())]), ErrorCode::InvalidSchema),
+        ("non-string-actor", Value::map([("individual:jessen", 7.into())]), ErrorCode::InvalidSchema),
+        ("non-map", Value::List(vec!["individual:jessen".into()]), ErrorCode::InvalidSchema),
+        (
+            "duplicate-actor-two-entities",
+            Value::map([("individual:jessen", "agent:jessen".into()), ("individual:decoy", "agent:jessen".into())]),
+            ErrorCode::DuplicateConflict,
+        ),
+    ];
+    for (label, ids_val, expected_code) in &bad_identities {
+        let mut cp = base_comp.checkpoint();
+        if let Value::Map(ref mut top) = cp {
+            if let Some(Value::Map(ref mut payload)) = top.get_mut("payload") {
+                payload.insert("identities".into(), ids_val.clone());
+            }
+        }
+        rehash_cp(&mut cp);
+        let mut target = Composition::new("sess:val_id", &slots, &[&world]).unwrap();
+        target.register_identity("agent:pre", "individual:pre").unwrap();
+        let before = target.checkpoint();
+        let err = target.restore(&cp).expect_err(&format!("restore/{label} must be rejected"));
+        assert_eq!(err.code, *expected_code, "restore/{label}: {err}");
+        assert_eq!(target.checkpoint(), before, "restore/{label}: failed restore must change nothing");
+    }
+
+    // 2. Conflicting exclusive authorities across linked actor names in `Composition::restore`:
+    //    (a) `identities` inside checkpoint, AND (b) legacy checkpoint omitting `identities` after host `register_identity`.
+    let make_conflict_ownership = |family_name: &str, auth: Authority, owner_agent: &str, owner_entity: &str| {
+        let mut ow = base_comp.ownership.clone();
+        ow.register(family_name, auth, owner_agent, Some("agent:jessen")).unwrap();
+        ow.register(family_name, auth, owner_entity, Some("individual:jessen")).unwrap();
+        ow.to_value()
+    };
+    let conflict_cases = [
+        ("op-execution", make_conflict_ownership("example:act", Authority::Execution, "graph:a", "graph:b")),
+        ("decisions-controller", make_conflict_ownership(family::DECISIONS, Authority::Decision, "agency:1", "controller:other")),
+        ("decisions-execution", make_conflict_ownership(family::DECISIONS, Authority::Execution, "host:a", "host:b")),
+    ];
+    for (label, conflict_ow) in &conflict_cases {
+        // (a) `identities` inside checkpoint.
+        let mut cp_inline = base_comp.checkpoint();
+        if let Value::Map(ref mut top) = cp_inline {
+            if let Some(Value::Map(ref mut payload)) = top.get_mut("payload") {
+                payload.insert("ownership".into(), conflict_ow.clone());
+                payload.insert("identities".into(), Value::map([("individual:jessen", "agent:jessen".into())]));
+            }
+        }
+        rehash_cp(&mut cp_inline);
+        let mut target = Composition::new("sess:val_id", &slots, &[&world]).unwrap();
+        let before = target.checkpoint();
+        let err = target.restore(&cp_inline).expect_err(&format!("restore/inline/{label} must reject cross-name conflict"));
+        assert_eq!(err.code, ErrorCode::DuplicateConflict, "restore/inline/{label}: {err}");
+        assert_eq!(target.checkpoint(), before, "restore/inline/{label}: atomic failure changes nothing");
+
+        // (b) Legacy checkpoint omitting `identities` restored after host called `register_identity`.
+        let mut cp_legacy = base_comp.checkpoint();
+        if let Value::Map(ref mut top) = cp_legacy {
+            if let Some(Value::Map(ref mut payload)) = top.get_mut("payload") {
+                payload.insert("ownership".into(), conflict_ow.clone());
+                payload.remove("identities");
+            }
+        }
+        rehash_cp(&mut cp_legacy);
+        let mut pre_reg = Composition::new("sess:val_id", &slots, &[&world]).unwrap();
+        pre_reg.register_identity("agent:jessen", "individual:jessen").unwrap();
+        let before_pre = pre_reg.checkpoint();
+        let err = pre_reg.restore(&cp_legacy).expect_err(&format!("restore/legacy-pre-reg/{label} must reject cross-name conflict"));
+        assert_eq!(err.code, ErrorCode::DuplicateConflict, "restore/legacy-pre-reg/{label}: {err}");
+        assert_eq!(pre_reg.checkpoint(), before_pre, "restore/legacy-pre-reg/{label}: atomic failure changes nothing");
+    }
+
+    // 3. `Composition::replay_with` (`apply_scheduling`) rejects the exact same malformed `identities` and cross-name
+    //    `ownership` conflicts atomically with zero world state mutation!
+    {
+        let mut live_world = FencedWorld::new("fenced:1", &["individual:jessen"], schemas);
+        live_world.register_actor_lease("individual:jessen", "agency:1");
+        let mut live_comp = Composition::new("sess:val_rep", &slots, &[&live_world]).unwrap();
+        let start_world = live_world.clone();
+        let mut record = live_comp.begin_run(&live_world, BTreeMap::new(), Value::Null).unwrap();
+        let mut ag = ScriptedFencedAgency::default();
+        live_comp.step_tick_recorded(None, &mut live_world, Some(&mut ag), None, &obs, 1, 100, &mut record).unwrap();
+
+        let mutate_step_scheduling = |rec: &nexus::record::RunRecord, f: &dyn Fn(&mut BTreeMap<String, Value>)| -> nexus::record::RunRecord {
+            let mut copy = rec.clone();
+            if let nexus::record::RunEntry::Step(step) = &mut copy.entries[0] {
+                if let Value::Map(m) = &mut step.scheduling {
+                    f(m);
+                }
+            }
+            copy
+        };
+
+        for (label, ids_val, expected_code) in &bad_identities {
+            let bad_rec = mutate_step_scheduling(&record, &|m| {
+                m.insert("identities".into(), ids_val.clone());
+            });
+            let mut rw = start_world.clone();
+            let before_hash = nexus::Checkpoint::state_hash(&rw);
+            let err = Composition::replay_with(&bad_rec, &slots, &mut rw, nexus::record::ReplayParts::default(), &BTreeMap::new(), &Value::Null)
+                .expect_err(&format!("replay/{label} must fail"));
+            assert_eq!(err.code, *expected_code, "replay/{label}: {err}");
+            assert_eq!(nexus::Checkpoint::state_hash(&rw), before_hash, "replay/{label}: world untouched");
+        }
+        for (label, conflict_ow) in &conflict_cases {
+            let bad_rec = mutate_step_scheduling(&record, &|m| {
+                m.insert("ownership".into(), conflict_ow.clone());
+                m.insert("identities".into(), Value::map([("individual:jessen", "agent:jessen".into())]));
+            });
+            let mut rw = start_world.clone();
+            let before_hash = nexus::Checkpoint::state_hash(&rw);
+            let err = Composition::replay_with(&bad_rec, &slots, &mut rw, nexus::record::ReplayParts::default(), &BTreeMap::new(), &Value::Null)
+                .expect_err(&format!("replay/conflict/{label} must fail"));
+            assert_eq!(err.code, ErrorCode::DuplicateConflict, "replay/conflict/{label}: {err}");
+            assert_eq!(nexus::Checkpoint::state_hash(&rw), before_hash, "replay/conflict/{label}: world untouched");
+        }
+    }
+
+    // 4. Atomic schema checks in `restore` and `OwnershipMap::from_value`:
+    //    - non-list `owed_receipts` and `journaled_suspended` -> `InvalidSchema`
+    //    - duplicate `(actor, operation)` in `execution_partitions` -> `DuplicateConflict`
+    //    - non-string `partition` in `OwnershipMap::from_value` -> `InvalidSchema`
+    for field in ["owed_receipts", "journaled_suspended"] {
+        let mut cp = base_comp.checkpoint();
+        if let Value::Map(ref mut top) = cp {
+            if let Some(Value::Map(ref mut payload)) = top.get_mut("payload") {
+                payload.insert(field.into(), 42.into());
+            }
+        }
+        rehash_cp(&mut cp);
+        let mut target = Composition::new("sess:val_id", &slots, &[&world]).unwrap();
+        let before = target.checkpoint();
+        assert_eq!(target.restore(&cp).unwrap_err().code, ErrorCode::InvalidSchema, "{field} non-list rejected");
+        assert_eq!(target.checkpoint(), before, "{field} failed restore changes nothing");
+    }
+    {
+        let mut cp = base_comp.checkpoint();
+        if let Value::Map(ref mut top) = cp {
+            if let Some(Value::Map(ref mut payload)) = top.get_mut("payload") {
+                payload.insert(
+                    "execution_partitions".into(),
+                    Value::List(vec![
+                        Value::map([("actor", "individual:jessen".into()), ("operation", "example:act".into()), ("holder", "graph:a".into()), ("epoch", 1.into())]),
+                        Value::map([("actor", "individual:jessen".into()), ("operation", "example:act".into()), ("holder", "graph:b".into()), ("epoch", 2.into())]),
+                    ]),
+                );
+            }
+        }
+        rehash_cp(&mut cp);
+        let mut target = Composition::new("sess:val_id", &slots, &[&world]).unwrap();
+        let before = target.checkpoint();
+        assert_eq!(target.restore(&cp).unwrap_err().code, ErrorCode::DuplicateConflict, "duplicate execution_partitions key rejected");
+        assert_eq!(target.checkpoint(), before, "duplicate execution_partitions restore changes nothing");
+    }
+    {
+        let bad_ow = Value::map([
+            ("format", nexus::ownership::OWNERSHIP_FORMAT.into()),
+            ("format_version", nexus::ownership::OWNERSHIP_FORMAT_VERSION.into()),
+            (
+                "grants",
+                Value::List(vec![Value::map([
+                    ("family", "example:act".into()),
+                    ("authority", "execution".into()),
+                    ("owner", "graph:a".into()),
+                    ("partition", 42.into()),
+                ])]),
+            ),
+        ]);
+        assert_eq!(nexus::OwnershipMap::from_value(&bad_ow).unwrap_err().code, ErrorCode::InvalidSchema, "non-string partition rejected");
+    }
+
+    // 5. Same `(actor, operation)` present in BOTH explicit-holder `execution_partitions` and `partition_revocations`:
+    //    pending revocation wins (fail-closed, I-14), B3 revokes epoch 1 before commit, and stale intent is rejected.
+    {
+        let mut w = FencedWorld::new("fenced:1", &["individual:jessen"], schemas);
+        w.register_actor_lease("individual:jessen", "agency:1");
+        w.decision_leases.grant_scoped("individual:jessen", "example:act", "sess:both:narrative").unwrap();
+        let stale = Intent {
+            operation_id: "req:stale_both".into(),
+            issuer_id: "sess:both:narrative".into(),
+            actor_ref: Some("individual:jessen".into()),
+            action_type: "example:act".into(),
+            schema_version: 1,
+            effective_tick: Some(1),
+            expected_revisions: BTreeMap::new(),
+            execution_epoch: Some(1),
+            parameters: Value::map([]),
+        };
+        assert_eq!(w.submit(&stale).unwrap().status, Status::Queued);
+        let mut c = Composition::new("sess:both", &slots, &[&w]).unwrap();
+        c.assign_execution_authority("example:act", Some("individual:jessen"), "graph:a").unwrap();
+        let mut cp = c.checkpoint();
+        if let Value::Map(ref mut top) = cp {
+            if let Some(Value::Map(ref mut payload)) = top.get_mut("payload") {
+                payload.insert(
+                    "execution_partitions".into(),
+                    Value::List(vec![Value::map([
+                        ("actor", "individual:jessen".into()),
+                        ("operation", "example:act".into()),
+                        ("holder", "graph:a".into()),
+                        ("epoch", 1.into()),
+                    ])]),
+                );
+                payload.insert(
+                    "partition_revocations".into(),
+                    Value::List(vec![Value::map([("actor", "individual:jessen".into()), ("operation", "example:act".into())])]),
+                );
+            }
+        }
+        rehash_cp(&mut cp);
+        let mut cr = Composition::new("sess:both", &slots, &[&w]).unwrap();
+        cr.restore(&cp).unwrap();
+        let rcp = cr.checkpoint();
+        assert!(rcp.get("payload").and_then(|p| p.get("execution_partitions")).and_then(Value::as_list).unwrap().is_empty(), "pending revocation wins over cached grant");
+        let mut ag = ScriptedFencedAgency::default();
+        cr.step_tick(&mut w, Some(&mut ag), None, &obs, 1, 100).unwrap();
+        assert_eq!(w.receipts.get("req:stale_both").map(|r| (r.status, r.code)), Some((Status::Rejected, Some(ErrorCode::NotAuthorised))));
+        assert!(w.committed.is_empty());
+    }
+}
+
 
 

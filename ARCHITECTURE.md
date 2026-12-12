@@ -420,7 +420,9 @@ its findings and what closes it). Since then (fix round 4, D10 and verify round 
   whole-actor `family::DECISIONS`, then declared `agent.beliefs`/`agent.goals` decision-state writes have no execution
   holder and stay under decision authority, then whole-actor `family::DECISIONS`; pre-round-7 legacy
   `execution_partitions` entries omitting `holder` fail closed into `partition_revocations` at the first B3 rather than
-  inferring a holder from post-change `ownership`, NEXUS §18, I-14, NX-03.T3) before
+  inferring a holder from post-change `ownership`, NEXUS §18, I-14, NX-03.T3; `restore` and replay `apply_scheduling`
+  also reject empty or duplicate-actor `identities` and cross-name exclusive authority conflicts atomically, AUTH-005,
+  I-05, NX-03.T3) before
   querying `DecisionCollector::decision_authorization`, and
   rejects state families
   (`family::ALL`, including `family::DECISIONS`) and empty names in `release_execution_authority` so whole-actor
