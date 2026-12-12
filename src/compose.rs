@@ -229,6 +229,16 @@ impl PartSchedule {
     }
 }
 
+/// An active execution-authority partition registered at the world for `(world_actor, action_type)` (ED-A020;
+/// NEXUS §7, §9, §14, I-14): remembers which holder (`graph_id` or executor) authorized the partition alongside the
+/// world's fencing epoch so releasing or handing off that holder revokes the partition even if another non-agency
+/// executor holds `family::DECISIONS` (such as a host `claim`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct PartitionGrant {
+    holder: String,
+    epoch: u64,
+}
+
 /// Drives barriers B0–B7 and enforces state ownership across contract-only providers.
 pub struct Composition {
     pub coordinator: Coordinator,
@@ -301,10 +311,10 @@ pub struct Composition {
     /// found for an intent or a request that names the actor by its agent id. Derived from `identities`, never saved.
     entities: BTreeMap<String, String>,
     /// Disjoint execution-authority partitions registered at the world (`core:register_decision_provider` with
-    /// `operations`; ED-A020; NEXUS §7, §9, §14): `(world_actor, action_type) -> epoch`. Direct-execution intents at
-    /// B6 carry that partition's fencing epoch so the world validates them at commit. Saved in the coordinator's
-    /// checkpoint and re-registered after a restore (NEXUS §18).
-    execution_partitions: BTreeMap<(String, String), u64>,
+    /// `operations`; ED-A020; NEXUS §7, §9, §14): `(world_actor, action_type) -> PartitionGrant { holder, epoch }`.
+    /// Direct-execution intents at B6 carry that partition's fencing epoch only for its `holder` so the world validates
+    /// them at commit and any release, hand-off or carve-out of that holder revokes the partition (I-14).
+    execution_partitions: BTreeMap<(String, String), PartitionGrant>,
     /// Partitions whose execution assignment was released (`release_execution_authority` or `hand_off`) and must be
     /// revoked at the world (`core:revoke_decision_provider`) before the next tick commits (I-14).
     partition_revocations: BTreeSet<(String, String)>,
@@ -688,6 +698,7 @@ impl Composition {
         }
         self.operation_scopes.extend(declared);
         self.ownership = ownership;
+        self.prune_released_partitions();
         Ok(())
     }
 
@@ -769,6 +780,7 @@ impl Composition {
         Self::assign_into(&mut ownership, operation, actor, holder)?;
         Self::check_names_agree(&ownership, &self.identities)?;
         self.ownership = ownership;
+        self.prune_released_partitions();
         Ok(())
     }
 
@@ -808,26 +820,23 @@ impl Composition {
         self.entities.get(named).map_or(named, String::as_str)
     }
 
-    /// Whether `holder` is a direct-execution holder outside the agency (e.g. a narrative graph).
-    fn is_direct_execution_holder(&self, holder: &str) -> bool {
-        Some(holder) != self.agency_scope.as_deref() && !self.agency_executors.contains(holder)
-    }
-
-    /// Whether any non-agency execution grant in the ownership map currently covers `(named, action_type)`.
-    fn has_direct_execution_grant(&self, named: &str, action_type: &str) -> bool {
+    /// Who holds execution authority over `action_type` for `named`: an explicit assignment over `action_type` (for
+    /// that actor by either registered name, or for any actor) takes precedence over the actor's whole-actor execution
+    /// authority (`family::DECISIONS`, moved by `hand_off`). Disjoint: at most one holder governs any `(actor, op)`
+    /// (NEXUS §7, §14, AUTH-005, ED-A020).
+    fn effective_execution_holder(&self, named: &str, action_type: &str) -> Option<&str> {
         let (_, names) = self.names_of(named);
-        self.held_by(family::DECISIONS, Authority::Execution, &names).is_some_and(|h| self.is_direct_execution_holder(h))
-            || self.held_by(action_type, Authority::Execution, &names).is_some_and(|h| self.is_direct_execution_holder(h))
+        self.held_by(action_type, Authority::Execution, &names).or_else(|| self.held_by(family::DECISIONS, Authority::Execution, &names))
     }
 
-    /// Moves any tracked world partition that is no longer covered by a direct-execution grant into
+    /// Moves any tracked world partition whose recorded `holder` no longer governs `(actor, op)` into
     /// `partition_revocations` so the world revokes its epoch before the next tick commits (I-14).
     fn prune_released_partitions(&mut self) {
         let released: Vec<(String, String)> = self
             .execution_partitions
-            .keys()
-            .filter(|(actor, op)| !self.has_direct_execution_grant(actor, op))
-            .cloned()
+            .iter()
+            .filter(|((actor, op), grant)| !self.executes_directly(&grant.holder, actor, op))
+            .map(|(key, _)| key.clone())
             .collect();
         for key in released {
             self.execution_partitions.remove(&key);
@@ -835,12 +844,12 @@ impl Composition {
         }
     }
 
-    /// Registers a disjoint execution-authority partition for `(scope, operation)` at `world` through
-    /// `core:register_decision_provider {scope, provider, operations: [operation]}` (ED-A020; NEXUS §7, §9, §14).
+    /// Registers a disjoint execution-authority partition for `(scope, operation)` on behalf of `holder` at `world`
+    /// through `core:register_decision_provider {scope, provider, operations: [operation]}` (ED-A020; NEXUS §7, §9, §14).
     /// Returns `Ok(Some(epoch))` when the world confirms the lease, `Ok(None)` on an expected domain refusal or
     /// unsupported schema (so the world's fence governs submission, Rule 1), and `Err(e)` on a transient provider
     /// failure so B6 does not submit an unpartitioned intent or mark the request permanently failed.
-    fn register_partition<W: Provider + ?Sized>(&mut self, world: &mut W, scope: &str, operation: &str, tick: Tick, tag: &str) -> Result<Option<u64>> {
+    fn register_partition<W: Provider + ?Sized>(&mut self, world: &mut W, scope: &str, operation: &str, holder: &str, tick: Tick, tag: &str) -> Result<Option<u64>> {
         let narrative_issuer = format!("{}:narrative", self.coordinator.session_id);
         let intent = Intent {
             operation_id: format!("{}:partition:{tag}:{scope}:{operation}:{tick}:{}", self.coordinator.session_id, self.tx_counter),
@@ -871,7 +880,7 @@ impl Composition {
         match world.submit(&intent) {
             Ok(r) => {
                 if let Some(epoch) = lease_epoch(&r) {
-                    self.execution_partitions.insert((scope.to_string(), operation.to_string()), epoch);
+                    self.execution_partitions.insert((scope.to_string(), operation.to_string()), PartitionGrant { holder: holder.to_string(), epoch });
                     Ok(Some(epoch))
                 } else if r.code.is_some_and(is_domain_refusal) || r.status == Status::Completed {
                     Ok(None)
@@ -926,24 +935,22 @@ impl Composition {
         if self.needs_partition_sync {
             self.needs_partition_sync = false;
             if schemas.iter().any(|s| s == REGISTER_DECISION_PROVIDER_ACTION) {
-                let active: Vec<(String, String)> = self.execution_partitions.keys().cloned().collect();
-                for (scope, operation) in active {
-                    let _ = self.register_partition(world, &scope, &operation, target_tick, "sync");
+                let active: Vec<(String, String, String)> =
+                    self.execution_partitions.iter().map(|((s, o), g)| (s.clone(), o.clone(), g.holder.clone())).collect();
+                for (scope, operation, holder) in active {
+                    let _ = self.register_partition(world, &scope, &operation, &holder, target_tick, "sync");
                 }
             }
         }
     }
 
-    /// Whether `graph` executes `action_type` directly for the actor a request names (NEXUS 14): it holds the actor's
-    /// execution authority (handed to it), or the execution authority over that operation for that actor or for any
-    /// (assigned). The actor is the one named, by its agent id or by its world entity ([`register_identity`]
-    /// (Self::register_identity)).
+    /// Whether `graph` executes `action_type` directly for the actor a request names (NEXUS 14): it is the effective
+    /// execution holder for `(actor, action_type)` — either by an explicit operation assignment over `action_type`
+    /// (for that actor or for any), or, where no explicit operation assignment stands, by holding the actor's
+    /// whole-actor execution authority (`family::DECISIONS`, handed over via `hand_off`). The actor is the one named,
+    /// by its agent id or by its world entity ([`register_identity`](Self::register_identity)).
     fn executes_directly(&self, graph: &str, named: &str, action_type: &str) -> bool {
-        if graph.is_empty() {
-            return false;
-        }
-        let (_, names) = self.names_of(named);
-        self.held_by(family::DECISIONS, Authority::Execution, &names) == Some(graph) || self.held_by(action_type, Authority::Execution, &names) == Some(graph)
+        !graph.is_empty() && self.effective_execution_holder(named, action_type) == Some(graph)
     }
 
     /// The actor a name stands for, and every name it goes by: its agent id, its registered world entity, and the name
@@ -1125,10 +1132,18 @@ impl Composition {
             return Err(NexusError::new(ErrorCode::PreconditionFailed, format!("the granted epoch {} must be higher than the revoked {}", req.granted_epoch, req.revoked_epoch)));
         }
         let actor = req.actor_id.as_str();
-        let before = self.ownership.owner(family::DECISIONS, Authority::Execution, Some(actor)).map(str::to_string);
+        let names: Vec<String> = self.names_of(actor).1.into_iter().map(str::to_string).collect();
+        let prior_ownership = self.ownership.clone();
+        let had_owner = names.iter().any(|n| self.ownership.owner(family::DECISIONS, Authority::Execution, Some(n)).is_some());
         // An actor nobody has taken over is carried out by the agency's own executor: the one it is handed from now.
-        let learnt = before.is_none() && !req.from_executor.is_empty() && !self.agency_executors.contains(&req.from_executor);
-        self.ownership.transfer(family::DECISIONS, Authority::Execution, Some(actor), &req.to_executor)?;
+        let learnt = !had_owner && !req.from_executor.is_empty() && !self.agency_executors.contains(&req.from_executor);
+        let mut next_ownership = self.ownership.clone();
+        for n in &names {
+            let _ = next_ownership.revoke(family::DECISIONS, Authority::Execution, Some(n));
+        }
+        next_ownership.register(family::DECISIONS, Authority::Execution, &req.to_executor, Some(actor))?;
+        Self::check_names_agree(&next_ownership, &self.identities)?;
+        self.ownership = next_ownership;
         match agency.hand_off(&req) {
             Ok(r) => {
                 let said = Value::map([
@@ -1143,19 +1158,30 @@ impl Composition {
                 if learnt {
                     self.agency_executors.insert(req.from_executor.clone());
                 }
+                // AUTH-006 / I-14: a hand-over revokes the old epoch of `from_executor` on this actor even when
+                // `to_executor == from_executor` (epoch bump). Any world partition authorized via `family::DECISIONS`
+                // (not an explicit operation assignment) for `from_executor` is revoked before the next commit.
+                let name_refs: Vec<&str> = names.iter().map(String::as_str).collect();
+                let handed: Vec<(String, String)> = self
+                    .execution_partitions
+                    .iter()
+                    .filter(|((part_actor, op), grant)| {
+                        name_refs.contains(&part_actor.as_str())
+                            && grant.holder == req.from_executor
+                            && self.held_by(op, Authority::Execution, &name_refs) != Some(grant.holder.as_str())
+                    })
+                    .map(|(k, _)| k.clone())
+                    .collect();
+                for key in handed {
+                    self.execution_partitions.remove(&key);
+                    self.partition_revocations.insert(key);
+                }
                 self.prune_released_partitions();
                 Ok(r)
             }
             Err(e) => {
                 // Put the authority back as it was (NEXUS §13: a failed transfer changes nothing).
-                match before {
-                    Some(prev) => {
-                        self.ownership.transfer(family::DECISIONS, Authority::Execution, Some(actor), &prev)?;
-                    }
-                    None => {
-                        self.ownership.revoke(family::DECISIONS, Authority::Execution, Some(actor))?;
-                    }
-                }
+                self.ownership = prior_ownership;
                 Err(e)
             }
         }
@@ -1236,8 +1262,13 @@ impl Composition {
                 Value::List(
                     self.execution_partitions
                         .iter()
-                        .map(|((actor, operation), epoch)| {
-                            Value::map([("actor", actor.as_str().into()), ("operation", operation.as_str().into()), ("epoch", (*epoch as i64).into())])
+                        .map(|((actor, operation), grant)| {
+                            Value::map([
+                                ("actor", actor.as_str().into()),
+                                ("operation", operation.as_str().into()),
+                                ("holder", grant.holder.as_str().into()),
+                                ("epoch", (grant.epoch as i64).into()),
+                            ])
                         })
                         .collect(),
                 ),
@@ -1363,6 +1394,8 @@ impl Composition {
         // World execution-authority partitions and pending revocations (ED-A020; NEXUS §18). A checkpoint written
         // before they were kept has none.
         let mut execution_partitions = BTreeMap::new();
+        let effective_ids = identities.as_ref().unwrap_or(&self.identities);
+        let effective_entities: BTreeMap<String, String> = effective_ids.iter().map(|(e, a)| (a.clone(), e.clone())).collect();
         match p.get("execution_partitions") {
             None | Some(Value::Null) => {}
             Some(Value::List(list)) => {
@@ -1376,7 +1409,28 @@ impl Composition {
                     if actor.is_empty() || operation.is_empty() {
                         return Err(NexusError::new(ErrorCode::InvalidSchema, "execution_partitions entry requires non-empty actor and operation"));
                     }
-                    execution_partitions.insert((actor, operation), epoch);
+                    let holder = match entry.get("holder") {
+                        Some(Value::Str(h)) if !h.is_empty() => h.clone(),
+                        Some(_) => return Err(NexusError::new(ErrorCode::InvalidSchema, "execution_partitions holder must be a non-empty string")),
+                        // Pre-round-7 checkpoints omitted `holder`; infer from restored ownership over the actor's names.
+                        None => {
+                            let canonical = effective_ids.get(&actor).map_or(actor.as_str(), String::as_str);
+                            let mut names = vec![canonical];
+                            if let Some(ent) = effective_entities.get(canonical) {
+                                names.push(ent.as_str());
+                            }
+                            if !names.contains(&actor.as_str()) {
+                                names.push(actor.as_str());
+                            }
+                            names
+                                .iter()
+                                .find_map(|n| ownership.owner(&operation, Authority::Execution, Some(n)))
+                                .or_else(|| names.iter().find_map(|n| ownership.owner(family::DECISIONS, Authority::Execution, Some(n))))
+                                .unwrap_or_default()
+                                .to_string()
+                        }
+                    };
+                    execution_partitions.insert((actor, operation), PartitionGrant { holder, epoch });
                 }
             }
             Some(_) => return Err(NexusError::new(ErrorCode::InvalidSchema, "execution_partitions must be a list")),
@@ -3056,10 +3110,14 @@ impl Composition {
             let world_actor = actor.as_deref().map(|a| self.world_entity_of(a).to_string());
             let execution_epoch = if class == InterventionClass::DirectExecution {
                 if let Some(wa) = world_actor.as_deref() {
-                    if let Some(&epoch) = self.execution_partitions.get(&(wa.to_string(), r.action_type.clone())) {
-                        Some(epoch)
+                    if let Some(grant) = self.execution_partitions.get(&(wa.to_string(), r.action_type.clone())) {
+                        if grant.holder == graph_id {
+                            Some(grant.epoch)
+                        } else {
+                            None
+                        }
                     } else if !observed && registered.iter().any(|s| s == REGISTER_DECISION_PROVIDER_ACTION) {
-                        self.register_partition(world, wa, &r.action_type, target_tick, "grant")?
+                        self.register_partition(world, wa, &r.action_type, &graph_id, target_tick, "grant")?
                     } else {
                         None
                     }
