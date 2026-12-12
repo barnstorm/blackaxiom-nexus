@@ -11,10 +11,13 @@
 //! - where it started: the coordinator's checkpoint, and the world's frontier and state hash ([`RunStart`]);
 //! - the random state the run started from, as the host states it;
 //! - every entry in the order it happened ([`RunEntry`]): an input the host gave between ticks (an intent of its
-//!   own, a hand-over, something shown to the audience), with its result; and every step, committed or failed, with
-//!   who called for it, its target, budget and observer, what decided who took part (the clock's owner, the
-//!   intervals, the wakes owed, the scopes suspended, the limits, the authority map), who did, and the canonical
-//!   hash of each component after it with their composite;
+//!   own, a hand-over, something shown to the audience), with its result; and every step, committed or failed (format
+//!   version [`RUN_RECORD_VERSION`] = 2 keeps the committed `world_frontier` on [`StepOutcome::Failed`] when the world
+//!   committed at B3 before a later barrier failed; version 1 records migrate on load with `world_frontier: None` and
+//!   compare failed steps without a frontier on their failure and hashes only), with who called for it, its target,
+//!   budget and observer, what decided who took part (the clock's owner, the intervals, the wakes owed, the scopes
+//!   suspended, the limits, the authority map), who did, and the canonical hash of each component after it with their
+//!   composite;
 //! - a [`TickRecord`] for every tick that committed: the intents submitted, the world's receipts, the events
 //!   delivered, the final receipts, the routed requests, the narrative's inputs and the world's frontier;
 //! - every answer the agency gave ([`Recording::decisions`]) and every answer the narrative gave
@@ -44,6 +47,14 @@ use std::collections::BTreeMap;
 
 /// The format of a [`RunRecord`] as data.
 pub const RUN_RECORD_FORMAT: &str = "nexus.run_record";
+
+/// The current format version of a [`RunRecord`] as data (NEXUS §19).
+///
+/// Version 2 carries an optional `world_frontier` on [`StepOutcome::Failed`] when the world committed at B3 before a
+/// later barrier failed (B4, B5, or B6). Version 1 records (written before this field existed) are migrated on load by
+/// [`RunRecord::from_value`]: each failed step loads with `world_frontier: None` and is compared on its failure and
+/// component hashes without treating an absent frontier as a divergence when the world hash matches.
+pub const RUN_RECORD_VERSION: i64 = 2;
 
 /// The calls a record keeps the answers of, by name.
 pub mod call {
@@ -967,8 +978,11 @@ pub enum StepOutcome {
     /// out), the narrative's epoch result and the requests it had pending, and a gap found in the world's journal.
     Committed { tick: usize, agency_ran: bool, narrative_ran: bool, narrative_epoch: Option<Value>, narrative_requests: Vec<Value>, history_gap: Option<Value> },
     /// The step failed with this error. A failed step is part of the run: it used a transaction id, and what it left
-    /// (the transaction's decision, the receipts owed) is in the hashes that follow.
-    Failed { code: ErrorCode, message: String },
+    /// (the transaction's decision, the receipts owed) is in the hashes that follow. When the world committed at B3
+    /// before a later barrier failed (B4, B5, or B6), `world_frontier` carries the frontier the world reached; when
+    /// the step failed before the world committed (or in a migrated version 1 record written before this field
+    /// existed), it is `None`.
+    Failed { code: ErrorCode, message: String, world_frontier: Option<Frontier> },
 }
 
 /// One step of a recorded run (NEXUS §19): who called for it and with what (work budget, observer), which parts were
@@ -1053,7 +1067,17 @@ impl RunEntry {
                         }
                         Value::Map(o)
                     }
-                    StepOutcome::Failed { code, message } => Value::map([("committed", false.into()), ("code", code.as_str().into()), ("message", message.as_str().into())]),
+                    StepOutcome::Failed { code, message, world_frontier } => {
+                        let mut o = BTreeMap::from([
+                            ("committed".to_string(), Value::from(false)),
+                            ("code".to_string(), code.as_str().into()),
+                            ("message".to_string(), message.as_str().into()),
+                        ]);
+                        if let Some(f) = world_frontier {
+                            o.insert("world_frontier".into(), f.to_value());
+                        }
+                        Value::Map(o)
+                    }
                 };
                 m.insert("outcome".into(), outcome);
                 Value::Map(m)
@@ -1083,7 +1107,11 @@ impl RunEntry {
                         history_gap: o.get("history_gap").cloned(),
                     }
                 } else {
-                    StepOutcome::Failed { code: ErrorCode::parse(&req_str(o, "code")?).ok_or_else(|| invalid("unknown error code in a step's outcome"))?, message: req_str(o, "message")? }
+                    StepOutcome::Failed {
+                        code: ErrorCode::parse(&req_str(o, "code")?).ok_or_else(|| invalid("unknown error code in a step's outcome"))?,
+                        message: req_str(o, "message")?,
+                        world_frontier: optional_frontier(o, "world_frontier")?,
+                    }
                 };
                 Ok(RunEntry::Step(RecordedStep {
                     caller: v.get("caller").and_then(Value::as_str).map(str::to_string),
@@ -1138,7 +1166,7 @@ impl RunRecord {
         }
         let mut m = BTreeMap::from([
             ("format".to_string(), Value::from(RUN_RECORD_FORMAT)),
-            ("version".to_string(), 1.into()),
+            ("version".to_string(), RUN_RECORD_VERSION.into()),
             ("recording".to_string(), self.recording.to_value()),
             ("components".to_string(), Value::Map(self.components.iter().map(|(id, d)| (id.clone(), d.to_value())).collect())),
             ("random_state".to_string(), self.random_state.clone()),
@@ -1153,13 +1181,16 @@ impl RunRecord {
         Value::Map(m)
     }
 
-    /// Reads a record. One of another format or version is refused (`InvalidSchema`).
+    /// Reads a record of format [`RUN_RECORD_FORMAT`] at version 1 (migrated on load: [`StepOutcome::Failed`] has
+    /// `world_frontier: None`, compared on failure and component hashes only) or version [`RUN_RECORD_VERSION`] (2).
+    /// Any other format or version is refused (`InvalidSchema`).
     pub fn from_value(v: &Value) -> Result<Self> {
         if v.get("format").and_then(Value::as_str) != Some(RUN_RECORD_FORMAT) {
             return Err(invalid(format!("not a run record: its format is not {RUN_RECORD_FORMAT}")));
         }
-        if v.get("version").and_then(Value::as_int) != Some(1) {
-            return Err(invalid("a run record of another version"));
+        match v.get("version").and_then(Value::as_int) {
+            Some(1) | Some(RUN_RECORD_VERSION) => {}
+            _ => return Err(invalid("a run record of another version")),
         }
         let mut components = BTreeMap::new();
         for (id, d) in req(v, "components")?.as_map().ok_or_else(|| invalid("components must be an object"))? {

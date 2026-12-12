@@ -1191,3 +1191,979 @@ fn nx03_a_host_replay_reports_a_scheduling_input_the_host_left_out_or_added_as_t
     let replayed = Composition::replay(&record, &slots(), &mut start_world.branch(), None, &versions(), &Value::Null).unwrap();
     assert_eq!(replayed.map_err(|d| d.report), Ok(reports), "the record-driven replay sets the recorded scheduling");
 }
+
+/// Fault-injectable world for NX-03.T4 / SYS-08 post-B3 replay verification: supports pre-B3 advance faults, queued
+/// vs immediate intents (exercising both B3 post-commit and B4 final-receipt `apply_outcome`), B4 `read_events`
+/// faults, B6 `core:register_decision_provider` faults, and B6 routed `world.submit` faults.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct PostB3World {
+    id: String,
+    tick: Tick,
+    rev: u64,
+    events: Vec<Event>,
+    receipts: BTreeMap<String, Receipt>,
+    queued: Vec<Intent>,
+    partition_epochs: BTreeMap<(String, String), u64>,
+    queue_agency_intents: bool,
+    fail_advance_once_at: BTreeSet<Tick>,
+    failed_advance: BTreeSet<Tick>,
+    fail_read_events_at: Option<Tick>,
+    fail_read_events_code: ErrorCode,
+    fail_register_partition_at: Option<Tick>,
+    fail_narrative_submit_at: Option<Tick>,
+}
+
+impl PostB3World {
+    fn new(id: &str) -> Self {
+        PostB3World {
+            id: id.into(),
+            tick: 0,
+            rev: 0,
+            events: Vec::new(),
+            receipts: BTreeMap::new(),
+            queued: Vec::new(),
+            partition_epochs: BTreeMap::new(),
+            queue_agency_intents: false,
+            fail_advance_once_at: BTreeSet::new(),
+            failed_advance: BTreeSet::new(),
+            fail_read_events_at: None,
+            fail_read_events_code: ErrorCode::ProviderUnavailable,
+            fail_register_partition_at: None,
+            fail_narrative_submit_at: None,
+        }
+    }
+
+    fn clear_faults(&mut self) {
+        self.fail_advance_once_at.clear();
+        self.fail_read_events_at = None;
+        self.fail_register_partition_at = None;
+        self.fail_narrative_submit_at = None;
+    }
+
+    fn frontier(&self) -> Frontier {
+        Frontier { revision: Revision(format!("r{}", self.rev)), cursor: self.events.len() as u64, tick: self.tick }
+    }
+
+    fn emit(&mut self, event_type: &str, actor: Option<String>, payload: Value, correlation: Option<String>) -> String {
+        let seq = (self.events.len() + 1) as u64;
+        let event_id = format!("{}:ev:{seq}", self.id);
+        self.events.push(Event {
+            event_id: event_id.clone(),
+            source: self.id.clone(),
+            sequence: seq,
+            tick: self.tick,
+            event_type: event_type.into(),
+            actor_id: actor,
+            subject_ids: Vec::new(),
+            payload,
+            cause_event_ids: Vec::new(),
+            correlation_id: correlation,
+            visibility: nexus::provider::PUBLIC_POLICY.into(),
+            schema_version: 1,
+        });
+        event_id
+    }
+}
+
+impl Provider for PostB3World {
+    fn describe(&self) -> ServiceDescriptor {
+        let mut d = ServiceDescriptor::new(&self.id, "post_b3_world", "0.1.0");
+        d.authority_scopes = vec![family::ENTITIES.into(), family::FACTS.into(), family::HISTORY.into()];
+        d.schemas = vec![
+            "example:act".into(),
+            "example:direct".into(),
+            "example:motivate".into(),
+            "example:opp".into(),
+            nexus::contract::REGISTER_DECISION_PROVIDER_ACTION.into(),
+            nexus::contract::REVOKE_DECISION_PROVIDER_ACTION.into(),
+        ];
+        d.capabilities = BTreeSet::from([
+            cap::STATE_QUERY.into(),
+            cap::HISTORY_READ.into(),
+            cap::ACTION_SUBMIT.into(),
+            cap::ACTION_STATUS.into(),
+            cap::BRANCH_CLONE.into(),
+            cap::CHECKPOINT_EXPORT.into(),
+        ]);
+        d
+    }
+
+    fn get_frontier(&self, _scope: &str) -> Result<Frontier> {
+        Ok(self.frontier())
+    }
+
+    fn query_at(&self, _frontier: Option<&Frontier>, _query: &Value, _observer: &Observer) -> Result<ProjectionPage> {
+        Ok(ProjectionPage { frontier: self.frontier(), items: Vec::new() })
+    }
+
+    fn read_events(&self, _scope: &str, cursor: u64, _until: Option<u64>, filter: &nexus::EventFilter, observer: &Observer, limit: usize) -> Result<nexus::provider::EventPage> {
+        if self.fail_read_events_at == Some(self.tick) {
+            return Err(NexusError::new(self.fail_read_events_code, format!("read_events failed at tick {}", self.tick)));
+        }
+        let events: Vec<Event> = self.events.iter().filter(|e| e.sequence > cursor && filter.matches(e) && nexus::provider::event_readable(e, observer)).take(limit).cloned().collect();
+        let next_cursor = events.last().map(|e| e.sequence).unwrap_or(cursor);
+        Ok(nexus::provider::EventPage { frontier: self.frontier(), events, next_cursor })
+    }
+
+    fn submit(&mut self, intent: &Intent) -> Result<Receipt> {
+        if let Some(r) = self.receipts.get(&intent.operation_id) {
+            return Ok(r.clone());
+        }
+        if intent.action_type == nexus::contract::REGISTER_DECISION_PROVIDER_ACTION {
+            if self.fail_register_partition_at == Some(self.tick) {
+                return Err(NexusError::new(ErrorCode::ProviderUnavailable, format!("register_decision_provider failed at tick {}", self.tick)));
+            }
+            let scope = intent.parameters.get("scope").and_then(Value::as_str).unwrap_or_default().to_string();
+            let op = intent
+                .parameters
+                .get("operations")
+                .and_then(Value::as_list)
+                .and_then(|l| l.first())
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_string();
+            let entry = self.partition_epochs.entry((scope, op)).or_insert(0);
+            *entry += 1;
+            let epoch = *entry;
+            self.rev += 1;
+            let mut r = Receipt::new(&intent.operation_id, Status::Completed);
+            r.authority_revision = Some(format!("epoch:{epoch}"));
+            self.receipts.insert(intent.operation_id.clone(), r.clone());
+            return Ok(r);
+        }
+        if intent.action_type == "example:opp" && self.fail_narrative_submit_at == Some(self.tick) {
+            return Err(NexusError::new(ErrorCode::ProviderUnavailable, format!("b6 world.submit failed at tick {}", self.tick)));
+        }
+        if self.queue_agency_intents && intent.action_type == "example:act" {
+            self.queued.push(intent.clone());
+            let r = Receipt::new(&intent.operation_id, Status::Queued);
+            self.receipts.insert(intent.operation_id.clone(), r.clone());
+            return Ok(r);
+        }
+        self.rev += 1;
+        let event_id = self.emit(&intent.action_type, intent.actor_ref.clone(), intent.parameters.clone(), Some(intent.operation_id.clone()));
+        let mut r = Receipt::new(&intent.operation_id, Status::Completed);
+        r.authority_revision = Some(format!("r{}", self.rev));
+        r.event_refs = vec![event_id];
+        self.receipts.insert(intent.operation_id.clone(), r.clone());
+        Ok(r)
+    }
+
+    fn status(&self, operation_id: &str) -> Result<Receipt> {
+        self.receipts.get(operation_id).cloned().ok_or_else(|| NexusError::new(ErrorCode::UnknownReference, format!("unknown op {operation_id}")))
+    }
+}
+
+impl Advance for PostB3World {
+    fn advance_to(&mut self, target: Tick, _budget: usize) -> Result<Frontier> {
+        if self.fail_advance_once_at.contains(&target) && self.failed_advance.insert(target) {
+            return Err(NexusError::new(ErrorCode::ProviderUnavailable, format!("advance_to failed at tick {target}")));
+        }
+        self.tick = target;
+        self.rev += 1;
+        let queued = std::mem::take(&mut self.queued);
+        for intent in queued {
+            let event_id = self.emit(&intent.action_type, intent.actor_ref.clone(), intent.parameters.clone(), Some(intent.operation_id.clone()));
+            let mut r = Receipt::new(&intent.operation_id, Status::Completed);
+            r.authority_revision = Some(format!("r{}", self.rev));
+            r.event_refs = vec![event_id];
+            self.receipts.insert(intent.operation_id, r);
+        }
+        if self.events.last().map(|e| e.tick) != Some(target) {
+            self.emit("world:tick", None, Value::map([("tick", target.into())]), None);
+        }
+        Ok(self.frontier())
+    }
+}
+
+impl Checkpoint for PostB3World {
+    fn state_hash(&self) -> String {
+        nexus::json::hash(&self.export_checkpoint().unwrap())
+    }
+
+    fn export_checkpoint(&self) -> Result<Value> {
+        let partitions = Value::Map(self.partition_epochs.iter().map(|((s, o), e)| (format!("{s}#{o}"), (*e as i64).into())).collect());
+        Ok(Value::map([
+            ("tick", self.tick.into()),
+            ("rev", (self.rev as i64).into()),
+            ("events", Value::List(self.events.iter().map(Event::to_value).collect())),
+            ("failed_advance", Value::List(self.failed_advance.iter().map(|t| (*t).into()).collect())),
+            ("partitions", partitions),
+        ]))
+    }
+
+    fn restore_checkpoint(&mut self, _checkpoint: &Value) -> Result<()> {
+        Ok(())
+    }
+}
+
+/// Fault-injectable live agency backed by `ExternalAnswers` (verifying live dispatch disabled on replay) that can
+/// inject deterministic one-shot failures at `commit_decisions`, `observe_events`, `apply_outcome` (either immediate
+/// B3 or terminal B4), and B6 `narrative_request`.
+#[derive(Clone)]
+struct PostB3Agency {
+    answers: nexus::record::ExternalAnswers,
+    live_calls: std::rc::Rc<std::cell::Cell<usize>>,
+    committed: Vec<String>,
+    aborted: Vec<String>,
+    observed: Vec<String>,
+    outcomes: Vec<(String, String)>,
+    narrative_seen: Vec<String>,
+    fail_commit_at_tx: Option<String>,
+    fail_observe_at_tick: Option<Tick>,
+    fail_apply_terminal_at_op: Option<String>,
+    fail_narrative_request_at_req: Option<String>,
+}
+
+impl PostB3Agency {
+    fn new() -> Self {
+        PostB3Agency {
+            answers: nexus::record::ExternalAnswers::recording(),
+            live_calls: std::rc::Rc::new(std::cell::Cell::new(0)),
+            committed: Vec::new(),
+            aborted: Vec::new(),
+            observed: Vec::new(),
+            outcomes: Vec::new(),
+            narrative_seen: Vec::new(),
+            fail_commit_at_tx: None,
+            fail_observe_at_tick: None,
+            fail_apply_terminal_at_op: None,
+            fail_narrative_request_at_req: None,
+        }
+    }
+
+    fn clear_faults(&mut self) {
+        self.fail_commit_at_tx = None;
+        self.fail_observe_at_tick = None;
+        self.fail_apply_terminal_at_op = None;
+        self.fail_narrative_request_at_req = None;
+    }
+}
+
+impl DecisionCollector for PostB3Agency {
+    fn collect_decisions(&mut self, tx_id: &str, tick: Tick, _world: &dyn Provider, _observer: &Observer, _budget: usize) -> Result<Vec<Intent>> {
+        let req = Value::map([("tick", tick.into()), ("observed", (self.observed.len() as i64).into())]);
+        let action = self.answers.ask("provider:postb3", &req, || {
+            self.live_calls.set(self.live_calls.get() + 1);
+            Ok("example:act".into())
+        })?;
+        let tx = tx_id.rsplit(':').next().unwrap_or(tx_id);
+        Ok(vec![Intent {
+            operation_id: format!("op:{tx}"),
+            issuer_id: "agency:1".into(),
+            actor_ref: Some("actor:1".into()),
+            action_type: action.as_str().unwrap_or("example:act").into(),
+            schema_version: 1,
+            effective_tick: Some(tick),
+            expected_revisions: BTreeMap::new(),
+            execution_epoch: None,
+            parameters: Value::map([("tick", tick.into())]),
+        }])
+    }
+
+    fn commit_decisions(&mut self, tx_id: &str) -> Result<()> {
+        if self.fail_commit_at_tx.as_deref() == Some(tx_id) {
+            self.fail_commit_at_tx = None;
+            return Err(NexusError::new(ErrorCode::ProviderUnavailable, format!("commit_decisions failed for {tx_id}")));
+        }
+        self.committed.push(tx_id.into());
+        Ok(())
+    }
+
+    fn abort_decisions(&mut self, tx_id: &str) -> Result<()> {
+        self.aborted.push(tx_id.into());
+        Ok(())
+    }
+
+    fn observe_events(&mut self, events: &[Event]) -> Result<()> {
+        if let Some(t) = self.fail_observe_at_tick {
+            if events.iter().any(|e| e.tick == t) {
+                self.fail_observe_at_tick = None;
+                return Err(NexusError::new(ErrorCode::ProviderUnavailable, format!("observe_events failed at tick {t}")));
+            }
+        }
+        self.observed.extend(events.iter().map(|e| e.event_id.clone()));
+        Ok(())
+    }
+
+    fn apply_outcome(&mut self, receipt: &Receipt) -> Result<()> {
+        if receipt.status.is_terminal() && self.fail_apply_terminal_at_op.as_deref() == Some(receipt.operation_id.as_str()) {
+            self.fail_apply_terminal_at_op = None;
+            return Err(NexusError::new(ErrorCode::ProviderUnavailable, format!("apply_outcome failed for {}", receipt.operation_id)));
+        }
+        self.outcomes.push((receipt.operation_id.clone(), receipt.status.as_str().into()));
+        Ok(())
+    }
+
+    fn narrative_request(&mut self, req: &NarrativeRequest) -> Result<InterventionDecision> {
+        if self.fail_narrative_request_at_req.as_deref() == Some(req.request_id.as_str()) {
+            self.fail_narrative_request_at_req = None;
+            return Err(NexusError::new(ErrorCode::ProviderUnavailable, format!("narrative_request failed for {}", req.request_id)));
+        }
+        self.narrative_seen.push(req.request_id.clone());
+        Ok(InterventionDecision::Accept)
+    }
+
+    fn state_hash(&self) -> Option<String> {
+        Some(nexus::json::hash(&Value::map([
+            ("committed", Value::List(self.committed.iter().map(|s| s.as_str().into()).collect())),
+            ("aborted", Value::List(self.aborted.iter().map(|s| s.as_str().into()).collect())),
+            ("observed", Value::List(self.observed.iter().map(|s| s.as_str().into()).collect())),
+            ("outcomes", Value::List(self.outcomes.iter().map(|(o, s)| Value::map([("op", o.as_str().into()), ("status", s.as_str().into())])).collect())),
+            ("narrative_seen", Value::List(self.narrative_seen.iter().map(|s| s.as_str().into()).collect())),
+        ])))
+    }
+}
+
+/// Fault-injectable narrative runner for B5 `run_epoch` and B6 (`register_decision_provider`, `submit`,
+/// `pending_requests`, `narrative_request`) post-B3 replay verification.
+#[derive(Clone, Default)]
+struct PostB3Narrative {
+    pending: Vec<Value>,
+    emit_on_tick: Option<(Tick, Value)>,
+    inputs: Vec<(String, String, Value)>,
+    fail_epoch_at_tick: Option<Tick>,
+    fail_submit_input_once: bool,
+}
+
+impl PostB3Narrative {
+    fn clear_faults(&mut self) {
+        self.fail_epoch_at_tick = None;
+        self.fail_submit_input_once = false;
+    }
+}
+
+impl NarrativeRunner for PostB3Narrative {
+    fn run_epoch(&mut self, world: &dyn Provider, _observer: &Observer, _budget: usize) -> Result<Value> {
+        let tick = world.get_frontier(nexus::journal::WORLD)?.tick;
+        if self.fail_epoch_at_tick == Some(tick) {
+            self.fail_epoch_at_tick = None;
+            return Err(NexusError::new(ErrorCode::ProviderUnavailable, format!("run_epoch failed at tick {tick}")));
+        }
+        if let Some((at, req)) = &self.emit_on_tick {
+            if *at == tick {
+                self.pending.push(req.clone());
+            }
+        }
+        Ok(Value::map([("tick", tick.into()), ("pending", (self.pending.len() as i64).into())]))
+    }
+
+    fn pending_requests(&self) -> Vec<Value> {
+        self.pending.clone()
+    }
+
+    fn submit_narrative_input(&mut self, operation_id: &str, input_type: &str, payload: Value) -> Result<Receipt> {
+        if self.fail_submit_input_once {
+            self.fail_submit_input_once = false;
+            return Err(NexusError::new(ErrorCode::ProviderUnavailable, format!("submit_narrative_input failed for {operation_id}")));
+        }
+        if let Some(req_id) = payload.get("request_id").and_then(Value::as_str) {
+            self.pending.retain(|p| p.get("request_id").and_then(Value::as_str) != Some(req_id));
+        }
+        self.inputs.push((operation_id.into(), input_type.into(), payload));
+        Ok(Receipt::new(operation_id, Status::Completed))
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PostB3Case {
+    B4ReadEvents,
+    B3CommitDecisions,
+    B4ObserveEvents,
+    B3ApplyOutcome,
+    B4ApplyOutcome,
+    B4SubmitNarrativeInput,
+    B5RunEpoch,
+    B6RegisterDecisionProvider,
+    B6SubmitFailedStep,
+    B6PendingRequests,
+    B6NarrativeRequest,
+}
+
+impl PostB3Case {
+    const ALL: [PostB3Case; 11] = [
+        PostB3Case::B4ReadEvents,
+        PostB3Case::B3CommitDecisions,
+        PostB3Case::B4ObserveEvents,
+        PostB3Case::B3ApplyOutcome,
+        PostB3Case::B4ApplyOutcome,
+        PostB3Case::B4SubmitNarrativeInput,
+        PostB3Case::B5RunEpoch,
+        PostB3Case::B6RegisterDecisionProvider,
+        PostB3Case::B6SubmitFailedStep,
+        PostB3Case::B6PendingRequests,
+        PostB3Case::B6NarrativeRequest,
+    ];
+}
+
+struct PostB3Fixture {
+    record: RunRecord,
+    reports: Vec<TickReport>,
+    start_world: PostB3World,
+    start_agency: PostB3Agency,
+    start_narrative: PostB3Narrative,
+    start_coord: Value,
+    end_world: PostB3World,
+    end_agency: PostB3Agency,
+    end_coord: Value,
+    live_in_run: usize,
+    tick2_frontier: Frontier,
+}
+
+fn run_post_b3_fixture(case: PostB3Case) -> PostB3Fixture {
+    let obs = Observer::unrestricted("coord");
+    let direct_req = Value::map([
+        ("request_id", "req:direct".into()),
+        ("target_adapter", "world".into()),
+        ("action_type", "example:direct".into()),
+        ("actor_id", "actor:1".into()),
+        ("graph_id", "graph:direct".into()),
+        ("parameters", Value::map([("k", 1.into())])),
+    ]);
+    let opp_req = Value::map([
+        ("request_id", "req:opp".into()),
+        ("target_adapter", "world".into()),
+        ("action_type", "example:opp".into()),
+        ("parameters", Value::map([("k", 2.into())])),
+    ]);
+    let bad_req = Value::map([
+        ("request_id", "req:bad".into()),
+        ("target_adapter", "world".into()),
+        ("action_type", 123.into()),
+    ]);
+    let mot_req = Value::map([
+        ("request_id", "req:mot".into()),
+        ("target_adapter", "world".into()),
+        ("action_type", "example:motivate".into()),
+        ("actor_id", "actor:1".into()),
+        ("graph_id", "graph:story".into()),
+        ("parameters", Value::map([("k", 3.into())])),
+    ]);
+
+    let mut world = PostB3World::new("world:1");
+    let mut comp = Composition::new("sess:postb3", &slots(), &[&world]).unwrap();
+    comp.coordinator.register_clock("host:clock");
+    let mut agency = PostB3Agency::new();
+    let mut narrative = PostB3Narrative::default();
+
+    match case {
+        PostB3Case::B4ReadEvents => world.fail_read_events_at = Some(2),
+        PostB3Case::B3CommitDecisions => agency.fail_commit_at_tx = Some("sess:postb3:tx:2".into()),
+        PostB3Case::B4ObserveEvents => agency.fail_observe_at_tick = Some(2),
+        PostB3Case::B3ApplyOutcome => agency.fail_apply_terminal_at_op = Some("op:2".into()),
+        PostB3Case::B4ApplyOutcome => {
+            world.queue_agency_intents = true;
+            agency.fail_apply_terminal_at_op = Some("op:2".into());
+        }
+        PostB3Case::B4SubmitNarrativeInput => {
+            // Tick 1 B6 submits `req:opp` to the world (which stays in outstanding_requests); tick 2 B4 delivers
+            // its terminal receipt via `submit_narrative_input`, which fails once after B3 commits.
+            narrative.emit_on_tick = Some((1, opp_req.clone()));
+            narrative.fail_submit_input_once = true;
+        }
+        PostB3Case::B5RunEpoch => narrative.fail_epoch_at_tick = Some(2),
+        PostB3Case::B6RegisterDecisionProvider => {
+            comp.assign_execution_authority("example:direct", Some("actor:1"), "graph:direct").unwrap();
+            world.fail_register_partition_at = Some(2);
+            narrative.emit_on_tick = Some((2, direct_req.clone()));
+        }
+        PostB3Case::B6SubmitFailedStep => {
+            world.fail_narrative_submit_at = Some(2);
+            narrative.emit_on_tick = Some((2, opp_req.clone()));
+            narrative.fail_submit_input_once = true;
+        }
+        PostB3Case::B6PendingRequests => {
+            narrative.emit_on_tick = Some((2, bad_req.clone()));
+            narrative.fail_submit_input_once = true;
+        }
+        PostB3Case::B6NarrativeRequest => {
+            narrative.emit_on_tick = Some((2, mot_req.clone()));
+            agency.fail_narrative_request_at_req = Some("req:mot".into());
+        }
+    }
+
+    let (start_world, start_agency, start_narrative, start_coord) = (world.clone(), agency.clone(), narrative.clone(), comp.checkpoint());
+    let mut record = comp.begin_run_with(&world, Some(&agency), versions(), Value::Null).unwrap();
+    let mut reports = Vec::new();
+    // Tick 1: clean successful tick before the fault.
+    reports.push(comp.step_tick_recorded(Some("host:clock"), &mut world, Some(&mut agency), Some(&mut narrative), &obs, 1, 100, &mut record).unwrap());
+    // Tick 2: world commits at B3, then the designated post-B3 barrier fails.
+    let err = comp
+        .step_tick_recorded(Some("host:clock"), &mut world, Some(&mut agency), Some(&mut narrative), &obs, 2, 100, &mut record)
+        .expect_err(&format!("{case:?}: tick 2 must fail post-B3"));
+    assert_eq!(err.code, ErrorCode::ProviderUnavailable, "{case:?}: {err:?}");
+    assert_eq!(world.tick, 2, "{case:?}: world committed B3 before the post-B3 failure");
+    let tick2_frontier = world.frontier();
+    // Tick 3: recovery tick; Tick 4: subsequent clean successful tick.
+    reports.push(comp.step_tick_recorded(Some("host:clock"), &mut world, Some(&mut agency), Some(&mut narrative), &obs, 3, 100, &mut record).unwrap());
+    reports.push(comp.step_tick_recorded(Some("host:clock"), &mut world, Some(&mut agency), Some(&mut narrative), &obs, 4, 100, &mut record).unwrap());
+    record.external_answers = agency.answers.recorded();
+    let live_in_run = agency.live_calls.get();
+    let end_coord = comp.checkpoint();
+    PostB3Fixture {
+        record,
+        reports,
+        start_world,
+        start_agency,
+        start_narrative,
+        start_coord,
+        end_world: world,
+        end_agency: agency,
+        end_coord,
+        live_in_run,
+        tick2_frontier,
+    }
+}
+
+fn replay_via_step(
+    record: &RunRecord,
+    start_coord: &Value,
+    world: &mut PostB3World,
+    agency: &mut PostB3Agency,
+    narrative: &mut PostB3Narrative,
+) -> std::result::Result<(Vec<TickReport>, usize, Value), Divergence> {
+    let mut comp = Composition::new("sess:postb3", &slots(), &[&*world]).unwrap();
+    comp.restore(start_coord).unwrap();
+    agency.answers = nexus::record::ExternalAnswers::replaying(&record.external_answers);
+    let ext = agency.answers.clone();
+    let mut replay = comp.replay_begin(record, world, Some(&*agency), &versions(), &Value::Null).unwrap()?;
+    let mut reports = Vec::new();
+    let mut failed = 0usize;
+    while let Some((_, _)) = replay.peek() {
+        let stepped = replay.step(&mut comp, world, Some(&mut *agency), Some(&mut *narrative), Some(&ext)).unwrap();
+        if let Some(d) = stepped.divergence {
+            return Err(d);
+        }
+        match stepped.result {
+            Ok(rep) => reports.push(rep),
+            Err(_) => failed += 1,
+        }
+    }
+    if let Some(d) = replay.finish(&comp, Some(&ext)).unwrap() {
+        return Err(d);
+    }
+    Ok((reports, failed, comp.checkpoint()))
+}
+
+#[test]
+fn nx03_t4_sys08_post_b3_barrier_failures_replay_identically_across_every_barrier_and_api() {
+    // NX-03.T4 + SYS-08 + NEXUS §19 / I-18: a tick in which the world commits at B3 and then fails at a post-B3
+    // barrier (B3/B4 commit_decisions, apply_outcome, B4 read_events, observe_events, final-receipt apply_outcome,
+    // submit_narrative_input, B5 run_epoch, B6 register_decision_provider, submit, pending_requests,
+    // narrative_request) records `world_frontier: Some(f)` on `StepOutcome::Failed` (RunRecord format version 2),
+    // replays identically through `Composition::replay`, `Composition::replay_with`, and `Composition::replay_begin` +
+    // `Replay::step` when the same fault recurs at the same frontier, and reports the first divergence at that step
+    // when the fault does not recur. Unchanged successful ticks (and B6 `world.submit` failures handled as committed
+    // task failures) stay identical.
+    for case in PostB3Case::ALL {
+        let fx = run_post_b3_fixture(case);
+
+        // Serialized RunRecord uses RUN_RECORD_VERSION (2), persists `world_frontier` on the post-B3 failed step, and
+        // round-trips identically through canonical JSON.
+        let encoded_val = fx.record.to_value();
+        assert_eq!(encoded_val.get("version").and_then(Value::as_int), Some(nexus::record::RUN_RECORD_VERSION), "{case:?}: format version 2");
+        let step2_val = &encoded_val.get("entries").and_then(Value::as_list).unwrap()[1];
+        assert_eq!(
+            step2_val.get("outcome").and_then(|o| o.get("world_frontier")),
+            Some(&fx.tick2_frontier.to_value()),
+            "{case:?}: serialized failed step carries the B3 committed world_frontier"
+        );
+        let restored = RunRecord::from_value(&nexus::json::parse(&nexus::json::encode(&encoded_val)).unwrap()).unwrap();
+        assert_eq!(restored, fx.record, "{case:?}: RunRecord round-trips losslessly");
+        match &restored.entries[1] {
+            RunEntry::Step(s) => match &s.outcome {
+                StepOutcome::Failed { code, world_frontier, .. } => {
+                    assert_eq!(*code, ErrorCode::ProviderUnavailable, "{case:?}");
+                    assert_eq!(world_frontier.as_ref(), Some(&fx.tick2_frontier), "{case:?}: in-memory frontier matches B3 commit");
+                }
+                other => panic!("{case:?}: expected Failed at entry 1, got {other:?}"),
+            },
+            other => panic!("{case:?}: expected Step at entry 1, got {other:?}"),
+        }
+
+        // 1. Composition::replay (recorded collector + recorded narrative, live dispatch disabled).
+        let mut world_r1 = fx.start_world.clone();
+        let replayed = Composition::replay(&restored, &slots(), &mut world_r1, None, &versions(), &Value::Null)
+            .unwrap()
+            .unwrap_or_else(|d| panic!("{case:?}: Composition::replay reported spurious divergence: {d:?}"));
+        assert_eq!(replayed, fx.reports, "{case:?}: Composition::replay reports");
+        assert_eq!(world_r1.state_hash(), fx.end_world.state_hash(), "{case:?}: Composition::replay final world hash");
+
+        // 2. Composition::replay_with (live agency with ExternalAnswers + live narrative branch).
+        let mut world_r2 = fx.start_world.clone();
+        let mut agency_r2 = fx.start_agency.clone();
+        agency_r2.answers = nexus::record::ExternalAnswers::replaying(&restored.external_answers);
+        let ext_r2 = agency_r2.answers.clone();
+        let mut nar_r2 = fx.start_narrative.clone();
+        let parts = nexus::record::ReplayParts { agency: Some(&mut agency_r2), narrative: Some(&mut nar_r2), answers: Some(&ext_r2) };
+        let replayed_live = Composition::replay_with(&restored, &slots(), &mut world_r2, parts, &versions(), &Value::Null)
+            .unwrap()
+            .unwrap_or_else(|d| panic!("{case:?}: Composition::replay_with reported spurious divergence: {d:?}"));
+        assert_eq!(replayed_live, fx.reports, "{case:?}: Composition::replay_with reports");
+        assert_eq!(world_r2.state_hash(), fx.end_world.state_hash(), "{case:?}: replay_with world hash");
+        assert_eq!(agency_r2.state_hash(), fx.end_agency.state_hash(), "{case:?}: replay_with agency hash");
+        assert_eq!(fx.end_agency.live_calls.get(), fx.live_in_run, "{case:?}: live dispatch disabled on replay_with");
+
+        // 3. Composition::replay_begin + Replay::step + Replay::finish (host-driven replay).
+        let mut world_r3 = fx.start_world.clone();
+        let mut agency_r3 = fx.start_agency.clone();
+        let mut nar_r3 = fx.start_narrative.clone();
+        let (host_reports, failed_replayed, coord_r3) = replay_via_step(&restored, &fx.start_coord, &mut world_r3, &mut agency_r3, &mut nar_r3)
+            .unwrap_or_else(|d| panic!("{case:?}: Replay::step reported spurious divergence: {d:?}"));
+        assert_eq!(failed_replayed, 1, "{case:?}: exactly one failed step replayed");
+        assert_eq!(host_reports, fx.reports, "{case:?}: Replay::step reports");
+        assert_eq!(world_r3.state_hash(), fx.end_world.state_hash(), "{case:?}: Replay::step world hash");
+        assert_eq!(agency_r3.state_hash(), fx.end_agency.state_hash(), "{case:?}: Replay::step agency hash");
+        assert_eq!(coord_r3.get("state_hash"), fx.end_coord.get("state_hash"), "{case:?}: Replay::step coordinator hash");
+
+        // 4. Negative case (replay_with): when the fault does not recur on replay, first divergence is at tick 2 (entry 1).
+        let mut world_nf = fx.start_world.clone();
+        world_nf.clear_faults();
+        let mut agency_nf = fx.start_agency.clone();
+        agency_nf.clear_faults();
+        agency_nf.answers = nexus::record::ExternalAnswers::replaying(&restored.external_answers);
+        let ext_nf = agency_nf.answers.clone();
+        let mut nar_nf = fx.start_narrative.clone();
+        nar_nf.clear_faults();
+        let parts_nf = nexus::record::ReplayParts { agency: Some(&mut agency_nf), narrative: Some(&mut nar_nf), answers: Some(&ext_nf) };
+        let d = Composition::replay_with(&restored, &slots(), &mut world_nf, parts_nf, &versions(), &Value::Null)
+            .unwrap()
+            .expect_err(&format!("{case:?}: replay_with with suppressed fault must diverge at tick 2"));
+        assert_eq!((d.entry, d.report.tick), (Some(1), 2), "{case:?}: replay_with divergence at tick 2 entry 1: {d:?}");
+        assert_eq!(d.expected_frontier.as_ref(), Some(&fx.tick2_frontier), "{case:?}: expected_frontier reported");
+        assert_eq!(d.actual_frontier.as_ref(), Some(&fx.tick2_frontier), "{case:?}: actual_frontier reported");
+
+        // 5. Negative case (Replay::step): host-driven replay with fault suppressed also diverges at tick 2 (entry 1).
+        let mut world_nf2 = fx.start_world.clone();
+        world_nf2.clear_faults();
+        let mut agency_nf2 = fx.start_agency.clone();
+        agency_nf2.clear_faults();
+        let mut nar_nf2 = fx.start_narrative.clone();
+        nar_nf2.clear_faults();
+        let d_step = replay_via_step(&restored, &fx.start_coord, &mut world_nf2, &mut agency_nf2, &mut nar_nf2)
+            .expect_err(&format!("{case:?}: Replay::step with suppressed fault must diverge at tick 2"));
+        assert_eq!((d_step.entry, d_step.report.tick), (Some(1), 2), "{case:?}: Replay::step divergence at tick 2 entry 1: {d_step:?}");
+
+        // 6. Negative case (Composition::replay): world-originated faults suppressed on the world branch (and B5
+        //    fault suppressed on a live narrative branch) diverge at tick 2 (entry 1) via Composition::replay too.
+        if matches!(case, PostB3Case::B4ReadEvents | PostB3Case::B6RegisterDecisionProvider | PostB3Case::B6SubmitFailedStep) {
+            let mut world_nf3 = fx.start_world.clone();
+            world_nf3.clear_faults();
+            let d_rep = Composition::replay(&restored, &slots(), &mut world_nf3, None, &versions(), &Value::Null)
+                .unwrap()
+                .expect_err(&format!("{case:?}: Composition::replay with suppressed world fault must diverge at tick 2"));
+            assert_eq!((d_rep.entry, d_rep.report.tick), (Some(1), 2), "{case:?}: Composition::replay divergence: {d_rep:?}");
+        } else if case == PostB3Case::B5RunEpoch {
+            let mut world_nf3 = fx.start_world.clone();
+            let mut nar_nf3 = fx.start_narrative.clone();
+            nar_nf3.clear_faults();
+            let d_rep = Composition::replay(&restored, &slots(), &mut world_nf3, Some(&mut nar_nf3), &versions(), &Value::Null)
+                .unwrap()
+                .expect_err("B5RunEpoch: Composition::replay with suppressed narrative fault must diverge at tick 2");
+            assert_eq!((d_rep.entry, d_rep.report.tick, d_rep.report.component.as_str()), (Some(1), 2, "step"), "{d_rep:?}");
+        }
+    }
+
+    // Also verify B6 `world.submit` failing when `submit_narrative_input` succeeds (committed step with routed failure)
+    // and a clean run with zero faults: both replay identically across all 3 APIs, and suppressing the B6 submit fault
+    // diverges at tick 2.
+    let obs = Observer::unrestricted("coord");
+    let opp_req = Value::map([
+        ("request_id", "req:opp_handled".into()),
+        ("target_adapter", "world".into()),
+        ("action_type", "example:opp".into()),
+        ("parameters", Value::map([("k", 9.into())])),
+    ]);
+    let mut world = PostB3World::new("world:1");
+    world.fail_narrative_submit_at = Some(2);
+    let mut comp = Composition::new("sess:postb3", &slots(), &[&world]).unwrap();
+    comp.coordinator.register_clock("host:clock");
+    let mut agency = PostB3Agency::new();
+    let mut narrative = PostB3Narrative { emit_on_tick: Some((2, opp_req)), ..PostB3Narrative::default() };
+    let (sw, sa, sn, sc) = (world.clone(), agency.clone(), narrative.clone(), comp.checkpoint());
+    let mut record = comp.begin_run_with(&world, Some(&agency), versions(), Value::Null).unwrap();
+    let mut reports = Vec::new();
+    for tick in 1..=3 {
+        reports.push(comp.step_tick_recorded(Some("host:clock"), &mut world, Some(&mut agency), Some(&mut narrative), &obs, tick, 100, &mut record).unwrap());
+    }
+    record.external_answers = agency.answers.recorded();
+    assert_eq!(reports[1].routed_requests[0].get("outcome").and_then(Value::as_str), Some("PROVIDER_UNAVAILABLE"));
+    assert_eq!(reports[1].routed_requests[0].get("status").and_then(Value::as_str), Some("failed"));
+    assert_eq!(Composition::replay(&record, &slots(), &mut sw.clone(), None, &versions(), &Value::Null).unwrap().unwrap(), reports);
+    let (step_reps, failed, _) = replay_via_step(&record, &sc, &mut sw.clone(), &mut sa.clone(), &mut sn.clone()).unwrap();
+    assert_eq!((failed, step_reps), (0, reports));
+    let mut sw_nf = sw.clone();
+    sw_nf.clear_faults();
+    let d = Composition::replay(&record, &slots(), &mut sw_nf, None, &versions(), &Value::Null).unwrap().expect_err("suppressed B6 submit fault diverges");
+    assert_eq!((d.entry, d.report.tick, d.report.component.as_str()), (Some(1), 2, "world"), "{d:?}");
+
+    // Unchanged clean successful ticks (no faults at all): version 2, replays identically across all 3 APIs.
+    let mut clean_w = PostB3World::new("world:1");
+    let mut clean_c = Composition::new("sess:postb3", &slots(), &[&clean_w]).unwrap();
+    clean_c.coordinator.register_clock("host:clock");
+    let mut clean_a = PostB3Agency::new();
+    let mut clean_n = PostB3Narrative::default();
+    let (cw0, ca0, cn0, cc0) = (clean_w.clone(), clean_a.clone(), clean_n.clone(), clean_c.checkpoint());
+    let mut clean_rec = clean_c.begin_run_with(&clean_w, Some(&clean_a), versions(), Value::Null).unwrap();
+    let mut clean_reps = Vec::new();
+    for tick in 1..=3 {
+        clean_reps.push(clean_c.step_tick_recorded(Some("host:clock"), &mut clean_w, Some(&mut clean_a), Some(&mut clean_n), &obs, tick, 100, &mut clean_rec).unwrap());
+    }
+    clean_rec.external_answers = clean_a.answers.recorded();
+    assert_eq!(clean_rec.to_value().get("version").and_then(Value::as_int), Some(nexus::record::RUN_RECORD_VERSION));
+    assert_eq!(Composition::replay(&clean_rec, &slots(), &mut cw0.clone(), None, &versions(), &Value::Null).unwrap().unwrap(), clean_reps);
+    let (clean_step_reps, clean_failed, _) = replay_via_step(&clean_rec, &cc0, &mut cw0.clone(), &mut ca0.clone(), &mut cn0.clone()).unwrap();
+    assert_eq!((clean_failed, clean_step_reps), (0, clean_reps));
+}
+
+/// Converts a version 2 `RunRecord` value into the version 1 shape written before `StepOutcome::Failed::world_frontier`
+/// existed: sets `"version": 1` and strips `"world_frontier"` from every failed step's `outcome`.
+fn downgrade_record_to_v1(record: &RunRecord) -> Value {
+    let mut v = record.to_value();
+    if let Value::Map(m) = &mut v {
+        m.insert("version".into(), 1.into());
+        if let Some(Value::List(entries)) = m.get_mut("entries") {
+            for e in entries {
+                if let Value::Map(em) = e {
+                    if let Some(Value::Map(om)) = em.get_mut("outcome") {
+                        if om.get("committed").and_then(Value::as_bool) == Some(false) {
+                            om.remove("world_frontier");
+                        }
+                    }
+                }
+            }
+        }
+    }
+    v
+}
+
+#[test]
+fn nx03_t4_sys08_run_record_v1_migration_and_version_validation() {
+    // GEN-06 + NEXUS §19: RunRecord format version 1 records (written before `StepOutcome::Failed` carried
+    // `world_frontier`) are migrated on load by `RunRecord::from_value`: each failed step loads with
+    // `world_frontier: None`, and replay compares such a failed step on its failure code and component hashes only
+    // without treating `None != Some(f)` as a spurious frontier divergence — while still catching real world-hash,
+    // failure-code, pre-B3/post-B3, and suppressed-fault divergences. Re-serializing writes version 2 and remains
+    // replayable; unknown versions and malformed `world_frontier` values are rejected with `InvalidSchema`.
+    for case in [PostB3Case::B4ReadEvents, PostB3Case::B6RegisterDecisionProvider] {
+        let fx = run_post_b3_fixture(case);
+        let v1_val = downgrade_record_to_v1(&fx.record);
+        assert_eq!(v1_val.get("version").and_then(Value::as_int), Some(1));
+        let migrated = RunRecord::from_value(&v1_val).expect("version 1 record migrates on load");
+        match &migrated.entries[1] {
+            RunEntry::Step(s) => match &s.outcome {
+                StepOutcome::Failed { code, world_frontier, .. } => {
+                    assert_eq!(*code, ErrorCode::ProviderUnavailable);
+                    assert_eq!(*world_frontier, None, "{case:?}: v1 migrated failed step carries no frontier");
+                }
+                other => panic!("{case:?}: expected Failed, got {other:?}"),
+            },
+            other => panic!("{case:?}: expected Step, got {other:?}"),
+        }
+
+        // Faithful replay of the migrated v1 record matches across all 3 NEXUS replay APIs.
+        let mut w1 = fx.start_world.clone();
+        assert_eq!(Composition::replay(&migrated, &slots(), &mut w1, None, &versions(), &Value::Null).unwrap().unwrap(), fx.reports);
+        assert_eq!(w1.state_hash(), fx.end_world.state_hash());
+
+        let mut w2 = fx.start_world.clone();
+        let mut a2 = fx.start_agency.clone();
+        a2.answers = nexus::record::ExternalAnswers::replaying(&migrated.external_answers);
+        let ext2 = a2.answers.clone();
+        let mut n2 = fx.start_narrative.clone();
+        let parts2 = nexus::record::ReplayParts { agency: Some(&mut a2), narrative: Some(&mut n2), answers: Some(&ext2) };
+        assert_eq!(Composition::replay_with(&migrated, &slots(), &mut w2, parts2, &versions(), &Value::Null).unwrap().unwrap(), fx.reports);
+
+        let (reps3, failed3, _) = replay_via_step(&migrated, &fx.start_coord, &mut fx.start_world.clone(), &mut fx.start_agency.clone(), &mut fx.start_narrative.clone()).unwrap();
+        assert_eq!(failed3, 1);
+        assert_eq!(reps3, fx.reports);
+
+        // Re-serializing the migrated record writes version 2 (still omitting `world_frontier` on the migrated step)
+        // and reloads/replays identically.
+        let reserialized = migrated.to_value();
+        assert_eq!(reserialized.get("version").and_then(Value::as_int), Some(nexus::record::RUN_RECORD_VERSION));
+        let reloaded = RunRecord::from_value(&reserialized).unwrap();
+        assert_eq!(reloaded, migrated);
+        assert_eq!(Composition::replay(&reloaded, &slots(), &mut fx.start_world.clone(), None, &versions(), &Value::Null).unwrap().unwrap(), fx.reports);
+
+        // Divergent replay of the migrated v1 record: suppressed fault still caught at tick 2.
+        let mut w_nf = fx.start_world.clone();
+        w_nf.clear_faults();
+        let d_nf = Composition::replay(&migrated, &slots(), &mut w_nf, None, &versions(), &Value::Null).unwrap().expect_err("v1 suppressed fault diverges");
+        assert_eq!((d_nf.entry, d_nf.report.tick), (Some(1), 2), "{case:?}: {d_nf:?}");
+
+        // Divergent replay of the migrated v1 record: failing BEFORE B3 instead of after B3 still caught by world hash!
+        let mut w_pre = fx.start_world.clone();
+        w_pre.clear_faults();
+        w_pre.fail_advance_once_at.insert(2);
+        let d_pre = Composition::replay(&migrated, &slots(), &mut w_pre, None, &versions(), &Value::Null)
+            .unwrap()
+            .expect_err("v1 pre-B3 failure instead of post-B3 diverges on world hash");
+        assert_eq!((d_pre.entry, d_pre.report.tick, d_pre.report.component.as_str()), (Some(1), 2, "world"), "{case:?}: {d_pre:?}");
+    }
+
+    // Legacy v1 pre-B3 failure record also migrates and replays cleanly, and diverges when B3 spuriously commits.
+    let obs = Observer::unrestricted("coord");
+    let mut world = PostB3World::new("world:1");
+    world.fail_advance_once_at.insert(2);
+    let mut comp = Composition::new("sess:postb3", &slots(), &[&world]).unwrap();
+    comp.coordinator.register_clock("host:clock");
+    let mut agency = PostB3Agency::new();
+    let (sw, sa, sc) = (world.clone(), agency.clone(), comp.checkpoint());
+    let mut rec = comp.begin_run_with(&world, Some(&agency), versions(), Value::Null).unwrap();
+    let mut reps = Vec::new();
+    reps.push(comp.step_tick_recorded(Some("host:clock"), &mut world, Some(&mut agency), None, &obs, 1, 100, &mut rec).unwrap());
+    assert_eq!(comp.step_tick_recorded(Some("host:clock"), &mut world, Some(&mut agency), None, &obs, 2, 100, &mut rec).unwrap_err().code, ErrorCode::ProviderUnavailable);
+    reps.push(comp.step_tick_recorded(Some("host:clock"), &mut world, Some(&mut agency), None, &obs, 2, 100, &mut rec).unwrap());
+    rec.external_answers = agency.answers.recorded();
+    let v1_pre = RunRecord::from_value(&downgrade_record_to_v1(&rec)).unwrap();
+    assert_eq!(Composition::replay(&v1_pre, &slots(), &mut sw.clone(), None, &versions(), &Value::Null).unwrap().unwrap(), reps);
+    let mut sw_nf = sw.clone();
+    sw_nf.clear_faults();
+    let d = Composition::replay(&v1_pre, &slots(), &mut sw_nf, None, &versions(), &Value::Null).unwrap().expect_err("v1 pre-B3 suppressed fault diverges");
+    assert_eq!((d.entry, d.report.tick, d.report.component.as_str()), (Some(1), 2, "world"), "{d:?}");
+    let _ = (sa, sc);
+
+    // Unsupported format versions and malformed `world_frontier` on a failed step are refused with InvalidSchema.
+    let base = rec.to_value();
+    for bad_ver in [Value::from(0), Value::from(3), Value::from("2"), Value::Null] {
+        let mut bad = base.clone();
+        if let Value::Map(m) = &mut bad {
+            m.insert("version".into(), bad_ver);
+        }
+        assert_eq!(RunRecord::from_value(&bad).unwrap_err().code, ErrorCode::InvalidSchema);
+    }
+    let mut bad_frontier = base.clone();
+    if let Value::Map(m) = &mut bad_frontier {
+        if let Some(Value::List(entries)) = m.get_mut("entries") {
+            if let Value::Map(em) = &mut entries[1] {
+                if let Some(Value::Map(om)) = em.get_mut("outcome") {
+                    om.insert("world_frontier".into(), "not-a-frontier".into());
+                }
+            }
+        }
+    }
+    assert_eq!(RunRecord::from_value(&bad_frontier).unwrap_err().code, ErrorCode::InvalidSchema);
+}
+
+#[test]
+fn nx03_t4_sys08_v2_failed_step_frontier_and_boundary_divergences() {
+    // NEXUS §19, I-18, NX-03.T4, SYS-08: proves `StepOutcome::Failed::world_frontier` is actively enforced in v2
+    // records — not ignored — and catches every boundary and frontier divergence accurately:
+    // (1) tampered `world_frontier` with identical `world` hash reports `"world"` divergence with both frontiers;
+    // (2) post-B3 failure recorded (`world_frontier: Some(f)`) replayed as pre-B3 failure (`trace: None`) reports
+    //     `"world"` divergence with `expected_frontier: Some(f), actual_frontier: None`;
+    // (3) pre-B3 failure recorded (`world_frontier: None`, omitted in JSON) replayed as B3 commit reports `"world"`
+    //     divergence with `expected_frontier: None, actual_frontier: Some(f)`;
+    // (4) post-B3 failure replayed at a DIFFERENT barrier with the SAME error code (`B4` -> `B5`) reports divergence
+    //     at tick 2 (caught by `"agency"` mismatch in `replay` and `"coordinator"` hash in live replay);
+    // (5) post-B3 failure replayed at the SAME barrier with a DIFFERENT error code (`ProviderUnavailable` -> `Internal`)
+    //     reports `"step"` divergence with `expected_frontier == actual_frontier == Some(f)`.
+    let fx = run_post_b3_fixture(PostB3Case::B4ReadEvents);
+
+    // (1) Tamper ONLY `world_frontier` on the v2 failed step (keep component_hashes["world"] untouched!):
+    //     `compare_step` must report a `"world"` divergence with the expected and actual frontiers.
+    let mut tampered = fx.record.clone();
+    let fake_frontier = Frontier { revision: Revision("r999".into()), cursor: fx.tick2_frontier.cursor, tick: fx.tick2_frontier.tick };
+    if let RunEntry::Step(s) = &mut tampered.entries[1] {
+        if let StepOutcome::Failed { world_frontier, .. } = &mut s.outcome {
+            *world_frontier = Some(fake_frontier.clone());
+        }
+    }
+    let d1 = Composition::replay(&tampered, &slots(), &mut fx.start_world.clone(), None, &versions(), &Value::Null)
+        .unwrap()
+        .expect_err("tampered world_frontier on v2 failed step must diverge even when world hash matches");
+    assert_eq!((d1.entry, d1.report.tick, d1.report.component.as_str()), (Some(1), 2, "world"), "{d1:?}");
+    assert_eq!(d1.expected_frontier.as_ref(), Some(&fake_frontier));
+    assert_eq!(d1.actual_frontier.as_ref(), Some(&fx.tick2_frontier));
+    let d1_step = replay_via_step(&tampered, &fx.start_coord, &mut fx.start_world.clone(), &mut fx.start_agency.clone(), &mut fx.start_narrative.clone())
+        .expect_err("Replay::step also catches tampered world_frontier");
+    assert_eq!((d1_step.entry, d1_step.report.component.as_str(), d1_step.expected_frontier.as_ref(), d1_step.actual_frontier.as_ref()), (Some(1), "world", Some(&fake_frontier), Some(&fx.tick2_frontier)));
+
+    // (2) Post-B3 failure recorded (`Some(f2)`), replay fails BEFORE B3 (`None`) with the SAME error code.
+    let mut w_pre = fx.start_world.clone();
+    w_pre.clear_faults();
+    w_pre.fail_advance_once_at.insert(2);
+    let d2 = Composition::replay(&fx.record, &slots(), &mut w_pre, None, &versions(), &Value::Null)
+        .unwrap()
+        .expect_err("failing before B3 when record committed at B3 must diverge");
+    assert_eq!((d2.entry, d2.report.tick, d2.report.component.as_str()), (Some(1), 2, "world"), "{d2:?}");
+    assert_eq!(d2.expected_frontier.as_ref(), Some(&fx.tick2_frontier));
+    assert_eq!(d2.actual_frontier, None);
+
+    // (3) Pre-B3 failure recorded (`world_frontier: None`, omitted in JSON), replay spuriously commits at B3.
+    let obs = Observer::unrestricted("coord");
+    let mut w = PostB3World::new("world:1");
+    w.fail_advance_once_at.insert(2);
+    let mut comp = Composition::new("sess:postb3", &slots(), &[&w]).unwrap();
+    comp.coordinator.register_clock("host:clock");
+    let mut ag = PostB3Agency::new();
+    let sw = w.clone();
+    let mut pre_rec = comp.begin_run_with(&w, Some(&ag), versions(), Value::Null).unwrap();
+    comp.step_tick_recorded(Some("host:clock"), &mut w, Some(&mut ag), None, &obs, 1, 100, &mut pre_rec).unwrap();
+    assert_eq!(comp.step_tick_recorded(Some("host:clock"), &mut w, Some(&mut ag), None, &obs, 2, 100, &mut pre_rec).unwrap_err().code, ErrorCode::ProviderUnavailable);
+    comp.step_tick_recorded(Some("host:clock"), &mut w, Some(&mut ag), None, &obs, 2, 100, &mut pre_rec).unwrap();
+    let pre_val = pre_rec.to_value();
+    let pre_step2 = &pre_val.get("entries").and_then(Value::as_list).unwrap()[1];
+    assert_eq!(pre_step2.get("outcome").and_then(|o| o.get("world_frontier")), None, "pre-B3 failed step omits world_frontier in JSON");
+    assert!(Composition::replay(&pre_rec, &slots(), &mut sw.clone(), None, &versions(), &Value::Null).unwrap().is_ok());
+    let mut sw_commit = sw.clone();
+    sw_commit.clear_faults();
+    let d3 = Composition::replay(&pre_rec, &slots(), &mut sw_commit, None, &versions(), &Value::Null)
+        .unwrap()
+        .expect_err("pre-B3 failure that spuriously commits at B3 on replay must diverge");
+    assert_eq!((d3.entry, d3.report.tick, d3.report.component.as_str()), (Some(1), 2, "world"), "{d3:?}");
+    assert_eq!(d3.expected_frontier, None);
+    assert_eq!(d3.actual_frontier.as_ref().map(|f| f.tick), Some(2));
+
+    // (4) Same frontier, same world hash, same ErrorCode::ProviderUnavailable, DIFFERENT barrier (B4 -> B5):
+    //     (a) with live agency, passing B4 delivers events the original never delivered -> caught at `"agency"`;
+    //     (b) with no agency, coordinator still catches it at `"coordinator"` (barrier 5 vs 4 + moved world_cursor).
+    let mut w_b5 = fx.start_world.clone();
+    w_b5.clear_faults();
+    let mut a_b5 = fx.start_agency.clone();
+    let mut n_b5 = fx.start_narrative.clone();
+    n_b5.fail_epoch_at_tick = Some(2);
+    let d4a = replay_via_step(&fx.record, &fx.start_coord, &mut w_b5, &mut a_b5, &mut n_b5)
+        .expect_err("same error code at B5 instead of B4 with live agency must diverge");
+    assert_eq!((d4a.entry, d4a.report.tick, d4a.report.component.as_str()), (Some(1), 2, "agency"), "{d4a:?}");
+    assert_eq!(d4a.expected_frontier.as_ref(), Some(&fx.tick2_frontier));
+    assert_eq!(d4a.actual_frontier.as_ref(), Some(&fx.tick2_frontier));
+
+    let mut w_no_ag = PostB3World::new("world:1");
+    w_no_ag.fail_read_events_at = Some(2);
+    let mut comp_no_ag = Composition::new("sess:postb3", &slots(), &[&w_no_ag]).unwrap();
+    comp_no_ag.coordinator.register_clock("host:clock");
+    let mut nar_no_ag = PostB3Narrative::default();
+    let sw_no_ag = w_no_ag.clone();
+    let sn_no_ag = nar_no_ag.clone();
+    let mut rec_no_ag = comp_no_ag.begin_run(&w_no_ag, versions(), Value::Null).unwrap();
+    comp_no_ag.step_tick_recorded(Some("host:clock"), &mut w_no_ag, None, Some(&mut nar_no_ag), &obs, 1, 100, &mut rec_no_ag).unwrap();
+    assert_eq!(
+        comp_no_ag.step_tick_recorded(Some("host:clock"), &mut w_no_ag, None, Some(&mut nar_no_ag), &obs, 2, 100, &mut rec_no_ag).unwrap_err().code,
+        ErrorCode::ProviderUnavailable
+    );
+    let f2_no_ag = w_no_ag.frontier();
+    let mut w_b5_no_ag = sw_no_ag.clone();
+    w_b5_no_ag.clear_faults();
+    let mut n_b5_no_ag = sn_no_ag.clone();
+    n_b5_no_ag.fail_epoch_at_tick = Some(2);
+    let d4b = Composition::replay(&rec_no_ag, &slots(), &mut w_b5_no_ag, Some(&mut n_b5_no_ag), &versions(), &Value::Null)
+        .unwrap()
+        .expect_err("same error code at B5 instead of B4 with no agency must diverge at coordinator");
+    assert_eq!((d4b.entry, d4b.report.tick, d4b.report.component.as_str()), (Some(1), 2, "coordinator"), "{d4b:?}");
+    assert_eq!(d4b.expected_frontier.as_ref(), Some(&f2_no_ag));
+    assert_eq!(d4b.actual_frontier.as_ref(), Some(&f2_no_ag));
+
+    // (5) Same frontier, same world hash, same barrier (B4 read_events), DIFFERENT ErrorCode (`Internal`):
+    //     reports `"step"` divergence with expected/actual error codes and matching frontiers.
+    let mut w_code = fx.start_world.clone();
+    w_code.fail_read_events_code = ErrorCode::Internal;
+    let d5 = Composition::replay(&fx.record, &slots(), &mut w_code, None, &versions(), &Value::Null)
+        .unwrap()
+        .expect_err("different error code at same post-B3 barrier must diverge");
+    assert_eq!((d5.entry, d5.report.tick, d5.report.component.as_str()), (Some(1), 2, "step"), "{d5:?}");
+    assert_eq!((d5.report.expected.as_str(), d5.report.actual.as_str()), ("PROVIDER_UNAVAILABLE", "INTERNAL"));
+    assert_eq!(d5.expected_frontier.as_ref(), Some(&fx.tick2_frontier));
+    assert_eq!(d5.actual_frontier.as_ref(), Some(&fx.tick2_frontier));
+}

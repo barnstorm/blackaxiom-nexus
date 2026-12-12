@@ -364,7 +364,10 @@ its findings and what closes it). Since then (fix round 4, D10 and verify round 
   again with the record's and reports a difference as the first divergence (nexus `768a6da`).
 - **The host's recorder is NEXUS's** (host `1b32cd0`, NX-03, SYS-08). `start_recording` begins NEXUS's `RunRecord`
   (`Composition::begin_run_with`), every host call goes into it with `Composition::input_recorded` and every step with
-  `Composition::step_tick_recorded`; `replay_recording` replays it on the session's own composition with
+  `Composition::step_tick_recorded` (format version 2, `RUN_RECORD_VERSION`, carrying `world_frontier` on
+  `StepOutcome::Failed` whenever the world committed at B3 before a B4, B5, or B6 failure; version 1 records omitting
+  that field migrate on load and compare failed steps without a frontier on their failure and hashes only);
+  `replay_recording` replays it on the session's own composition with
   `replay_begin`, `Replay::host_input`, `Replay::step` and `finish`, so every divergence is NEXUS's, by NEXUS's
   component names. The session keeps beside each step only what is its own: the narrative's hash, the events each
   journal gained, the world's answers to its commands, what each part was shown, and the answers its chooser, promotion

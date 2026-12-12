@@ -2347,8 +2347,9 @@ impl Composition {
     /// the caller, the target, the work budget and the observer; the scheduling as it stood
     /// ([`RecordedStep::scheduling`]); every call the agency and the narrative received, with its answer (each is
     /// wrapped in a [`RecordedCollector`] or a [`RecordedNarrative`] for the step); how the step ended, with a
-    /// [`TickRecord`] for a tick that committed; and the canonical hashes of the world and the coordinator after it,
-    /// with their composite.
+    /// [`TickRecord`] for a tick that committed (or, for a step that failed after the world committed at B3, the
+    /// committed world frontier beside the failure); and the canonical hashes of the world and the coordinator after
+    /// it, with their composite.
     #[allow(clippy::too_many_arguments)]
     pub fn step_tick_recorded<W>(
         &mut self,
@@ -2414,7 +2415,7 @@ impl Composition {
                     history_gap: report.history_gap.clone(),
                 }
             }
-            Err(e) => StepOutcome::Failed { code: e.code, message: e.message.clone() },
+            Err(e) => StepOutcome::Failed { code: e.code, message: e.message.clone(), world_frontier: trace.world_frontier.clone() },
         };
         record.entries.push(RunEntry::Step(RecordedStep {
             caller: caller.map(str::to_string),
@@ -2467,11 +2468,13 @@ impl Composition {
     /// Returns the reports of the steps that committed, or the first [`Divergence`]: at the start, the world's frontier
     /// and state hash, the agency's state hash (when the agency runs again and the record kept one), then the random
     /// state; a host input whose result, or the world's state after it, differs; at each step, a provider question the
-    /// record does not answer, then in this order the intents the agency submitted, the world (state hash and
-    /// frontier, with the first differing event), a call the record does not answer, how the step ended, which parts
-    /// took part, the events delivered, the receipts, the narrative's epoch, requests and inputs, the routed requests,
-    /// a gap, and the component hashes (the agency's among them when it runs again); and at the end, a recorded
-    /// provider answer nobody asked for.
+    /// record does not answer, then in this order the intents the agency submitted, the world (state hash and, where
+    /// the step committed or a failed step recorded a B3-committed frontier in format version 2, the frontier, with the
+    /// first differing event; a failed step with no frontier — pre-B3 failure or migrated version 1 record — compares
+    /// on failure and component hashes without treating an absent frontier as a divergence when the world hash
+    /// matches), a call the record does not answer, how the step ended, which parts took part, the events delivered,
+    /// the receipts, the narrative's epoch, requests and inputs, the routed requests, a gap, and the component hashes
+    /// (the agency's among them when it runs again); and at the end, a recorded provider answer nobody asked for.
     pub fn replay_with<W>(
         record: &RunRecord,
         slots: &Slots,
@@ -2738,7 +2741,10 @@ impl Composition {
             StepOutcome::Failed { .. } => None,
         };
         let label = format!("step_tick {}", step.target_tick);
-        let expected_frontier = recorded.and_then(|t| t.world_frontier.clone());
+        let expected_frontier = match &step.outcome {
+            StepOutcome::Committed { .. } => recorded.and_then(|t| t.world_frontier.clone()),
+            StepOutcome::Failed { world_frontier, .. } => world_frontier.clone(),
+        };
         let diverge = |component: &str, expected: String, actual: String, event: Option<String>, receipt: Option<String>, input: String| {
             Some(Divergence {
                 report: DivergenceReport { tick: step.target_tick, component: component.into(), expected, actual, first_differing_event: event, first_differing_receipt: receipt },
@@ -2761,9 +2767,17 @@ impl Composition {
                 return Ok(diverge("agency", expected_hash, actual_hash, None, operation, crate::record::call::COLLECT_DECISIONS.into()));
             }
         }
-        // The world, where either run committed this tick.
+        // The world, where either run committed this tick. A failed step recorded with a committed frontier (format
+        // version 2, post-B3 failure) checks both hash and frontier; a failed step with no recorded frontier (a pre-B3
+        // failure, or a migrated version 1 record) checks the world hash and failure/component hashes without treating
+        // `None != Some(f)` alone as a frontier divergence when the world hash matches.
         let world_hash = world.state_hash();
-        if (recorded.is_some() || trace.world_frontier.is_some()) && (step.component_hashes.get("world") != Some(&world_hash) || expected_frontier != trace.world_frontier) {
+        let frontier_differs = match &step.outcome {
+            StepOutcome::Committed { .. } => expected_frontier != trace.world_frontier,
+            StepOutcome::Failed { world_frontier: Some(_), .. } => expected_frontier != trace.world_frontier,
+            StepOutcome::Failed { world_frontier: None, .. } => false,
+        };
+        if step.component_hashes.get("world") != Some(&world_hash) || frontier_differs {
             let expected_events = recorded.map(|t| t.delivered_event_ids.clone()).unwrap_or_default();
             let actual_events: Vec<String> = trace.world_events.iter().flatten().map(|e| e.event_id.clone()).collect();
             let event = first_difference(&expected_events, &actual_events);
