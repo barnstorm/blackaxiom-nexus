@@ -52,6 +52,16 @@ pub trait DecisionCollector {
     fn narrative_request(&mut self, _req: &NarrativeRequest) -> Result<InterventionDecision> {
         Ok(InterventionDecision::Refuse { reason: "NO_DECISION_HANDLER".into() })
     }
+    /// The world decision-lease authorization `(issuer_id, execution_epoch)` that this decision authority holds for
+    /// `actor_id` (named by agent id or world entity) when it accepts a narrative motivation request (NEXUS §9, §14;
+    /// EDICT Addendum 01 ED-A020; OM-04.T2). When [`narrative_request`](Self::narrative_request) returns
+    /// [`InterventionDecision::Accept`], the composition queries this across the actor's registered names and puts
+    /// `issuer_id` and `execution_epoch: Some(epoch)` onto the world [`Intent`] so the world's decision-lease fence
+    /// validates the accepting authority at admission and commit (I-14). The default returns `None` (unepoch'd under
+    /// the session's narrative issuer: works on unleased worlds and fails closed on leased worlds).
+    fn decision_authorization(&mut self, _actor_id: &str) -> Option<(String, u64)> {
+        None
+    }
     /// The canonical hash of the agency's decision state, where it has one (NEXUS 19: "Use canonical per-engine
     /// hashes"). A recorded step keeps it beside the world's and the coordinator's, and a replay that runs the agency
     /// again compares it. The default has none: a collector whose state is its record's is compared by its answers.
@@ -93,6 +103,9 @@ impl<T: DecisionCollector + ?Sized> DecisionCollector for &mut T {
     }
     fn narrative_request(&mut self, req: &NarrativeRequest) -> Result<InterventionDecision> {
         (**self).narrative_request(req)
+    }
+    fn decision_authorization(&mut self, actor_id: &str) -> Option<(String, u64)> {
+        (**self).decision_authorization(actor_id)
     }
     fn state_hash(&self) -> Option<String> {
         (**self).state_hash()

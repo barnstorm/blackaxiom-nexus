@@ -4166,6 +4166,11 @@ struct ScriptedFencedAgency {
     fail_commit: Option<ErrorCode>,
     fail_observe: Option<ErrorCode>,
     fail_narrative_request: Option<ErrorCode>,
+    /// Optional per-request or default answer for `narrative_request`.
+    narrative_answers: BTreeMap<String, InterventionDecision>,
+    default_narrative_answer: Option<InterventionDecision>,
+    /// Optional world decision-lease authorizations keyed by actor id or world entity: `actor -> (issuer_id, epoch)`.
+    decision_auth: BTreeMap<String, (String, u64)>,
 }
 
 impl DecisionCollector for ScriptedFencedAgency {
@@ -4201,7 +4206,13 @@ impl DecisionCollector for ScriptedFencedAgency {
         if let Some(code) = self.fail_narrative_request {
             return Err(NexusError::new(code, "injected fault at B6 narrative_request"));
         }
-        Ok(InterventionDecision::Refuse { reason: "NO_DECISION_HANDLER".into() })
+        if let Some(ans) = self.narrative_answers.get(&req.request_id) {
+            return Ok(ans.clone());
+        }
+        Ok(self.default_narrative_answer.clone().unwrap_or_else(|| InterventionDecision::Refuse { reason: "NO_DECISION_HANDLER".into() }))
+    }
+    fn decision_authorization(&mut self, actor_id: &str) -> Option<(String, u64)> {
+        self.decision_auth.get(actor_id).cloned()
     }
 }
 
@@ -5379,5 +5390,242 @@ fn nx03_replay_and_host_scheduling_keep_partition_revocations_across_release_and
             assert_eq!(d.report.tick, 2, "{label}: {d:?}");
             assert_eq!(div_world.tick, 1, "{label}: diverging tick must not be stepped");
         }
+    }
+}
+
+#[test]
+fn om04_t2_accepted_motivation_request_for_leased_actor_commits_under_decision_authority_lease_and_fences_stale_or_unauthorised() {
+    // OM-04.T2: "Conflicting obligations and outcomes use the configured arbitration policy. OMEN does not bypass
+    // authoritative validation." NEXUS §9: "Validate an execution epoch at the actual commit boundary, not only at
+    // dispatch." NEXUS §14: "Motivation requests shall use an authorized goal or commitment interface with explicit
+    // acceptance/refusal rules. A CNG request shall not override agent decisions implicitly." ED-A020, I-14, GEN-04,
+    // GEN-05, NEXUS §19.
+    let slots = Slots { clock: "host:clock".into(), world: Some("fenced:1".into()), agency: Some("agency:1".into()), narrative: Some("narrative:1".into()), ..Slots::default() };
+    let obs = Observer::unrestricted("coord");
+    let schemas = &["example:act", "example:hang"];
+    let delivered_status = |report: &TickReport, request_id: &str| {
+        report
+            .routed_requests
+            .iter()
+            .find(|r| r.get("request_id").and_then(Value::as_str) == Some(request_id))
+            .and_then(|r| r.get("status").cloned())
+            .unwrap_or(Value::Null)
+    };
+
+    // 1. Accepted motivation request across EVERY actor naming and authorization key:
+    //    - request names registered agent id, auth keyed by agent id
+    //    - request names registered agent id, auth keyed by world entity
+    //    - request names registered world entity, auth keyed by agent id
+    //    - request names unregistered leased actor
+    //    All commit with `actor_id == Some(world_actor)`, `issuer_id == "agency:1"`, `execution_epoch == Some(1)`,
+    //    match checkpoint/restore (GEN-04), and replay cleanly under `Composition::replay_with` (NEXUS 19)!
+    for (label, req_actor, auth_key, expected_world_actor) in [
+        ("agent-req-agent-key", "agent:jessen", "agent:jessen", "individual:jessen"),
+        ("agent-req-entity-key", "agent:jessen", "individual:jessen", "individual:jessen"),
+        ("entity-req-agent-key", "individual:jessen", "agent:jessen", "individual:jessen"),
+        ("unregistered-leased", "stranger:1", "stranger:1", "stranger:1"),
+    ] {
+        let mut world = FencedWorld::new("fenced:1", &["individual:jessen", "stranger:1"], schemas);
+        let e_j = world.register_actor_lease("individual:jessen", "agency:1");
+        let e_s = world.register_actor_lease("stranger:1", "agency:1");
+        assert_eq!((e_j, e_s), (1, 1));
+        let mut comp = Composition::new("sess:mot", &slots, &[&world]).unwrap();
+        comp.register_decision_controller("agent:jessen", "agency:1").unwrap();
+        comp.register_identity("agent:jessen", "individual:jessen").unwrap();
+
+        let saved_w = nexus::Checkpoint::export_checkpoint(&world).unwrap();
+        let saved_c = comp.checkpoint();
+        let mut replay_world = world.clone();
+        let mut record = comp.begin_run(&world, BTreeMap::new(), Value::Null).unwrap();
+
+        let mut ag = ScriptedFencedAgency::default();
+        ag.default_narrative_answer = Some(InterventionDecision::Accept);
+        ag.decision_auth.insert(auth_key.into(), ("agency:1".into(), 1));
+        let mut nar = AskingNarrative { requests: vec![graph_request("req:m1", "graph:story", "example:act", req_actor)], inputs: Vec::new() };
+
+        let r1 = comp.step_tick_recorded(None, &mut world, Some(&mut ag), Some(&mut nar), &obs, 1, 100, &mut record).unwrap();
+        assert_eq!(routing(&r1, "req:m1"), "queued".into(), "{label}: accepted motivation request must pass lease fence: {:?}", r1.routed_requests);
+        assert_eq!(ag.asked, vec!["req:m1".to_string()], "{label}: decision authority was asked");
+        let queued = world.admitted.iter().find(|i| i.operation_id == "sess:mot:request:req:m1").unwrap();
+        assert_eq!(queued.actor_ref.as_deref(), Some(expected_world_actor), "{label}: actor_ref translated to world entity");
+        assert_eq!(queued.issuer_id, "agency:1", "{label}: issuer is accepting decision authority");
+        assert_eq!(queued.execution_epoch, Some(1), "{label}: carries decision authority's fencing epoch");
+
+        nar.requests.clear();
+        let r2 = comp.step_tick_recorded(None, &mut world, Some(&mut ag), Some(&mut nar), &obs, 2, 100, &mut record).unwrap();
+        assert_eq!(delivered_status(&r2, "req:m1"), "completed".into(), "{label}: committed and delivered to narrative");
+        let ev = world.events.iter().find(|e| e.event_type == "example:act").expect("committed event");
+        assert_eq!(ev.actor_id.as_deref(), Some(expected_world_actor), "{label}: event actor_id is world entity");
+
+        // GEN-04: checkpoint before + restore matches uninterrupted run.
+        let mut world_r = FencedWorld::new("fenced:1", &["individual:jessen", "stranger:1"], schemas);
+        nexus::Checkpoint::restore_checkpoint(&mut world_r, &saved_w).unwrap();
+        let mut comp_r = Composition::new("sess:mot", &slots, &[&world_r]).unwrap();
+        comp_r.restore(&saved_c).unwrap();
+        let mut ag_r = ScriptedFencedAgency::default();
+        ag_r.default_narrative_answer = Some(InterventionDecision::Accept);
+        ag_r.decision_auth.insert(auth_key.into(), ("agency:1".into(), 1));
+        let mut nar_r = AskingNarrative { requests: vec![graph_request("req:m1", "graph:story", "example:act", req_actor)], inputs: Vec::new() };
+        comp_r.step_tick(&mut world_r, Some(&mut ag_r), Some(&mut nar_r), &obs, 1, 100).unwrap();
+        nar_r.requests.clear();
+        comp_r.step_tick(&mut world_r, Some(&mut ag_r), Some(&mut nar_r), &obs, 2, 100).unwrap();
+        assert_eq!(nexus::Checkpoint::state_hash(&world_r), nexus::Checkpoint::state_hash(&world), "{label}: restored == uninterrupted");
+
+        // NEXUS 19: recorded run replays identically through ReplayCollector with zero live dispatch!
+        let replayed = Composition::replay_with(&record, &slots, &mut replay_world, nexus::record::ReplayParts::default(), &BTreeMap::new(), &Value::Null).unwrap();
+        assert!(replayed.is_ok(), "{label}: replay must succeed: {replayed:?}");
+        assert_eq!(nexus::Checkpoint::state_hash(&replay_world), nexus::Checkpoint::state_hash(&world), "{label}: replay world hash matches live");
+    }
+
+    // 2. Refused (`DECLINED`), default (`NO_DECISION_HANDLER`), and `Defer`: nothing reaches world or commits.
+    for (label, answer, expected_outcome) in [
+        ("declined", Some(InterventionDecision::Refuse { reason: "DECLINED".into() }), "refused:DECLINED"),
+        ("default-refuse", None, "refused:NO_DECISION_HANDLER"),
+        ("deferred", Some(InterventionDecision::Defer), "deferred"),
+    ] {
+        let mut world = FencedWorld::new("fenced:1", &["individual:jessen"], schemas);
+        world.register_actor_lease("individual:jessen", "agency:1");
+        let mut comp = Composition::new("sess:mot_ref", &slots, &[&world]).unwrap();
+        comp.register_decision_controller("agent:jessen", "agency:1").unwrap();
+        comp.register_identity("agent:jessen", "individual:jessen").unwrap();
+        let mut ag = ScriptedFencedAgency::default();
+        ag.default_narrative_answer = answer;
+        ag.decision_auth.insert("agent:jessen".into(), ("agency:1".into(), 1));
+        let mut nar = AskingNarrative { requests: vec![graph_request("req:ref", "graph:story", "example:act", "agent:jessen")], inputs: Vec::new() };
+        let r1 = comp.step_tick(&mut world, Some(&mut ag), Some(&mut nar), &obs, 1, 100).unwrap();
+        assert_eq!(routing(&r1, "req:ref"), expected_outcome.into(), "{label}");
+        assert!(world.admitted.is_empty() && world.committed.is_empty(), "{label}: nothing sent or committed");
+    }
+
+    // 3. Stale epoch, wrong issuer, or missing authorization against leased actor: rejected `NOT_AUTHORISED`, nothing committed.
+    for (label, auth) in [
+        ("stale-epoch", Some(("agency:1".to_string(), 1))),
+        ("wrong-issuer", Some(("rogue:1".to_string(), 2))),
+        ("missing-auth", None),
+    ] {
+        let mut world = FencedWorld::new("fenced:1", &["individual:jessen"], schemas);
+        world.register_actor_lease("individual:jessen", "agency:1");
+        world.decision_leases.transfer("individual:jessen", "agency:2").unwrap(); // now agency:2 @ epoch 2!
+        let mut comp = Composition::new("sess:mot_bad", &slots, &[&world]).unwrap();
+        comp.register_decision_controller("agent:jessen", "agency:1").unwrap();
+        comp.register_identity("agent:jessen", "individual:jessen").unwrap();
+        let mut ag = ScriptedFencedAgency::default();
+        ag.default_narrative_answer = Some(InterventionDecision::Accept);
+        if let Some(a) = auth {
+            ag.decision_auth.insert("agent:jessen".into(), a);
+        }
+        let mut nar = AskingNarrative { requests: vec![graph_request("req:bad", "graph:story", "example:act", "agent:jessen")], inputs: Vec::new() };
+        let r1 = comp.step_tick(&mut world, Some(&mut ag), Some(&mut nar), &obs, 1, 100).unwrap();
+        assert_eq!(routing(&r1, "req:bad"), "rejected".into(), "{label}: world fence rejects stale/wrong/missing auth");
+        assert!(world.admitted.is_empty() && world.committed.is_empty(), "{label}: nothing committed");
+        assert_eq!(world.status("sess:mot_bad:request:req:bad").unwrap().code, Some(ErrorCode::NotAuthorised), "{label}");
+    }
+
+    // 4. Mid-flight whole-actor lease transfer OR direct revocation between tick 1 queuing and tick 2 commit (I-14):
+    //    queued motivation intent carrying old epoch 1 fails `NOT_AUTHORISED` at the commit boundary!
+    for (label, revoke_directly) in [("midflight-transfer", false), ("midflight-direct-revoke", true)] {
+        let mut world = FencedWorld::new("fenced:1", &["individual:jessen"], schemas);
+        world.register_actor_lease("individual:jessen", "agency:1");
+        let mut comp = Composition::new("sess:mot_mid", &slots, &[&world]).unwrap();
+        comp.register_decision_controller("agent:jessen", "agency:1").unwrap();
+        comp.register_identity("agent:jessen", "individual:jessen").unwrap();
+        let mut ag = ScriptedFencedAgency::default();
+        ag.default_narrative_answer = Some(InterventionDecision::Accept);
+        ag.decision_auth.insert("agent:jessen".into(), ("agency:1".into(), 1));
+        let mut nar = AskingNarrative { requests: vec![graph_request("req:mid", "graph:story", "example:act", "agent:jessen")], inputs: Vec::new() };
+        let r1 = comp.step_tick(&mut world, Some(&mut ag), Some(&mut nar), &obs, 1, 100).unwrap();
+        assert_eq!(routing(&r1, "req:mid"), "queued".into(), "{label}");
+
+        if revoke_directly {
+            world.decision_leases.revoke("individual:jessen").unwrap();
+        } else {
+            world.decision_leases.transfer("individual:jessen", "agency:2").unwrap();
+        }
+        nar.requests.clear();
+        let r2 = comp.step_tick(&mut world, Some(&mut ag), Some(&mut nar), &obs, 2, 100).unwrap();
+        assert!(world.committed.is_empty(), "{label}: stale whole-actor epoch must NOT commit (I-14)");
+        assert_eq!(delivered_status(&r2, "req:mid"), "rejected".into(), "{label}");
+        assert_eq!(world.status("sess:mot_mid:request:req:mid").unwrap().code, Some(ErrorCode::NotAuthorised), "{label}");
+    }
+
+    // 5. B6 authority fence (`unauthorised`) on accepted motivation requests:
+    //    even if agency returns Accept with valid world lease, B6 refuses BEFORE touching the world when:
+    //    (a) actor is claimed by "host:view" via `hand_off`,
+    //    (b) another graph holds execution authority over the requested operation, or
+    //    (c) another controller holds `family::DECISIONS` Decision authority.
+    for case in ["claimed-by-host", "rival-operation-grant", "rival-decision-controller"] {
+        let mut world = FencedWorld::new("fenced:1", &["individual:jessen"], schemas);
+        world.register_actor_lease("individual:jessen", "agency:1");
+        let mut comp = Composition::new("sess:mot_fence", &slots, &[&world]).unwrap();
+        comp.register_identity("agent:jessen", "individual:jessen").unwrap();
+        match case {
+            "claimed-by-host" => {
+                comp.register_decision_controller("agent:jessen", "agency:1").unwrap();
+                let mut ho = HandoffAgency { leases: LeaseManager::new(), checkpoints: Vec::new(), supports: 1 };
+                ho.leases.grant("agent:jessen", "executor:default").unwrap();
+                comp.hand_off(&mut ho, HandoffRequest {
+                    actor_id: "agent:jessen".into(),
+                    operation_id: "ho:1".into(),
+                    from_executor: "executor:default".into(),
+                    to_executor: "host:view".into(),
+                    revoked_epoch: 1,
+                    granted_epoch: 2,
+                    checkpoint_version: 1,
+                    checkpoint: Value::map([]),
+                    resource_claims: Vec::new(),
+                }).unwrap();
+            }
+            "rival-operation-grant" => {
+                comp.register_decision_controller("agent:jessen", "agency:1").unwrap();
+                comp.assign_execution_authority("example:act", Some("individual:jessen"), "graph:rival").unwrap();
+            }
+            "rival-decision-controller" => {
+                comp.register_decision_controller("agent:jessen", "controller:other").unwrap();
+            }
+            _ => unreachable!(),
+        }
+        let mut ag = ScriptedFencedAgency::default();
+        ag.default_narrative_answer = Some(InterventionDecision::Accept);
+        ag.decision_auth.insert("agent:jessen".into(), ("agency:1".into(), 1));
+        let mut nar = AskingNarrative { requests: vec![graph_request("req:fenced", "graph:story", "example:act", "agent:jessen")], inputs: Vec::new() };
+        let r1 = comp.step_tick(&mut world, Some(&mut ag), Some(&mut nar), &obs, 1, 100).unwrap();
+        assert_eq!(routing(&r1, "req:fenced"), "NOT_AUTHORISED".into(), "{case}: B6 authority fence refuses accepted motivation request");
+        assert!(world.admitted.is_empty() && world.committed.is_empty(), "{case}: world never saw the fenced request");
+        assert!(
+            nar.inputs.iter().any(|(_, ty, p)| ty == nexus::contract::INPUT_RECORD_TASK_RESULT && p.get("request_id") == Some(&"req:fenced".into()) && p.get("status") == Some(&"failed".into())),
+            "{case}: narrative told failed"
+        );
+    }
+
+    // 6. Coexistence: while `graph:gallows` holds a disjoint execution partition over `example:hang` for
+    //    `individual:jessen`, an accepted motivation request from `graph:story` for a different action `example:act`
+    //    naming `agent:jessen` commits under `agency:1`'s whole-actor lease epoch 1 while `example:hang` commits under
+    //    `graph:gallows`'s partition epoch 1.
+    {
+        let mut world = FencedWorld::new("fenced:1", &["individual:jessen"], schemas);
+        world.register_actor_lease("individual:jessen", "agency:1");
+        let mut comp = Composition::new("sess:coex", &slots, &[&world]).unwrap();
+        comp.register_decision_controller("agent:jessen", "agency:1").unwrap();
+        comp.register_identity("agent:jessen", "individual:jessen").unwrap();
+        comp.assign_execution_authority("example:hang", Some("individual:jessen"), "graph:gallows").unwrap();
+        let mut ag = ScriptedFencedAgency::default();
+        ag.default_narrative_answer = Some(InterventionDecision::Accept);
+        ag.decision_auth.insert("agent:jessen".into(), ("agency:1".into(), 1));
+        let mut nar = AskingNarrative {
+            requests: vec![
+                graph_request("req:direct_hang", "graph:gallows", "example:hang", "agent:jessen"),
+                graph_request("req:mot_act", "graph:story", "example:act", "agent:jessen"),
+            ],
+            inputs: Vec::new(),
+        };
+        let r1 = comp.step_tick(&mut world, Some(&mut ag), Some(&mut nar), &obs, 1, 100).unwrap();
+        assert_eq!(routing(&r1, "req:direct_hang"), "queued".into());
+        assert_eq!(routing(&r1, "req:mot_act"), "queued".into());
+        assert_eq!(ag.asked, vec!["req:mot_act".to_string()], "only unassigned request was put to decision authority");
+        nar.requests.clear();
+        let r2 = comp.step_tick(&mut world, Some(&mut ag), Some(&mut nar), &obs, 2, 100).unwrap();
+        assert_eq!(delivered_status(&r2, "req:direct_hang"), "completed".into());
+        assert_eq!(delivered_status(&r2, "req:mot_act"), "completed".into());
+        assert_eq!(world.committed.len(), 2);
     }
 }

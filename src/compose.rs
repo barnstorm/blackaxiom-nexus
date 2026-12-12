@@ -3095,6 +3095,7 @@ impl Composition {
                 Some(_) => InterventionClass::DirectExecution,
                 None => InterventionClass::EstablishOpportunity,
             };
+            let mut motivation_auth: Option<(String, u64)> = None;
             if class == InterventionClass::RequestMotivation {
                 let req = NarrativeRequest {
                     request_id: request_id.clone(),
@@ -3140,13 +3141,25 @@ impl Composition {
                     self.route(target_tick, &mut routed, entry);
                     continue;
                 }
+                // Accepted by the actor's decision authority (NEXUS §9, §14; ED-A020; OM-04.T2): obtain the accepting
+                // decision authority's world decision-lease authorization across the actor's registered names so the
+                // world's lease fence validates it at admission and commit (I-14).
+                if let (Some(ag), Some(a)) = (agency.as_deref_mut().filter(|_| agency_active), actor.as_deref()) {
+                    let names: Vec<String> = self.names_of(a).1.into_iter().map(str::to_string).collect();
+                    for name in &names {
+                        if let Some(auth) = ag.decision_authorization(name) {
+                            motivation_auth = Some(auth);
+                            break;
+                        }
+                    }
+                }
             }
             // NEXUS §13, ED-A020: resolve the actor to its registered world entity so the world's decision-lease
             // fence, entity denials/restrictions, and emitted events all see the world entity consistently with the
             // registered execution partition.
             let world_actor = actor.as_deref().map(|a| self.world_entity_of(a).to_string());
-            let execution_epoch = if class == InterventionClass::DirectExecution {
-                if let Some(wa) = world_actor.as_deref() {
+            let (issuer_id, execution_epoch) = if class == InterventionClass::DirectExecution {
+                let epoch = if let Some(wa) = world_actor.as_deref() {
                     if let Some(grant) = self.execution_partitions.get(&(wa.to_string(), r.action_type.clone())) {
                         if grant.holder == graph_id {
                             Some(grant.epoch)
@@ -3160,13 +3173,16 @@ impl Composition {
                     }
                 } else {
                     None
-                }
+                };
+                (format!("{}:narrative", self.coordinator.session_id), epoch)
+            } else if let Some((issuer, epoch)) = motivation_auth {
+                (issuer, Some(epoch))
             } else {
-                None
+                (format!("{}:narrative", self.coordinator.session_id), None)
             };
             let intent = Intent {
                 operation_id: operation_id.clone(),
-                issuer_id: format!("{}:narrative", self.coordinator.session_id),
+                issuer_id,
                 actor_ref: world_actor,
                 action_type: r.action_type.clone(),
                 schema_version: 1,
@@ -3176,6 +3192,17 @@ impl Composition {
                 execution_epoch,
                 parameters: r.parameters.clone(),
             };
+            // NEXUS §7, §14, AUTH-005, AUTH-006: an accepted motivation request acts on behalf of the actor's decision
+            // authority and passes the same B3 authority fence as any agency intent (refusing when another controller
+            // decides for the actor, another graph owns execution of this operation, or another executor holds the
+            // actor via hand-off).
+            if class == InterventionClass::RequestMotivation {
+                if let Some(e) = self.unauthorised(&intent) {
+                    let entry = Self::fail_request(narrative.as_deref_mut(), narrative_inputs, &request_id, &operation_id, &e)?;
+                    self.route(target_tick, &mut routed, entry);
+                    continue;
+                }
+            }
             let routed_entry = |outcome: &str| {
                 Value::map([
                     ("request_id", request_id.as_str().into()),

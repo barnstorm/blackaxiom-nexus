@@ -54,6 +54,7 @@ pub mod call {
     pub const APPLY_OUTCOME: &str = "apply_outcome";
     pub const RESYNCHRONIZE: &str = "resynchronize";
     pub const NARRATIVE_REQUEST: &str = "narrative_request";
+    pub const DECISION_AUTHORIZATION: &str = "decision_authorization";
     pub const RUN_EPOCH: &str = "run_epoch";
     pub const PENDING_REQUESTS: &str = "pending_requests";
     pub const SUBMIT_NARRATIVE_INPUT: &str = "submit_narrative_input";
@@ -551,6 +552,16 @@ impl<C: DecisionCollector> DecisionCollector for RecordedCollector<C> {
         r
     }
 
+    fn decision_authorization(&mut self, actor_id: &str) -> Option<(String, u64)> {
+        let auth = self.inner.decision_authorization(actor_id);
+        if let Some((issuer, epoch)) = &auth {
+            let request_hash = call_hash(call::DECISION_AUTHORIZATION, Value::from(actor_id));
+            let val = Value::map([("issuer_id", issuer.as_str().into()), ("epoch", (*epoch as i64).into())]);
+            self.decisions.push(RecordedDecision { call: call::DECISION_AUTHORIZATION.into(), request_hash, answer: RecordedAnswer::Value(val) });
+        }
+        auth
+    }
+
     fn state_hash(&self) -> Option<String> {
         self.inner.state_hash()
     }
@@ -834,6 +845,21 @@ impl DecisionCollector for ReplayCollector {
             RecordedAnswer::NarrativeRequest(decision) => Ok(decision),
             RecordedAnswer::Failed(e) => Err(e),
             _ => Err(wrong_kind(call::NARRATIVE_REQUEST)),
+        }
+    }
+
+    fn decision_authorization(&mut self, actor_id: &str) -> Option<(String, u64)> {
+        let request_hash = call_hash(call::DECISION_AUTHORIZATION, Value::from(actor_id));
+        if !self.log.unasked().is_some_and(|r| r.call == call::DECISION_AUTHORIZATION && r.request_hash == request_hash) {
+            return None;
+        }
+        match self.log.next(call::DECISION_AUTHORIZATION, request_hash) {
+            Ok(RecordedAnswer::Value(v)) => {
+                let issuer = v.get("issuer_id").and_then(Value::as_str)?.to_string();
+                let epoch = u64::try_from(v.get("epoch").and_then(Value::as_int)?).ok()?;
+                Some((issuer, epoch))
+            }
+            _ => None,
         }
     }
 }
