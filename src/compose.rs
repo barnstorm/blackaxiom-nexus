@@ -1056,7 +1056,69 @@ impl Composition {
     /// so that an actor handed to it is the agency's to act for at B3. The first hand-over of an actor nobody had taken
     /// over teaches the composition the executor it was handed from in the same way; this names one before that.
     pub fn register_agency_executor(&mut self, executor: &str) {
-        self.agency_executors.insert(executor.to_string());
+        if !executor.is_empty() {
+            self.agency_executors.insert(executor.to_string());
+        }
+    }
+
+    /// Whether `holder` is the composition's agency slot or one of its registered/learnt executors.
+    fn is_agency_executor(&self, holder: &str) -> bool {
+        self.agency_scope.as_deref() == Some(holder) || self.agency_executors.contains(holder)
+    }
+
+    /// Why the composition's agency slot does not hold decision authority over `named`, or `None` when the agency
+    /// slot is the actor's registered decision controller (or none is registered, leaving the slot as the default
+    /// decision handler) (NEXUS §7, §14, AUTH-005).
+    fn decision_unauthorised(&self, named: &str) -> Option<NexusError> {
+        let (actor, names) = self.names_of(named);
+        let agency = self.agency_scope.as_deref();
+        if let Some(controller) = self.held_by(family::DECISIONS, Authority::Decision, &names) {
+            if Some(controller) != agency {
+                return Some(NexusError::new(
+                    ErrorCode::NotAuthorised,
+                    format!("decision authority over {actor} is {controller}'s, not the agency's: one controller per actor (AUTH-005)"),
+                ));
+            }
+        }
+        None
+    }
+
+    /// Why the composition's agency slot cannot execute `action_type` for `named`, or `None` when it may (NEXUS §7,
+    /// §13, §14, AUTH-001, AUTH-005, AUTH-006, ED-A020). Agrees with disjoint [`effective_execution_holder`]
+    /// (Self::effective_execution_holder): an explicit operation assignment over `action_type` takes precedence over
+    /// whole-actor `family::DECISIONS` execution authority — refusing the agency when assigned to another holder, and
+    /// permitting it when explicitly carved out to the agency or one of its executors even while another executor holds
+    /// `family::DECISIONS`. Without an explicit operation assignment, writes of the agency's decision state
+    /// ([`writes_decision_state`](Self::writes_decision_state)) need decision authority only, and any other operation
+    /// is fenced by `family::DECISIONS`.
+    fn execution_unauthorised(&self, named: &str, action_type: &str) -> Option<NexusError> {
+        let (actor, names) = self.names_of(named);
+        if let Some(holder) = self.held_by(action_type, Authority::Execution, &names) {
+            return if self.is_agency_executor(holder) {
+                None
+            } else {
+                Some(NexusError::new(
+                    ErrorCode::NotAuthorised,
+                    format!(
+                        "execution authority over {action_type} for {actor} is assigned to {holder}: the agency's intent of it is not carried out (NEXUS 14, AUTH-005)"
+                    ),
+                ))
+            };
+        }
+        if self.writes_decision_state(action_type) {
+            return None;
+        }
+        if let Some(executor) = self.held_by(family::DECISIONS, Authority::Execution, &names) {
+            if !self.is_agency_executor(executor) {
+                return Some(NexusError::new(
+                    ErrorCode::NotAuthorised,
+                    format!(
+                        "execution authority over {actor} was handed to {executor}: the agency's action {action_type} for it is not carried out (NEXUS 13, AUTH-006)"
+                    ),
+                ));
+            }
+        }
+        None
     }
 
     /// Whether an operation type is a write of the agency's decision state to the world that holds it: the vocabulary
@@ -1069,49 +1131,16 @@ impl Composition {
     /// Why an intent the agency returned at B2 is not the agency's to submit, or none (NEXUS 7, 9; AUTH-001, AUTH-005,
     /// AUTH-006). The actor is the one the intent names, by its agent id or by its world entity ([`register_identity`]
     /// (Self::register_identity)). The intent is refused when the actor's decision controller is registered and is not
-    /// the agency; or when it is an action an executor carries out (any operation type but a write of the agency's
-    /// decision state, [`writes_decision_state`](Self::writes_decision_state)) for an actor whose execution authority a
-    /// hand-over gave to an executor that is not the agency's own, whatever execution epoch it carries or none: the
-    /// epoch is the issuer's lease, not what the intent is. A write of the actor's beliefs or goals to the world that
-    /// holds them needs decision authority only (NEXUS 7: "Persistent beliefs and goals: PWSE, with authorized A-Life
-    /// updates"). An intent that names no actor is the world's to judge.
+    /// the agency; or when disjoint execution authority over the operation (an explicit assignment on the operation
+    /// type, else whole-actor `family::DECISIONS` for any action other than a write of the agency's decision state,
+    /// [`writes_decision_state`](Self::writes_decision_state)) belongs to a holder that is not the agency or one of
+    /// its executors, whatever execution epoch it carries or none: the epoch is the issuer's lease, not what the
+    /// intent is. A write of the actor's beliefs or goals to the world that holds them needs decision authority only
+    /// (NEXUS 7: "Persistent beliefs and goals: PWSE, with authorized A-Life updates"). An intent that names no actor
+    /// is the world's to judge.
     fn unauthorised(&self, intent: &Intent) -> Option<NexusError> {
         let named = intent.actor_ref.as_deref()?;
-        let (actor, names) = self.names_of(named);
-        let agency = self.agency_scope.as_deref();
-        if let Some(controller) = self.held_by(family::DECISIONS, Authority::Decision, &names) {
-            if Some(controller) != agency {
-                return Some(NexusError::new(
-                    ErrorCode::NotAuthorised,
-                    format!("decision authority over {actor} is {controller}'s, not the agency's: one controller per actor (AUTH-005)"),
-                ));
-            }
-        }
-        // An operation whose execution authority for this actor is assigned to another (a graph that carries it out
-        // itself, NEXUS 14) is that holder's: the agency's intent of it is not carried out (AUTH-001, AUTH-005).
-        if let Some(holder) = self.held_by(&intent.action_type, Authority::Execution, &names) {
-            if Some(holder) != agency && !self.agency_executors.contains(holder) {
-                return Some(NexusError::new(
-                    ErrorCode::NotAuthorised,
-                    format!("execution authority over {} for {actor} is assigned to {holder}: the agency's intent of it is not carried out (NEXUS 14, AUTH-005)", intent.action_type),
-                ));
-            }
-        }
-        if self.writes_decision_state(&intent.action_type) {
-            return None;
-        }
-        if let Some(executor) = self.held_by(family::DECISIONS, Authority::Execution, &names) {
-            if Some(executor) != agency && !self.agency_executors.contains(executor) {
-                return Some(NexusError::new(
-                    ErrorCode::NotAuthorised,
-                    format!(
-                        "execution authority over {actor} was handed to {executor}: the agency's action {} for it is not carried out (NEXUS 13, AUTH-006)",
-                        intent.action_type
-                    ),
-                ));
-            }
-        }
-        None
+        self.decision_unauthorised(named).or_else(|| self.execution_unauthorised(named, &intent.action_type))
     }
 
     /// Where the composition starts reading the world's journal at B4. A composition joining a running world resumes
@@ -1753,6 +1782,7 @@ impl Composition {
             ("ownership", self.ownership.to_value()),
             ("journal_retention", count(self.coordinator_journal.retention())),
             ("decision_observer", self.decision_observer.as_ref().map(Observer::to_value).unwrap_or(Value::Null)),
+            ("agency_executors", Value::List(self.agency_executors.iter().map(|s| s.as_str().into()).collect())),
             ("operation_scopes", self.operation_scopes_value()),
             ("identities", self.identities_value()),
             ("partition_revocations", self.partition_revocations_value()),
@@ -1911,6 +1941,11 @@ impl Composition {
             None | Some(Value::Null) => BTreeMap::new(),
             Some(i) => Self::identities_from(i)?,
         };
+        // A record made before agency_executors were kept in scheduling keeps what restore set.
+        let agency_executors: Option<BTreeSet<String>> = match v.get("agency_executors") {
+            None | Some(Value::Null) => None,
+            Some(_) => Some(str_list(v, "agency_executors")?.into_iter().collect()),
+        };
         // A record made before pending partition revocations were kept in scheduling has none.
         let recorded_revocations = match v.get("partition_revocations") {
             None | Some(Value::Null) => BTreeSet::new(),
@@ -1930,6 +1965,9 @@ impl Composition {
         }
         self.coordinator.limits.max_in_flight = max_in_flight;
         self.coordinator.limits.max_queue_depth = max_queue_depth;
+        if let Some(agency_executors) = agency_executors {
+            self.agency_executors = agency_executors;
+        }
         self.ownership = ownership;
         self.operation_scopes = operation_scopes;
         self.set_identities(identities);
@@ -3097,6 +3135,15 @@ impl Composition {
             };
             let mut motivation_auth: Option<(String, u64)> = None;
             if class == InterventionClass::RequestMotivation {
+                // NEXUS §7, §14, AUTH-005: check decision authority BEFORE putting the request to the agency slot.
+                // If another controller holds `family::DECISIONS` Decision authority over the actor (under any of its
+                // registered names or whole-family), this composition's agency is not the actor's decision authority
+                // and must not be asked (no decision point call, no journal write, no non-controller Defer/Refuse).
+                if let Some(e) = actor.as_deref().and_then(|a| self.decision_unauthorised(a)) {
+                    let entry = Self::fail_request(narrative.as_deref_mut(), narrative_inputs, &request_id, &operation_id, &e)?;
+                    self.route(target_tick, &mut routed, entry);
+                    continue;
+                }
                 let req = NarrativeRequest {
                     request_id: request_id.clone(),
                     class,
@@ -3138,6 +3185,15 @@ impl Composition {
                     if let (Some(st), Value::Map(m)) = (status, &mut entry) {
                         m.insert("status".into(), st.into());
                     }
+                    self.route(target_tick, &mut routed, entry);
+                    continue;
+                }
+                // NEXUS §7, §14, AUTH-005, AUTH-006: an accepted motivation request acts on behalf of the actor's
+                // decision authority and must pass the same execution-authority fence as any B3 agency intent before
+                // querying lease authorization or submitting to the world (refusing when another graph owns execution
+                // of this operation, or another executor holds `family::DECISIONS` without an agency carve-out).
+                if let Some(e) = actor.as_deref().and_then(|a| self.execution_unauthorised(a, &r.action_type)) {
+                    let entry = Self::fail_request(narrative.as_deref_mut(), narrative_inputs, &request_id, &operation_id, &e)?;
                     self.route(target_tick, &mut routed, entry);
                     continue;
                 }
@@ -3192,17 +3248,6 @@ impl Composition {
                 execution_epoch,
                 parameters: r.parameters.clone(),
             };
-            // NEXUS §7, §14, AUTH-005, AUTH-006: an accepted motivation request acts on behalf of the actor's decision
-            // authority and passes the same B3 authority fence as any agency intent (refusing when another controller
-            // decides for the actor, another graph owns execution of this operation, or another executor holds the
-            // actor via hand-off).
-            if class == InterventionClass::RequestMotivation {
-                if let Some(e) = self.unauthorised(&intent) {
-                    let entry = Self::fail_request(narrative.as_deref_mut(), narrative_inputs, &request_id, &operation_id, &e)?;
-                    self.route(target_tick, &mut routed, entry);
-                    continue;
-                }
-            }
             let routed_entry = |outcome: &str| {
                 Value::map([
                     ("request_id", request_id.as_str().into()),
