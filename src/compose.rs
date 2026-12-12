@@ -239,15 +239,17 @@ struct PartitionGrant {
     epoch: u64,
 }
 
-/// Where an actor's effective execution authority over an operation type comes from (NEXUS §7, §13, §14, AUTH-005,
-/// AUTH-006, ED-A020).
+/// Where an actor's external (non-agency) effective execution authority over an operation type comes from (NEXUS §7,
+/// §13, §14, AUTH-005, AUTH-006, ED-A020). An agency executor (`agency_scope` or a member of `agency_executors`) is
+/// never an external execution holder: it carries out actions under the agency's own lease rather than a
+/// `<session>:narrative` direct-execution partition.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum ExecutionGrant<'a> {
-    /// An explicit assignment on `action_type` (for the actor by either registered name, or for any actor).
+    /// An explicit non-agency assignment on `action_type` (for the actor by either registered name, or for any actor).
     Operation(&'a str),
-    /// Whole-actor execution authority (`family::DECISIONS`, moved by `hand_off`), which governs actions an executor
-    /// carries out — never declared decision-state writes (`agent.beliefs` / `agent.goals`) without an explicit
-    /// operation assignment.
+    /// Non-agency whole-actor execution authority (`family::DECISIONS`, moved by `hand_off`), which governs actions an
+    /// external executor carries out — never declared decision-state writes (`agent.beliefs` / `agent.goals`) without
+    /// an explicit operation assignment.
     WholeActor(&'a str),
 }
 
@@ -862,19 +864,30 @@ impl Composition {
             .is_some_and(|scopes| !scopes.is_empty() && scopes.iter().all(|s| family::AGENCY_UPDATES.contains(&s.as_str())))
     }
 
-    /// The single disjoint rule answering who holds execution authority over `action_type` (for `names`, or
-    /// unpartitioned when `names` is `None`) (NEXUS §7, §13, §14, AUTH-001, AUTH-005, AUTH-006, ED-A020):
-    /// 1. An explicit execution assignment over `action_type` takes precedence over everything else.
+    /// Whether `holder` is the composition's agency slot or one of its registered/learnt executors (NEXUS §13).
+    fn is_agency_holder(agency_scope: Option<&str>, agency_executors: &BTreeSet<String>, holder: &str) -> bool {
+        agency_scope == Some(holder) || agency_executors.contains(holder)
+    }
+
+    /// The single disjoint rule answering who holds external (non-agency) execution authority over `action_type` (for
+    /// `names`, or unpartitioned when `names` is `None`) (NEXUS §7, §13, §14, AUTH-001, AUTH-005, AUTH-006, ED-A020):
+    /// 1. An explicit execution assignment over `action_type` takes precedence over everything else: if assigned to an
+    ///    agency executor (`is_agency_holder`: `agency_scope` or `agency_executors`), returns `None` (the agency
+    ///    carries it out under its own lease, never via a `<session>:narrative` direct-execution partition, even while
+    ///    another executor holds whole-actor `family::DECISIONS`); otherwise returns `Some(Operation(holder))`.
     /// 2. Without an explicit assignment, a declared decision-state write (`writes_decision_state`: `agent.beliefs` /
     ///    `agent.goals`) is governed by `Authority::Decision` only and has no execution holder (`None`).
-    /// 3. Any other operation falls back to whole-actor `family::DECISIONS` execution authority (moved by `hand_off`).
+    /// 3. Any other operation falls back to whole-actor `family::DECISIONS` execution authority (moved by `hand_off`):
+    ///    if held by an agency executor, returns `None`; otherwise returns `Some(WholeActor(executor))`.
     ///
     /// Shared by `effective_execution_holder`, `execution_unauthorised`, `executes_directly`,
-    /// `prune_released_partitions`, `handle_narrative_request`, and legacy checkpoint `restore` so they agree by
-    /// construction.
+    /// `prune_released_partitions`, `handle_narrative_request`, and checkpoint `restore` (both current and legacy
+    /// pre-round-7 checkpoints omitting `holder`) so every live and restored path agrees by construction.
     fn resolve_execution_grant<'a>(
         ownership: &'a OwnershipMap,
         operation_scopes: &BTreeMap<String, Vec<String>>,
+        agency_scope: Option<&str>,
+        agency_executors: &BTreeSet<String>,
         names: Option<&[&str]>,
         action_type: &str,
     ) -> Option<ExecutionGrant<'a>> {
@@ -883,23 +896,34 @@ impl Composition {
             None => ownership.owner(family, Authority::Execution, None),
         };
         if let Some(holder) = owner(action_type) {
-            return Some(ExecutionGrant::Operation(holder));
+            return (!Self::is_agency_holder(agency_scope, agency_executors, holder)).then_some(ExecutionGrant::Operation(holder));
         }
         if Self::writes_decision_state(operation_scopes, action_type) {
             return None;
         }
-        owner(family::DECISIONS).map(ExecutionGrant::WholeActor)
+        owner(family::DECISIONS)
+            .filter(|executor| !Self::is_agency_holder(agency_scope, agency_executors, executor))
+            .map(ExecutionGrant::WholeActor)
     }
 
-    /// Who holds execution authority over `action_type` for `named`: an explicit assignment over `action_type` (for
-    /// that actor by either registered name, or for any actor) takes precedence; without one, a declared
+    /// Who holds external (non-agency) execution authority over `action_type` for `named`: an explicit assignment over
+    /// `action_type` (for that actor by either registered name, or for any actor) takes precedence — returning `None`
+    /// when assigned to an agency executor (`agency_scope` or `agency_executors`); without one, a declared
     /// decision-state write (`writes_decision_state`: `agent.beliefs` / `agent.goals`) has no execution holder
-    /// (`None`) and stays under `Authority::Decision`; any other operation falls back to whole-actor execution
-    /// authority (`family::DECISIONS`, moved by `hand_off`). Disjoint: at most one holder governs any `(actor, op)`
-    /// (NEXUS §7, §14, AUTH-005, ED-A020).
+    /// (`None`) and stays under `Authority::Decision`; any other operation falls back to non-agency whole-actor
+    /// execution authority (`family::DECISIONS`, moved by `hand_off`). Disjoint: at most one external holder governs
+    /// any `(actor, op)` (NEXUS §7, §14, AUTH-005, ED-A020).
     fn effective_execution_holder(&self, named: &str, action_type: &str) -> Option<&str> {
         let (_, names) = self.names_of(named);
-        Self::resolve_execution_grant(&self.ownership, &self.operation_scopes, Some(&names), action_type).map(ExecutionGrant::holder)
+        Self::resolve_execution_grant(
+            &self.ownership,
+            &self.operation_scopes,
+            self.agency_scope.as_deref(),
+            &self.agency_executors,
+            Some(&names),
+            action_type,
+        )
+        .map(ExecutionGrant::holder)
     }
 
     /// Moves any tracked world partition whose recorded `holder` no longer governs `(actor, op)` into
@@ -1036,12 +1060,14 @@ impl Composition {
         Ok(())
     }
 
-    /// Whether `graph` executes `action_type` directly for the actor a request names (NEXUS 14): it is the effective
-    /// execution holder for `(actor, action_type)` — either by an explicit operation assignment over `action_type`
-    /// (for that actor or for any), or, where no explicit operation assignment stands and `action_type` is not a
-    /// declared decision-state write (`writes_decision_state`: `agent.beliefs` / `agent.goals`), by holding the
-    /// actor's whole-actor execution authority (`family::DECISIONS`, handed over via `hand_off`). The actor is the
-    /// one named, by its agent id or by its world entity ([`register_identity`](Self::register_identity)).
+    /// Whether `graph` executes `action_type` directly for the actor a request names (NEXUS 14): it is the external
+    /// (non-agency) effective execution holder for `(actor, action_type)` — either by an explicit non-agency operation
+    /// assignment over `action_type` (for that actor or for any), or, where no explicit operation assignment stands
+    /// and `action_type` is not a declared decision-state write (`writes_decision_state`: `agent.beliefs` /
+    /// `agent.goals`), by holding the actor's whole-actor execution authority (`family::DECISIONS`, handed over via
+    /// `hand_off`). An agency executor (`agency_scope` or `agency_executors`) never executes directly through a
+    /// `<session>:narrative` partition. The actor is the one named, by its agent id or by its world entity
+    /// ([`register_identity`](Self::register_identity)).
     fn executes_directly(&self, graph: &str, named: &str, action_type: &str) -> bool {
         !graph.is_empty() && self.effective_execution_holder(named, action_type) == Some(graph)
     }
@@ -1130,17 +1156,16 @@ impl Composition {
     }
 
     /// Names an executor that carries out the agency's own actions (NEXUS 13: an abstract executor of the agency's),
-    /// so that an actor handed to it is the agency's to act for at B3. The first hand-over of an actor nobody had taken
-    /// over teaches the composition the executor it was handed from in the same way; this names one before that.
+    /// so that an actor handed to it is the agency's to act for at B3 and never governed by a `<session>:narrative`
+    /// direct-execution partition. Any tracked world partition whose holder is now an agency executor is immediately
+    /// queued into `partition_revocations` for revocation before the next tick commits (I-14). The first hand-over of
+    /// an actor nobody had taken over teaches the composition the executor it was handed from in the same way; this
+    /// names one before that.
     pub fn register_agency_executor(&mut self, executor: &str) {
         if !executor.is_empty() {
             self.agency_executors.insert(executor.to_string());
+            self.prune_released_partitions();
         }
-    }
-
-    /// Whether `holder` is the composition's agency slot or one of its registered/learnt executors.
-    fn is_agency_executor(&self, holder: &str) -> bool {
-        self.agency_scope.as_deref() == Some(holder) || self.agency_executors.contains(holder)
     }
 
     /// Why the composition's agency slot does not hold decision authority over `named`, or `None` when the agency
@@ -1164,27 +1189,34 @@ impl Composition {
     /// §13, §14, AUTH-001, AUTH-005, AUTH-006, ED-A020). Calls [`resolve_execution_grant`](Self::resolve_execution_grant)
     /// — the same function as [`effective_execution_holder`](Self::effective_execution_holder) — so both agree by
     /// construction: an explicit operation assignment over `action_type` takes precedence over whole-actor
-    /// `family::DECISIONS` execution authority (refusing the agency when assigned to another holder, and permitting it
-    /// when carved out to the agency or one of its executors even while another executor holds `family::DECISIONS`);
-    /// without an explicit operation assignment, declared decision-state writes (`writes_decision_state`:
-    /// `agent.beliefs` / `agent.goals`) return `None` (governed by `Authority::Decision` only), and any other
-    /// operation is fenced by `family::DECISIONS`.
+    /// `family::DECISIONS` execution authority (refusing the agency when assigned to a non-agency holder, and
+    /// permitting it when carved out to the agency or one of its executors even while another executor holds
+    /// `family::DECISIONS`); without an explicit operation assignment, declared decision-state writes
+    /// (`writes_decision_state`: `agent.beliefs` / `agent.goals`) return `None` (governed by `Authority::Decision`
+    /// only), and any other operation is fenced by a non-agency `family::DECISIONS` holder.
     fn execution_unauthorised(&self, named: &str, action_type: &str) -> Option<NexusError> {
         let (actor, names) = self.names_of(named);
-        match Self::resolve_execution_grant(&self.ownership, &self.operation_scopes, Some(&names), action_type) {
-            Some(ExecutionGrant::Operation(holder)) if !self.is_agency_executor(holder) => Some(NexusError::new(
+        match Self::resolve_execution_grant(
+            &self.ownership,
+            &self.operation_scopes,
+            self.agency_scope.as_deref(),
+            &self.agency_executors,
+            Some(&names),
+            action_type,
+        ) {
+            Some(ExecutionGrant::Operation(holder)) => Some(NexusError::new(
                 ErrorCode::NotAuthorised,
                 format!(
                     "execution authority over {action_type} for {actor} is assigned to {holder}: the agency's intent of it is not carried out (NEXUS 14, AUTH-005)"
                 ),
             )),
-            Some(ExecutionGrant::WholeActor(executor)) if !self.is_agency_executor(executor) => Some(NexusError::new(
+            Some(ExecutionGrant::WholeActor(executor)) => Some(NexusError::new(
                 ErrorCode::NotAuthorised,
                 format!(
                     "execution authority over {actor} was handed to {executor}: the agency's action {action_type} for it is not carried out (NEXUS 13, AUTH-006)"
                 ),
             )),
-            _ => None,
+            None => None,
         }
     }
 
@@ -1311,8 +1343,15 @@ impl Composition {
                     Some(a) => self.executes_directly(&req.graph_id, a, &req.action_type),
                     None => {
                         !req.graph_id.is_empty()
-                            && Self::resolve_execution_grant(&self.ownership, &self.operation_scopes, None, &req.action_type)
-                                .map(ExecutionGrant::holder)
+                            && Self::resolve_execution_grant(
+                                &self.ownership,
+                                &self.operation_scopes,
+                                self.agency_scope.as_deref(),
+                                &self.agency_executors,
+                                None,
+                                &req.action_type,
+                            )
+                            .map(ExecutionGrant::holder)
                                 == Some(req.graph_id.as_str())
                     }
                 };
@@ -1472,15 +1511,18 @@ impl Composition {
             Some(v) if *v != Value::Null => Some(Self::wakes_from(v)?),
             _ => None,
         };
-        // The agency's own executors (NEXUS 13). A checkpoint written before they were kept has none.
-        let agency_executors: BTreeSet<String> = match p.get("agency_executors") {
-            Some(Value::List(_)) => str_list(p, "agency_executors")?.into_iter().collect(),
-            _ => BTreeSet::new(),
+        // The agency's own executors (NEXUS 13). A checkpoint written before they were kept has none:
+        // keep what the host registered before the restore.
+        let agency_executors: Option<BTreeSet<String>> = match p.get("agency_executors") {
+            None | Some(Value::Null) => None,
+            Some(Value::List(_)) => Some(str_list(p, "agency_executors")?.into_iter().collect()),
+            Some(_) => return Err(NexusError::new(ErrorCode::InvalidSchema, "agency_executors must be a list")),
         };
         // The agency's commits owed (NX-03.T4). A checkpoint written before they were kept has none.
         let owed_commits = match p.get("owed_commits") {
+            None | Some(Value::Null) => Vec::new(),
             Some(Value::List(_)) => str_list(p, "owed_commits")?,
-            _ => Vec::new(),
+            Some(_) => return Err(NexusError::new(ErrorCode::InvalidSchema, "owed_commits must be a list")),
         };
         // What B3 fences by (NX-01.T2): the families each operation type writes and the actors' identities, kept with
         // the hand-overs they fence, so that a restored composition refuses what the saved one refused. A checkpoint
@@ -1499,6 +1541,7 @@ impl Composition {
         let effective_ids = identities.as_ref().unwrap_or(&self.identities);
         let effective_entities: BTreeMap<String, String> = effective_ids.iter().map(|(e, a)| (a.clone(), e.clone())).collect();
         let effective_scopes = operation_scopes.as_ref().unwrap_or(&self.operation_scopes);
+        let effective_agency_executors = agency_executors.as_ref().unwrap_or(&self.agency_executors);
         let mut partition_revocations = match p.get("partition_revocations") {
             None | Some(Value::Null) => BTreeSet::new(),
             Some(v) => Self::partition_revocations_from(v)?,
@@ -1517,12 +1560,17 @@ impl Composition {
                         return Err(NexusError::new(ErrorCode::InvalidSchema, "execution_partitions entry requires non-empty actor and operation"));
                     }
                     let holder = match entry.get("holder") {
-                        Some(Value::Str(h)) if !h.is_empty() => Some(h.clone()),
+                        Some(Value::Str(h)) if !h.is_empty() => {
+                            // An agency executor is never an external execution holder; queue any such partition for
+                            // B3 revocation instead of recording it in `execution_partitions`.
+                            (!Self::is_agency_holder(self.agency_scope.as_deref(), effective_agency_executors, h)).then(|| h.clone())
+                        }
                         Some(_) => return Err(NexusError::new(ErrorCode::InvalidSchema, "execution_partitions holder must be a non-empty string")),
-                        // Pre-round-7 checkpoints omitted `holder`; infer from restored ownership + operation_scopes
-                        // through the same disjoint execution rule as live evaluation. Any legacy partition with no
-                        // governing holder (such as an unassigned decision-state write) is queued for revocation
-                        // instead of keeping an ownerless empty-holder partition.
+                        // Pre-round-7 checkpoints omitted `holder`; infer from restored ownership, operation_scopes,
+                        // and agency executors through the same disjoint execution rule as live evaluation. Any legacy
+                        // partition with no non-agency governing holder (unassigned decision-state write, agency
+                        // carve-out, or returned agency hand-over) is queued for revocation at the first B3 and
+                        // nothing of it is recorded in `execution_partitions`.
                         None => {
                             let canonical = effective_ids.get(&actor).map_or(actor.as_str(), String::as_str);
                             let mut names = vec![canonical];
@@ -1532,8 +1580,15 @@ impl Composition {
                             if !names.contains(&actor.as_str()) {
                                 names.push(actor.as_str());
                             }
-                            Self::resolve_execution_grant(&ownership, effective_scopes, Some(&names), &operation)
-                                .map(|g| g.holder().to_string())
+                            Self::resolve_execution_grant(
+                                &ownership,
+                                effective_scopes,
+                                self.agency_scope.as_deref(),
+                                effective_agency_executors,
+                                Some(&names),
+                                &operation,
+                            )
+                            .map(|g| g.holder().to_string())
                         }
                     };
                     match holder {
@@ -1555,7 +1610,9 @@ impl Composition {
         self.coordinator_journal = coordinator_journal;
         self.presentation_journal = presentation_journal;
         self.journaled_suspended = journaled_suspended;
-        self.agency_executors = agency_executors;
+        if let Some(agency_executors) = agency_executors {
+            self.agency_executors = agency_executors;
+        }
         self.owed_commits = owed_commits;
         if let Some(operation_scopes) = operation_scopes {
             self.operation_scopes = operation_scopes;
@@ -1575,6 +1632,7 @@ impl Composition {
         self.coordinator = coordinator;
         self.execution_partitions = execution_partitions;
         self.partition_revocations = partition_revocations;
+        self.prune_released_partitions();
         Ok(())
     }
 
@@ -2777,6 +2835,7 @@ impl Composition {
         // world-changing requests"): it is asked to take no intent and not to advance; the tick is its own frontier.
         let observed = self.world_clock_mode == ClockMode::Observed;
         if !observed {
+            self.prune_released_partitions();
             if let Err(e) = self.flush_partition_revocations(world, target_tick) {
                 self.abort_tx(&tx_id, agency.as_deref_mut().filter(|_| agency_active));
                 return Err(e);
