@@ -6,8 +6,9 @@ use crate::id::{Frontier, Revision};
 use crate::json;
 use crate::message::{Intent, Status};
 use crate::provider::{cap, EventFilter, Observer, Provider};
+use crate::query::{topology, TopologyQuery};
 use crate::value::Value;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 /// Checks the submission contract on the provider's journal `scope`: idempotent resubmission, payload-conflict
 /// rejection, status lookup, side-effect-free reads and monotonic frontiers.
@@ -374,6 +375,175 @@ pub fn check_checkpoint_restore_after<P: Provider + Checkpoint + ?Sized>(
     let cp_after = p.export_checkpoint().map_err(|e| format!("export_checkpoint after recovery restore: {e}"))?;
     if cp_after != cp {
         return Err("checkpoint exported after recovery restore differs from original checkpoint".into());
+    }
+    Ok(())
+}
+
+/// One deliberately malformed wire query for each topology capability, used by [`check_topology_contract`]
+/// to verify that an advertised topology capability rejects invalid parameters with [`ErrorCode::InvalidSchema`]
+/// rather than [`ErrorCode::Unsupported`] or silent coercion (NEXUS §8; ED-R01.T1, ED-R01.T5).
+fn malformed_topology_query(capability: &str) -> Value {
+    match capability {
+        topology::LOCATIONS => Value::map([("kind", TopologyQuery::KIND_LOCATION.into()), ("location", 42.into())]),
+        topology::CONNECTIVITY => Value::map([("kind", TopologyQuery::KIND_CONNECTIVITY.into()), ("from", 42.into())]),
+        topology::ROUTE => Value::map([("kind", TopologyQuery::KIND_ROUTE.into()), ("from", "conformance:a".into())]),
+        topology::PROXIMITY => Value::map([
+            ("kind", TopologyQuery::KIND_PROXIMITY.into()),
+            ("origin", "conformance:a".into()),
+            ("max_distance", (-1).into()),
+        ]),
+        topology::CONDITIONS => Value::map([("kind", TopologyQuery::KIND_CONDITIONS.into())]),
+        topology::OPPORTUNITIES => Value::map([("kind", TopologyQuery::KIND_OPPORTUNITIES.into()), ("action", 42.into())]),
+        other => panic!("unexpected topology capability {other:?}"),
+    }
+}
+
+/// Checks the shared topology query contract on any [`Provider`] (ANIMUS §6.4; EDICT §9; NEXUS §8;
+/// D6 follow-up; BA-CAR-002 `ED-R01.T1`, `ED-R01.T4`, `ED-R01.T5`):
+/// - `probes` must cover all six `topology.*` capabilities ([`topology::ALL`]) so both advertised and
+///   unadvertised capabilities are exercised;
+/// - any provider advertising at least one `topology.*` capability must also advertise [`cap::STATE_QUERY`];
+/// - every unadvertised `topology.*` query must return [`ErrorCode::Unsupported`] (both at `None` and at the
+///   current frontier);
+/// - every advertised `topology.*` query must succeed at the current frontier, return items conforming to its
+///   documented response shape ([`TopologyQuery::validate_item`]), produce identical output at
+///   `Some(&current_frontier)`, refuse a stale frontier with [`ErrorCode::StaleCursor`], and refuse malformed
+///   parameters with [`ErrorCode::InvalidSchema`];
+/// - no topology query may mutate the provider's frontier.
+pub fn check_topology_contract(p: &dyn Provider, scope: &str, probes: &[TopologyQuery], observer: &Observer) -> Result<(), String> {
+    let probed: BTreeSet<&str> = probes.iter().map(TopologyQuery::capability).collect();
+    for required in topology::ALL {
+        if !probed.contains(required) {
+            return Err(format!("probes must cover all six topology capabilities; missing {required}"));
+        }
+    }
+
+    let desc = p.describe();
+    let advertises_any = topology::ALL.iter().any(|c| desc.has(c));
+    if advertises_any && !desc.has(cap::STATE_QUERY) {
+        return Err(format!("provider {} advertises topology capabilities without {}", desc.instance_id, cap::STATE_QUERY));
+    }
+
+    let before = p.get_frontier(scope).map_err(|e| format!("get_frontier before topology checks: {e}"))?;
+    let stale = Frontier {
+        revision: Revision("conformance:topology:stale".into()),
+        cursor: before.cursor,
+        tick: before.tick,
+    };
+
+    let mut checked_malformed = BTreeSet::new();
+    for q in probes {
+        let cap_name = q.capability();
+        let wire = q.to_value();
+        if !desc.has(cap_name) {
+            match p.query_at(None, &wire, observer) {
+                Err(e) if e.code == ErrorCode::Unsupported => {}
+                other => {
+                    return Err(format!(
+                        "unadvertised {cap_name} (kind {:?}) must return UNSUPPORTED, got {other:?}",
+                        q.kind()
+                    ))
+                }
+            }
+            match p.query_at(Some(&before), &wire, observer) {
+                Err(e) if e.code == ErrorCode::Unsupported => {}
+                other => {
+                    return Err(format!(
+                        "unadvertised {cap_name} at explicit frontier must return UNSUPPORTED, got {other:?}"
+                    ))
+                }
+            }
+            continue;
+        }
+
+        let page = p
+            .query_at(None, &wire, observer)
+            .map_err(|e| format!("advertised {cap_name} query_at(None) failed: {e}"))?;
+        if page.frontier != before {
+            return Err(format!(
+                "advertised {cap_name} frontier {:?} differs from get_frontier {:?}",
+                page.frontier, before
+            ));
+        }
+        for (idx, item) in page.items.iter().enumerate() {
+            q.validate_item(item)
+                .map_err(|e| format!("advertised {cap_name} response item[{idx}] failed schema validation: {e}"))?;
+        }
+
+        let at_current = p
+            .query_at(Some(&before), &wire, observer)
+            .map_err(|e| format!("advertised {cap_name} query_at(Some(current)) failed: {e}"))?;
+        if at_current.frontier != before || at_current.items != page.items {
+            return Err(format!("advertised {cap_name} query_at(Some(current)) differed from query_at(None)"));
+        }
+
+        match p.query_at(Some(&stale), &wire, observer) {
+            Err(e) if e.code == ErrorCode::StaleCursor => {}
+            other => {
+                return Err(format!(
+                    "advertised {cap_name} with stale frontier must return STALE_CURSOR, got {other:?}"
+                ))
+            }
+        }
+
+        if checked_malformed.insert(cap_name) {
+            let bad = malformed_topology_query(cap_name);
+            match p.query_at(None, &bad, observer) {
+                Err(e) if e.code == ErrorCode::InvalidSchema => {}
+                other => {
+                    return Err(format!(
+                        "malformed advertised {cap_name} query must return INVALID_SCHEMA, got {other:?}"
+                    ))
+                }
+            }
+        }
+    }
+
+    let after = p.get_frontier(scope).map_err(|e| format!("get_frontier after topology checks: {e}"))?;
+    if after != before {
+        return Err(format!("topology queries mutated frontier from {before:?} to {after:?}"));
+    }
+    Ok(())
+}
+
+/// Verifies provider substitution over the shared topology contract (NEXUS §1, ARC-005; BA-CAR-002 `ED-R01.T4`):
+/// runs [`check_topology_contract`] on both `a` and `b`, requires at least one shared advertised `topology.*`
+/// capability so the check is not vacuous, and asserts that every probe whose capability both providers advertise
+/// returns identical canonical items through `&dyn Provider`.
+pub fn check_topology_substitution(
+    a: &dyn Provider,
+    b: &dyn Provider,
+    scope: &str,
+    probes: &[TopologyQuery],
+    observer: &Observer,
+) -> Result<(), String> {
+    check_topology_contract(a, scope, probes, observer).map_err(|e| format!("provider a: {e}"))?;
+    check_topology_contract(b, scope, probes, observer).map_err(|e| format!("provider b: {e}"))?;
+
+    let da = a.describe();
+    let db = b.describe();
+    let shared: BTreeSet<&str> = topology::ALL.iter().copied().filter(|c| da.has(c) && db.has(c)).collect();
+    if shared.is_empty() {
+        return Err(format!(
+            "providers {} and {} share no advertised topology capabilities: substitution check is vacuous",
+            da.instance_id, db.instance_id
+        ));
+    }
+
+    for q in probes {
+        let cap_name = q.capability();
+        if !shared.contains(cap_name) {
+            continue;
+        }
+        let wire = q.to_value();
+        let pa = a.query_at(None, &wire, observer).map_err(|e| format!("provider a {cap_name}: {e}"))?;
+        let pb = b.query_at(None, &wire, observer).map_err(|e| format!("provider b {cap_name}: {e}"))?;
+        if pa.items != pb.items {
+            return Err(format!(
+                "substitution mismatch on {cap_name} ({wire:?}): {} returned {:?}, {} returned {:?}",
+                da.instance_id, pa.items, db.instance_id, pb.items
+            ));
+        }
     }
     Ok(())
 }
