@@ -3296,9 +3296,23 @@ impl Composition {
         // The intents held back by the queue depth at an earlier B3 go first, in order (INT-03.T5: no reordering),
         // as the depth allows (NEXUS §20: backpressure before hard limits). A held intent is not refused; the agency
         // was told it is held (a `Reconciling` receipt) and its outcome is owed like any other's.
+        //
+        // The trace an intent carries (its correlation and causes, NX-R01.T3) is the composition's to keep: it is
+        // recorded here with the operation, cited by the receipt delivered and the tick's record, and never sent to
+        // the world inside the intent's parameters, which are the domain's (a world commits a content action's
+        // parameters into its events). The world correlates the operation by its operation id (NEXUS §9).
         let mut queued: Vec<Intent> = std::mem::take(&mut self.deferred_intents).into();
         queued.extend(collected.iter().cloned());
-        let collected = queued;
+        let collected: Vec<Intent> = queued
+            .into_iter()
+            .map(|i| {
+                let trace = IntentTrace { correlation: i.correlation_id().ok().flatten().map(str::to_string), causes: i.causation_refs().unwrap_or_default() };
+                if trace.correlation.is_some() || !trace.causes.is_empty() {
+                    self.intent_traces.insert(i.operation_id.clone(), trace);
+                }
+                i.without_tracing()
+            })
+            .collect();
         let mut submitted_receipts = Vec::with_capacity(collected.len());
         // The operations whose receipt is the composition's own: the world never saw them (NX-03.T4).
         let mut made_here: BTreeSet<String> = BTreeSet::new();
@@ -3410,9 +3424,11 @@ impl Composition {
                 // stands for the decisions it committed.
                 let mut tick_causes: Vec<String> = Vec::new();
                 for i in &collected {
-                    for c in i.causation_refs().unwrap_or_default() {
-                        if !tick_causes.contains(&c) {
-                            tick_causes.push(c);
+                    if let Some(trace) = self.intent_traces.get(&i.operation_id) {
+                        for c in &trace.causes {
+                            if !tick_causes.contains(c) {
+                                tick_causes.push(c.clone());
+                            }
                         }
                     }
                 }
@@ -3429,7 +3445,7 @@ impl Composition {
                 // A receipt that is not terminal is progress, not the outcome (NEXUS §9): a world that resolves
                 // intents inside its tick answers `queued`, and the final receipt is read at the next B4.
                 // A receipt the composition made itself is kept with it: the world cannot answer its status (NX-03.T4).
-                let owe = |pending: &mut Vec<String>, owed: &mut BTreeMap<String, Receipt>, traces: &mut BTreeMap<String, IntentTrace>, receipts: &[Receipt], intents: &[Intent]| {
+                let owe = |pending: &mut Vec<String>, owed: &mut BTreeMap<String, Receipt>, receipts: &[Receipt]| {
                     for r in receipts {
                         // An intent held back by the queue depth (a `Reconciling` hold receipt) was not submitted: its
                         // outcome is not owed until it is (INT-03.T5).
@@ -3442,10 +3458,9 @@ impl Composition {
                         if made_here.contains(&r.operation_id) {
                             owed.insert(r.operation_id.clone(), r.clone());
                         }
-                        // The trace stays with the operation until its final receipt is delivered (NX-R01.T3).
-                        if let Some(i) = intents.iter().find(|i| i.operation_id == r.operation_id) {
-                            traces.insert(r.operation_id.clone(), IntentTrace { correlation: i.correlation_id().ok().flatten().map(str::to_string), causes: i.causation_refs().unwrap_or_default() });
-                        }
+                        // The trace stays with the operation until its final receipt is delivered (NX-R01.T3): it was
+                        // recorded in `intent_traces` when the intent was taken at B3, before its parameters were
+                        // cleaned for the world, and leaves when the receipt is delivered.
                     }
                 };
                 if let Some(ag) = agency.as_deref_mut().filter(|_| agency_active) {
@@ -3453,36 +3468,30 @@ impl Composition {
                     // next step, and every receipt of this tick is owed to the agency, applied once after the commit.
                     if let Err(e) = ag.commit_decisions(&tx_id) {
                         self.owed_commits.push(tx_id.clone());
-                        owe(&mut self.pending_outcomes, &mut self.owed_receipts, &mut self.intent_traces, &submitted_receipts, &collected);
+                        owe(&mut self.pending_outcomes, &mut self.owed_receipts, &submitted_receipts);
                         return Err(e);
                     }
                     for (i, r) in submitted_receipts.iter().enumerate() {
                         if let Err(e) = ag.apply_outcome(r) {
                             // The receipts not yet applied, this one included, are owed (NEXUS 20).
-                            owe(&mut self.pending_outcomes, &mut self.owed_receipts, &mut self.intent_traces, &submitted_receipts[i..], &collected);
+                            owe(&mut self.pending_outcomes, &mut self.owed_receipts, &submitted_receipts[i..]);
                             return Err(e);
                         }
                         // A receipt that is already terminal is the intent's final one, delivered here.
                         if r.status.is_terminal() || (r.code == Some(ErrorCode::WorkLimitReached) && r.status == Status::Reconciling) {
                             if r.status.is_terminal() {
-                                self.journal_receipt(target_tick, r, collected.iter().find(|i| i.operation_id == r.operation_id));
+                                let trace = self.intent_traces.get(&r.operation_id).cloned();
+                                self.journal_receipt_traced(target_tick, r, trace.as_ref());
+                                self.intent_traces.remove(&r.operation_id);
                             }
-                        } else {
-                            if !self.pending_outcomes.iter().any(|p| p == &r.operation_id) {
-                                self.pending_outcomes.push(r.operation_id.clone());
-                            }
-                            if let Some(i) = collected.iter().find(|i| i.operation_id == r.operation_id) {
-                                self.intent_traces.insert(r.operation_id.clone(), IntentTrace { correlation: i.correlation_id().ok().flatten().map(str::to_string), causes: i.causation_refs().unwrap_or_default() });
-                            }
+                        } else if !self.pending_outcomes.iter().any(|p| p == &r.operation_id) {
+                            self.pending_outcomes.push(r.operation_id.clone());
                         }
                     }
                 } else {
                     for r in submitted_receipts.iter().filter(|r| !r.status.is_terminal() && !(r.code == Some(ErrorCode::WorkLimitReached) && r.status == Status::Reconciling)) {
                         if !self.pending_outcomes.iter().any(|p| p == &r.operation_id) {
                             self.pending_outcomes.push(r.operation_id.clone());
-                        }
-                        if let Some(i) = collected.iter().find(|i| i.operation_id == r.operation_id) {
-                            self.intent_traces.insert(r.operation_id.clone(), IntentTrace { correlation: i.correlation_id().ok().flatten().map(str::to_string), causes: i.causation_refs().unwrap_or_default() });
                         }
                     }
                 }
@@ -3625,14 +3634,11 @@ impl Composition {
                             ("status", status.into()),
                             ("result", Value::map([("code", r.code.map(|c| c.as_str().into()).unwrap_or(Value::Null)), ("message", r.message.as_str().into())])),
                         ]);
-                        // The result carries the request's correlation and is caused by the committed events that
-                        // answered it and by the routing record (NX-R01.T3; NEXUS §10, §12.3).
-                        let mut causes = r.event_refs.clone();
-                        if let Some(routed) = &routed_event_id {
-                            if !causes.contains(routed) {
-                                causes.insert(0, routed.clone());
-                            }
-                        }
+                        // The result carries the request's correlation and is caused by the committed world events
+                        // that answered it (NX-R01.T3; NEXUS §10, §12.3). The coordinator's own routing record is
+                        // cited by the coordinator's journal alone (`REQUEST_ANSWERED`), never handed to the
+                        // narrative: a part's state must not depend on the coordinator's journal length.
+                        let causes = r.event_refs.clone();
                         if let Value::Map(m) = &mut payload {
                             if let Some(c) = &correlation_id {
                                 m.insert("correlation_id".into(), c.as_str().into());
@@ -3648,7 +3654,13 @@ impl Composition {
                                 self.coordinator.complete_in_flight(&operation_id);
                                 self.intent_traces.remove(&operation_id);
                                 let answered = Value::map([("request_id", request_id.as_str().into()), ("operation_id", operation_id.as_str().into()), ("status", r.status.as_str().into())]);
-                                self.journal(target_tick, event::REQUEST_ANSWERED, correlation_id.as_deref().unwrap_or(&operation_id), causes, answered.clone());
+                                let mut journal_causes = causes.clone();
+                                if let Some(routed) = &routed_event_id {
+                                    if !journal_causes.contains(routed) {
+                                        journal_causes.insert(0, routed.clone());
+                                    }
+                                }
+                                self.journal(target_tick, event::REQUEST_ANSWERED, correlation_id.as_deref().unwrap_or(&operation_id), journal_causes, answered.clone());
                                 delivered.push(answered);
                             }
                             Err(e) => {
@@ -3985,7 +3997,7 @@ impl Composition {
                     self.route(target_tick, &mut routed, entry, request_correlation.as_deref(), &request_causes);
                     Ok(None)
                 }
-                Ok(()) => world.submit(&intent).map(Some),
+                Ok(()) => world.submit(&intent.without_tracing()).map(Some),
             };
             match submitted {
                 // Held over: its entry is already in the report.

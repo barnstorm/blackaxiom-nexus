@@ -9276,9 +9276,11 @@ fn nx_r01_t3_correlation_and_causal_references_propagate_b2_to_b6_and_coordinato
     comp.wake(nexus::ScheduledPart::Agency, "start");
     comp.step_tick(&mut world, Some(&mut agency), None, &obs, 1, 100).unwrap();
     assert_eq!(world.events.len(), 2);
+    // The host's own intent went to the world directly, as the host wrote it (its own business); the agency's went
+    // through the composition, which kept its trace and passed clean parameters.
     assert_eq!(world.events[0].correlation_id.as_deref(), Some("corr:host:1"));
-    assert_eq!(world.events[0].payload, Value::map([("tag", "seed".into())]), "domain parameters stay clean");
-    assert_eq!(world.events[1].correlation_id.as_deref(), Some("corr:agency:1"));
+    assert_eq!(world.events[1].correlation_id.as_deref(), Some("op:sess:c:tx:1"));
+    assert_eq!(world.events[1].payload, Value::map([("n", 0.into())]), "domain parameters stay clean: {:?}", world.events[1].payload);
 
     // Tick 2: agency reacts to tick 1's events (carrying them as causation_refs on its B2 intent); narrative emits a
     // correlated request carrying explicit causation_refs.
@@ -9295,18 +9297,30 @@ fn nx_r01_t3_correlation_and_causal_references_propagate_b2_to_b6_and_coordinato
 
     // B2 -> B3: agency's tick-2 intent carried correlation + tick-1 world event causes to the world.
     let act_t2 = world.asked.iter().find(|i| i.operation_id == "op:sess:c:tx:2").expect("agency tick-2 intent submitted");
-    assert_eq!(act_t2.correlation_id().unwrap(), Some("corr:agency:2"));
-    assert_eq!(act_t2.causation_refs().unwrap(), vec!["ext:world:ev:1".to_string(), "ext:world:ev:2".to_string()]);
+    // B2 -> B3: the agency tagged its intent with its correlation and causes; the composition keeps the trace for
+    // the receipt it will deliver and asks the world with the intent's own parameters.
+    assert_eq!(act_t2.correlation_id().unwrap(), None, "no tracing key reaches the world's parameters");
+    assert!(act_t2.causation_refs().unwrap().is_empty());
+    // The trace is kept with the owed receipt and leaves when it is delivered: the receipt's record cites it.
+    let receipt = journal_page(&comp, nexus::journal::COORDINATOR, 0).into_iter().find(|e| e.event_type == nexus::coordinator::event::RECEIPT_DELIVERED && e.payload.get("operation_id").and_then(Value::as_str) == Some("op:sess:c:tx:2")).expect("delivered at tick 2's B4");
+    assert_eq!(receipt.correlation_id.as_deref(), Some("corr:agency:2"), "correlated with the agency's correlation, not the operation id");
     let ev_t2 = world.event_of("ext:world:ev:3").unwrap();
-    assert_eq!(ev_t2.correlation_id.as_deref(), Some("corr:agency:2"));
-    assert_eq!(ev_t2.cause_event_ids, vec!["ext:world:ev:1".to_string(), "ext:world:ev:2".to_string()]);
+    assert_eq!(ev_t2.correlation_id.as_deref(), Some("op:sess:c:tx:2"), "the world correlates the operation by its operation id");
+    assert!(ev_t2.cause_event_ids.is_empty() && ev_t2.payload == Value::map([("n", 2.into())]), "and its event holds the domain's parameters only: {:?}", ev_t2);
 
-    // B6: narrative request's correlation_id and causation_refs propagated onto the submitted world Intent!
+    // B6: the request's correlation and causes are kept by the composition (on the outstanding record and the
+    // coordinator journal) and the world is asked with the request's own parameters, clean: a world commits a
+    // content action's parameters into its events, so tracing keys must never ride in them (NX-R01.T3; the
+    // world's own correlation of the operation is its operation id, NEXUS §9).
     let routed_intent = world.asked.iter().find(|i| i.operation_id == "sess:c:request:req:1").expect("B6 submitted req:1");
-    assert_eq!(routed_intent.correlation_id().unwrap(), Some("corr:req:1"), "B6 must preserve PendingRequest::correlation_id");
-    assert!(routed_intent.causation_refs().unwrap().contains(&"ext:world:ev:1".to_string()), "explicit request causation preserved");
-    assert!(routed_intent.causation_refs().unwrap().contains(&"ext:world:ev:3".to_string()), "B4 world event included in B6 causation: {:?}", routed_intent.causation_refs());
-    assert_eq!(routed_intent.domain_parameters(), Value::map([("note", "from-omen".into())]));
+    assert_eq!(routed_intent.correlation_id().unwrap(), None, "no tracing key reaches the world's parameters");
+    assert!(routed_intent.causation_refs().unwrap().is_empty(), "{:?}", routed_intent.parameters);
+    assert_eq!(routed_intent.parameters, Value::map([("note", "from-omen".into())]), "the domain's parameters, and nothing else");
+    let cp_after_b6 = comp.checkpoint();
+    let outstanding = cp_after_b6.get("payload").and_then(|p| p.get("outstanding_requests")).and_then(Value::as_list).unwrap().to_vec();
+    let o = outstanding.iter().find(|o| o.get("request_id").and_then(Value::as_str) == Some("req:1")).unwrap();
+    assert_eq!(o.get("correlation_id").and_then(Value::as_str), Some("corr:req:1"), "the request's correlation is kept for its answer");
+    assert!(o.get("causation_refs").and_then(Value::as_list).unwrap().iter().any(|c| c.as_str() == Some("ext:world:ev:1")), "{o:?}");
 
     // Save/restore between B6 submission and tick 3 B4 delivery: correlation & routed_event_id survive restore!
     let cp_mid = comp.checkpoint();
@@ -9324,8 +9338,8 @@ fn nx_r01_t3_correlation_and_causal_references_propagate_b2_to_b6_and_coordinato
     assert_eq!(journal_page(&comp_restored, nexus::journal::COORDINATOR, 0), journal_page(&comp, nexus::journal::COORDINATOR, 0));
 
     let committed_req = world.event_of("ext:world:ev:4").unwrap();
-    assert_eq!(committed_req.correlation_id.as_deref(), Some("corr:req:1"));
-    assert!(committed_req.cause_event_ids.contains(&"ext:world:ev:1".to_string()));
+    assert_eq!(committed_req.correlation_id.as_deref(), Some("sess:c:request:req:1"), "the world correlates by the operation id");
+    assert!(committed_req.payload == Value::map([("note", "from-omen".into())]), "the committed event holds the domain's parameters only: {:?}", committed_req.payload);
 
     // Verify coordinator journal causal & correlation linkage across ALL emitted coordinator event types.
     let journal = journal_page(&comp, nexus::journal::COORDINATOR, 0);
@@ -9370,8 +9384,8 @@ fn nx_r01_t3_correlation_and_causal_references_propagate_b2_to_b6_and_coordinato
     assert_eq!(agency.asked_requests.len(), 1);
     assert_eq!(agency.asked_requests[0].correlation_id, "corr:mot:1");
     let mot_intent = world.asked.iter().find(|i| i.operation_id == "sess:c:request:req:mot").unwrap();
-    assert_eq!(mot_intent.correlation_id().unwrap(), Some("corr:mot:1"));
-    assert!(mot_intent.causation_refs().unwrap().contains(&"ext:world:ev:4".to_string()));
+    assert_eq!(mot_intent.correlation_id().unwrap(), None, "clean at the world");
+    assert!(mot_intent.causation_refs().unwrap().is_empty());
 
     // Hand-off between ticks links AUTHORITY_TRANSFERRED to the committed tick boundary.
     let mut exec = HandoffAgency { leases: LeaseManager::new(), checkpoints: Vec::new(), supports: 1 };
@@ -9650,10 +9664,11 @@ fn int_03_t3_a_b6_submit_with_an_unknown_outcome_is_reconciled_through_status_be
     assert!(narrative.told.iter().any(|(op, p)| op == "sess:i3:request:req:c:result" && p.get("status").and_then(Value::as_str) == Some("failed")), "{:?}", narrative.told);
     assert!(!outstanding_of(&comp).iter().any(|(id, _)| id == "req:c"));
     // No duplicate committed effect: every operation committed at most once.
-    for (op, corr) in [("sess:i3:request:req:a", "corr:req:a"), ("sess:i3:request:req:b", "corr:req:b")] {
-        assert_eq!(world.events.iter().filter(|e| e.correlation_id.as_deref() == Some(corr)).count(), 1, "{op} committed once");
+    // The world correlates each operation by its operation id (the composition keeps the request's own correlation).
+    for op in ["sess:i3:request:req:a", "sess:i3:request:req:b"] {
+        assert_eq!(world.events.iter().filter(|e| e.correlation_id.as_deref() == Some(op)).count(), 1, "{op} committed once");
     }
-    assert!(world.events.iter().all(|e| e.correlation_id.as_deref() != Some("corr:req:c")), "req:c never committed");
+    assert!(world.events.iter().all(|e| e.correlation_id.as_deref() != Some("sess:i3:request:req:c")), "req:c never committed");
 }
 
 #[test]
@@ -9685,14 +9700,14 @@ fn int_03_t3_a_partial_multi_request_b6_outbox_is_retried_without_duplicating_th
     assert!(rep.routed_requests.iter().any(|r| r.get("request_id").and_then(Value::as_str) == Some("req:1") && r.get("status").and_then(Value::as_str) == Some("completed")), "{:?}", rep.routed_requests);
     assert_eq!(world.submits.iter().filter(|o| o.starts_with("sess:i3b:request:req:1")).count(), 1, "req:1 sent once");
     assert_eq!(world.submits.iter().filter(|o| o.starts_with("sess:i3b:request:req:2")).count(), 1, "req:2 sent once");
-    assert_eq!(world.events.iter().filter(|e| e.correlation_id.as_deref() == Some("corr:req:1")).count(), 1, "req:1 committed once");
+    assert_eq!(world.events.iter().filter(|e| e.correlation_id.as_deref() == Some("sess:i3b:request:req:1")).count(), 1, "req:1 committed once");
     // Tick 3: status can be had again: req:2 leaves reconciliation and is answered, and the narrative stops
     // listing it.
     comp.step_tick(&mut world, None, Some(&mut narrative), &obs, 3, 100).unwrap();
     assert_eq!(outstanding_of(&comp), Vec::new());
     assert!(narrative.told.iter().any(|(op, p)| op == "sess:i3b:request:req:2:result" && p.get("status").and_then(Value::as_str) == Some("completed")), "{:?}", narrative.told);
     assert_eq!(world.submits.iter().filter(|o| o.starts_with("sess:i3b:request:req:2")).count(), 1, "req:2 was never issued again");
-    assert_eq!(world.events.iter().filter(|e| e.correlation_id.as_deref() == Some("corr:req:2")).count(), 1, "req:2 committed once");
+    assert_eq!(world.events.iter().filter(|e| e.correlation_id.as_deref() == Some("sess:i3b:request:req:2")).count(), 1, "req:2 committed once");
 }
 
 #[test]
@@ -9876,7 +9891,7 @@ fn int_03_t5_max_queue_depth_applies_backpressure_without_loss_or_reordering_acr
 
     // Tick 2: nothing completed (completes_after = 3), so the depth is still 2: the held intent stays held and the
     // new three are held behind it, in order. Nothing is lost.
-    let rep = comp.step_tick(&mut world, Some(&mut agency), None, &obs, 2, 100).unwrap();
+    comp.step_tick(&mut world, Some(&mut agency), None, &obs, 2, 100).unwrap();
     assert_eq!(world.submitted.len(), 2, "the world saw nothing new");
     assert_eq!(comp.deferred_intents().len(), 4, "{:?}", comp.deferred_intents());
     assert_eq!(comp.deferred_intents()[0].operation_id, "op:sess:q:tx:1:2", "first in, first out");
