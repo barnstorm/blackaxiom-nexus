@@ -271,7 +271,7 @@ Ask them in that order. **Before calling something missing, look for it in the s
 missing is specified and not built, and then the work is to build what the specification says, not to design
 something new. If it is in no specification, apply rule 3 before proposing it.
 
-## Where the code stands, as of 2026-12-10
+## Where the code stands, as of 2026-12-13
 
 Checked against the source on the `vision` branches on 2026-12-01 (NEXUS 64d6642, EDICT 973dded, ANIMUS a9d91ec,
 OMEN 1f496af, ORACLE 2159ac1, SCRIBE 91c34ca, link f6c60f6). Each line was read in the source; none was run
@@ -298,6 +298,28 @@ reference session through its public surface (host `a4242e8` to `18cfbb5`). OMEN
 `HISTORY_GAP`, and puts `actor_id` and `graph_id` at the top level of a pending request, so the composition asks the actor's decision
 authority (omen `29a610d` to `abc2678`); settlement holds the cross-engine tests of both (settlement `accc347` to `8bf24d0`). SCRIBE
 refuses an action name used by two action sections instead of dropping one (scribe `91b8b66`). The reference planner's heuristic was not minimum-cost: ANIMUS's copy now uses the zero heuristic its specification names (ANIMUS 10.2, V-006; animus `b8b5f74`, no expectation moved) and ORACLE's copy is left to the owner under D4 (a) (ORACLE `f430909`, an ignored test). Also on 2026-12-06: the cohort expansion conserves a signed total (animus `b051378`); a threshold as derived facts, a relation by the CSP and an expired proposal by the arbiter are demonstrated with the ORACLE library as it stands (oracle `ccecf79`); a failed expectation of a living run names its evidence (scribe `0075398`).
+
+**BA-CAR-002, NEXUS fix round 1 (2026-12-13, nexus `aa71d0f` to `109e851`).** `nexus::Intent` carries a correlation id and causal
+references (under the reserved `parameters` keys `correlation_id` and `causation_refs`, the envelope's names, so the
+struct's shape and every consumer's literals are unchanged: `Intent::correlation_id`, `causation_refs`,
+`with_correlation`, `with_causation`, `domain_parameters`; left out of `payload_hash`), B6 puts a pending request's
+trace on the world intent and on the `NarrativeRequest` it asks the agency with, the coordinator journal's records cite
+what caused them, task results carry `correlation_id` and `cause_event_ids`, and the traces are checkpointed with a
+legacy migration (NX-R01.T3). A B6 submit whose outcome is unknown is reconciled through `world.status` before it fails
+or is sent again, and at B4 a status the world cannot answer for one operation leaves it owed while the others are
+delivered (INT-03.T3). `CoordinatorLimits::max_queue_depth` bounds the owed work with backpressure: a B3 intent beyond it
+is held in `Composition::deferred_intents`, in order, and submitted when room is made; the queue and the limits are
+checkpointed (INT-03.T5). `Composition::with_profile` activates and enforces a deployment profile (Observation and
+Analysis issue no world-changing request; the profile is in the content hash and the step scheduling), and
+`ProfileKind::Remote` is refused `Unsupported` everywhere, the README listing the supported and unsupported modes
+(NX-R01.T2, NX-R01.T5). `nexus::conformance` gained `check_observer_query` and `check_checkpoint_contract` /
+`check_checkpoint_restore_after`, for the animus and oracle lanes (NX-R01.T1).
+
+**BA-CAR-001 closed its rounds on 2026-12-12** (`audit/ba-car-001/BA-CAR-001-close.md`): ANIMUS, ORACLE, EDICT, OMEN
+and SCRIBE ALL MET; NEXUS and SYS NOT MET on one host finding each, both addressed by host `0142121` and awaiting an
+independent verify round. **BA-CAR-002** (2026-12-12 on, `audit/ba-car-002/`) is the residual gap closure: its round-1
+verification (`audit/ba-car-002/verify/r1-nexus.md`) found the NEXUS gaps this page now records under
+"Where the code stands" and the fix lanes closed in the `vision` worktrees; its records say which.
 
 **BA-CAR-001, the list in full (D9), 2026-12-06 to 2026-12-10.** Every exit criterion was built test-first on `vision`
 (not pushed), then judged by three rounds of independent verification that default to NOT MET, with two fix rounds
@@ -374,13 +396,15 @@ its findings and what closes it). Since then (fix round 4, D10 and verify round 
   callback and decision providers gave. `compare_recordings` (SC-04.T2's library call) compares two NEXUS records with
   those observations; NEXUS has no record comparison, so it is not a second copy (whether it moves to NEXUS is the
   host's open question). The second recorder's own tick records and comparison are gone.
-- **Fixed in this round, awaiting verification.** An execution assignment keyed by an actor's world entity (as content
+- **Verified.** An execution assignment keyed by an actor's world entity (as content
   keys it) did not fence the agency's intent naming the actor by its agent id at B3, so the world committed it, and a
   holder graph's request naming the agent id was put to the decision authority at B6 (verify round 5, NX-01.T2). B3 and
   B6 now find an authority by any of the actor's names, and two holders under an actor's two names are refused (nexus
-  `fea759b`).
-- **Open: the Corvasse regression** (`baseline/run_runs.sh`, 2026-12-10): 12 of Corvasse's 52 proof runs fail (40 pass;
-  149 of 168 expectations), all of them the weekly gallows: no `corvasse:hanged` event is committed. The game copy's
+  `fea759b`). Verify rounds 6 to 15 found every INT-01 and NX-01 criterion MET (`audit/ba-car-001/verify/verify-nexus.md`
+  round 15; `audit/ba-car-002/verify/r1-nexus.md`: NX-01.T1, NX-01.T2, NX-01.T3 and INT-01.T1 to INT-01.T6 MET at
+  nexus `dda91e2`, host `0142121`).
+- **Closed: the Corvasse regression** (`baseline/run_runs.sh`, 2026-12-10): 12 of Corvasse's 52 proof runs failed (40 pass;
+  149 of 168 expectations), all of them the weekly gallows: no `corvasse:hanged` event was committed. The game copy's
   `arcs_live_test` fails the same way; its other six tests pass, Corvasse parity over 20 seeds is unchanged (PARITY OK, 54
   against 45), and every test suite passes. Bisected over the 301 commits since phase 13b
   (`baseline/bisect-car001-gallows/`): the first bad commit is omen `dd0c9d9` (OM-04.T2), which puts a pending request's
@@ -433,6 +457,9 @@ its findings and what closes it). Since then (fix round 4, D10 and verify round 
   Corvasse's content declares the weekly-gallows `authority_scopes` entry (`Lowfantasyrpgarm/blackaxiom/project.json`,
   D10), and EDICT (`727abad`) implements `operations` on `core:register_decision_provider`,
   `core:revoke_decision_provider`, and `lease_fence` reading `effective`.
+  **Closed** (2026-12-12): with the content migration, the patched project's 52 proof runs and 168 expectations pass
+  (GEN-03 MET, 52 PASS / 0 FAIL, confirmed by the verifier in rounds 14 and 15:
+  `audit/ba-car-001/BA-CAR-001-close.md`), and the live Corvasse project runs on `BlackAxiomSession`.
 
 **Specified and not built.**
 
@@ -505,16 +532,22 @@ checkpoint and SCRIBE's replay inspector: the closure records say which, and the
   `compare_recordings` compares two NEXUS records with them.)
   (Removed on 2026-12-03: ANIMUS's own lease and ANIMUS's and OMEN's own world-event types, now NEXUS's. Earlier, in
   Phase 1: EDICT's duplicate `DOMAIN_COMMANDS` list and repeated capability string literals in OMEN and SCRIBE.)
-- OMEN's state query ignores the observer. On `vision`, OMEN implements and advertises checkpoint restore.
-  ANIMUS and ORACLE handle their supported submissions and return refusal receipts for the others.
+- OMEN's state query enforces the observer: `OmenDomain::query_at` (`blackaxiom-omen/src/domain.rs`) answers an
+  unrestricted observer with the canonical state and any other with the observer's projection (`observer_view`, AT-31).
+  ANIMUS's and ORACLE's `query_at` still ignore the observer (`AnimusKernel::query_at`, `DecisionRuntime::query_at`):
+  BA-CAR-002 `FINDING NX-R01.T1 | animus` and `| oracle` (`audit/ba-car-002/verify/r1-nexus.md`), open in the animus
+  and oracle lanes; the reusable check is `nexus::conformance::check_observer_query`. On `vision`, OMEN implements and
+  advertises checkpoint restore. ANIMUS and ORACLE handle their supported submissions and return refusal receipts for
+  the others.
 - On `vision`, `scribe export` writes the narrative as the readable content pack (`.cngpack.json`, what
   `omen::load::content_pack` reads) with `.cngb` as the extra, and `blackaxiom-game/tests/read_export.gd` reads the
   symbol file and that pack headless in Godot 4.7.2 with no BlackAxiom class and answers what exists, what is true
   and what may change. SCRIBE now exports initial world state in `initial_records`. The alife and stock exports
   have an empty `setup` list. The bundle carries no `bindings`: it is data a host reads (scribe `347161e`).
 
-- The READMEs of ANIMUS, OMEN and ORACLE claim full coverage of their specifications, and several test headers
-  name requirements the tests do not check.
+- ANIMUS's README heads its coverage "Implemented (full specification coverage)", and several test headers
+  name requirements the tests do not check. OMEN's and ORACLE's READMEs now say what is not built (OMEN: "Specified and
+  not built"; ORACLE: "This is not full coverage of `SPECIFICATION.md`").
 - Parts of the content formats and the Rust have grown into what rule 3 warns against. None of it is to be extended
   or removed without the project owner's decision:
   - EDICT: the expression operators; the action score (six terms summed, with no weights) and the choice of the
