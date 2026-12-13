@@ -27,6 +27,9 @@ pub use message::{Envelope, Event, Intent, ProtocolVersion, Receipt, Status, INT
 pub use provider::{cap, journal, ClockMode, EventFilter, Journal, Lease, LeaseManager, LocalBus, Observer, Profile, ProfileKind, Provider, Registry, ServiceDescriptor};
 pub use compose::{Composition, PartSchedule, Presentation, Replay, ReplayedStep, ScheduledPart, TickReport};
 pub use contract::{ActivityHandoff, Advance, Checkpoint, DecisionCollector, HandoffRequest, InterventionClass, InterventionDecision, NarrativeRequest, NarrativeRunner, PendingRequest, Reservation, ReservationProvider, Transfer, TransferLeg};
-pub use query::{Balance, BalanceQuery, Fact, SharedQuery};
+pub use query::{
+    topology, Balance, BalanceQuery, Fact, SharedQuery, TopologyConditions, TopologyLink,
+    TopologyLocation, TopologyOpportunity, TopologyProximity, TopologyQuery, TopologyRoute,
+};
 pub use value::{Value, FIXED_SCALE};
 pub use vocabulary::{builtin_vocabulary, FieldType, Reference, Symbol, SymbolKind, Vocabulary};
