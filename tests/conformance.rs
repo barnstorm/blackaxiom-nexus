@@ -213,6 +213,7 @@ fn the_shape_of_pending_requests_is_pinned_in_the_contract_and_the_conformance_k
             role_id: Some("role:rival".into()),
             deadline_tick: Some(9),
             correlation_id: Some("corr:1".into()),
+            causation_refs: Vec::new(),
         }
     );
     assert_eq!(PendingRequest::from_value(&r.to_value()).unwrap(), r, "the pinned fields round-trip");

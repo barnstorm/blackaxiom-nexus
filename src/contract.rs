@@ -262,7 +262,9 @@ pub mod request_target {
 ///
 /// As data: `request_id` (text, not empty) and `target_adapter` (text, not empty) are required. `action_type` is
 /// text and `parameters` an object; either may be absent (empty). `actor_id`, `graph_id`, `occurrence_id`, `role_id`
-/// and `correlation_id` are text, and `deadline_tick` an integer, each absent or null when there is none.
+/// and `correlation_id` are text, and `deadline_tick` an integer, each absent or null when there is none;
+/// `causation_refs` is a list of non-empty text (the events that caused the request, NEXUS §10), absent or null
+/// when there is none.
 /// `actor_id` and `graph_id` are read at the top level and nowhere else: a request that names an actor is the
 /// narrative asking that actor (NEXUS §14: "A CNG request shall not override agent decisions implicitly"; AUTH-003,
 /// AUTH-004), and the composition puts it to the actor's decision authority in the graph's name before the world
@@ -279,6 +281,8 @@ pub struct PendingRequest {
     pub role_id: Option<String>,
     pub deadline_tick: Option<Tick>,
     pub correlation_id: Option<String>,
+    /// The events the request names as its causes (NEXUS §10; NX-R01.T3), the envelope's `causation_refs`.
+    pub causation_refs: Vec<String>,
 }
 
 impl PendingRequest {
@@ -295,6 +299,9 @@ impl PendingRequest {
         }
         if let Some(t) = self.deadline_tick {
             m.insert("deadline_tick".into(), t.into());
+        }
+        if !self.causation_refs.is_empty() {
+            m.insert("causation_refs".into(), Value::List(self.causation_refs.iter().map(|s| s.as_str().into()).collect()));
         }
         Value::Map(m)
     }
@@ -333,6 +340,14 @@ impl PendingRequest {
                 Some(_) => return Err(bad("deadline_tick", "is an integer tick, or absent")),
             },
             correlation_id: optional("correlation_id")?,
+            causation_refs: match v.get("causation_refs") {
+                None | Some(Value::Null) => Vec::new(),
+                Some(Value::List(l)) => l
+                    .iter()
+                    .map(|x| x.as_str().filter(|s| !s.is_empty()).map(str::to_string).ok_or_else(|| bad("causation_refs", "is a list of non-empty text, or absent")))
+                    .collect::<Result<Vec<_>>>()?,
+                Some(_) => return Err(bad("causation_refs", "is a list of non-empty text, or absent")),
+            },
         })
     }
 }
@@ -496,6 +511,26 @@ pub struct NarrativeRequest {
 }
 
 impl NarrativeRequest {
+    /// The events that caused the request (NEXUS §10; NX-R01.T3), as the narrative named them: kept under the
+    /// reserved `causation_refs` key of `parameters`, as an [`Intent`](crate::Intent) keeps its own, so the struct's
+    /// shape is unchanged for every constructor.
+    pub fn causation_refs(&self) -> Vec<String> {
+        self.parameters.get(crate::message::INTENT_CAUSATION_KEY).and_then(Value::as_list).map(|l| l.iter().filter_map(|x| x.as_str().map(str::to_string)).collect()).unwrap_or_default()
+    }
+
+    /// This request, caused by `causes` (duplicates dropped, order kept).
+    pub fn with_causation(mut self, causes: Vec<String>) -> Self {
+        let mut seen = std::collections::BTreeSet::new();
+        let causes: Vec<String> = causes.into_iter().filter(|c| !c.is_empty() && seen.insert(c.clone())).collect();
+        if let Value::Map(m) = &mut self.parameters {
+            if causes.is_empty() {
+                m.remove(crate::message::INTENT_CAUSATION_KEY);
+            } else {
+                m.insert(crate::message::INTENT_CAUSATION_KEY.into(), Value::List(causes.iter().map(|c| Value::Str(c.clone())).collect()));
+            }
+        }
+        self
+    }
     pub fn to_value(&self) -> Value {
         let mut m = BTreeMap::new();
         m.insert("request_id".into(), self.request_id.as_str().into());

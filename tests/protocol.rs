@@ -478,3 +478,63 @@ fn lease_manager_scoped_partitions_coexist_with_whole_actor_fence_revocation_and
     assert_eq!(lm.validate_effective("individual:solo", "op:x", "sess:narrative", 1).unwrap_err().code, ErrorCode::NotAuthorised);
 }
 
+#[test]
+fn nx_r01_t3_intent_carries_correlation_and_causation_refs() {
+    // NX-R01.T3 / NEXUS §5, §9, §10: `Intent` carries `correlation_id` and `causation_refs` without breaking existing
+    // 9-field struct initializers, round-trips them as top-level wire fields without polluting `domain_parameters`,
+    // keeps `payload_hash` invariant across tracing-only changes (and across legacy intents), migrates legacy JSON
+    // without those fields, and rejects malformed values with `InvalidSchema`.
+    let base = Intent {
+        operation_id: "op:trace:1".into(),
+        issuer_id: "agency:1".into(),
+        actor_ref: Some("actor:1".into()),
+        action_type: "example:act".into(),
+        schema_version: 1,
+        effective_tick: Some(5),
+        expected_revisions: BTreeMap::from([("world:1".into(), "r10".into())]),
+        execution_epoch: Some(2),
+        parameters: Value::map([("amount", 7.into())]),
+    };
+    assert_eq!(base.correlation_id().unwrap(), None);
+    assert!(base.causation_refs().unwrap().is_empty());
+    let base_hash = base.payload_hash();
+    let base_val = base.to_value();
+    assert!(base_val.get("correlation_id").is_none());
+    assert!(base_val.get("causation_refs").is_none());
+
+    let traced = base
+        .clone()
+        .with_correlation("corr:trace:1")
+        .with_causation(vec!["world:1:world:3".into(), "world:1:world:4".into(), "world:1:world:3".into()]);
+    assert_eq!(traced.correlation_id().unwrap(), Some("corr:trace:1"));
+    assert_eq!(traced.causation_refs().unwrap(), vec!["world:1:world:3".to_string(), "world:1:world:4".to_string()]);
+    assert_eq!(traced.domain_parameters(), Value::map([("amount", 7.into())]));
+    assert_eq!(traced.payload_hash(), base_hash, "tracing metadata does not alter semantic payload_hash on retries");
+
+    // Wire JSON emits top-level `correlation_id` and `causation_refs`, keeping `parameters` purely domain fields.
+    let wire = traced.to_value();
+    let params = wire.get("parameters").unwrap();
+    assert_eq!(params.get("correlation_id"), Some(&Value::from("corr:trace:1")));
+    assert_eq!(params.get("causation_refs"), Some(&Value::List(vec!["world:1:world:3".into(), "world:1:world:4".into()])));
+    assert_eq!(params.get("amount"), Some(&Value::from(7)));
+    assert_eq!(Intent::from_value(&wire).unwrap(), traced);
+
+    // Legacy JSON without correlation_id / causation_refs migrates cleanly.
+    let legacy = Intent::from_value(&base_val).unwrap();
+    assert_eq!(legacy, base);
+
+    // Malformed correlation_id or causation_refs are refused with InvalidSchema.
+    let tamper = |key: &str, v: Value| {
+        let mut w = wire.clone();
+        let Value::Map(m) = &mut w else { unreachable!() };
+        let Value::Map(p) = m.get_mut("parameters").unwrap() else { unreachable!() };
+        p.insert(key.into(), v);
+        w
+    };
+    assert_eq!(Intent::from_value(&tamper("correlation_id", Value::Int(123))).unwrap_err().code, ErrorCode::InvalidSchema);
+    assert_eq!(Intent::from_value(&tamper("correlation_id", Value::from(""))).unwrap_err().code, ErrorCode::InvalidSchema);
+    assert_eq!(Intent::from_value(&tamper("causation_refs", Value::List(vec![Value::Int(7)]))).unwrap_err().code, ErrorCode::InvalidSchema);
+    assert_eq!(Intent::from_value(&tamper("causation_refs", Value::from("not-a-list"))).unwrap_err().code, ErrorCode::InvalidSchema);
+}
+
+

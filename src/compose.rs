@@ -94,6 +94,81 @@ struct StepTrace {
     narrative_inputs: Vec<RecordedNarrativeInput>,
 }
 
+/// A narrative request the composition sent to the world and the world has not answered with a terminal receipt
+/// (NEXUS §12.3; I-12): the request, the operation it became, the tick it was routed at, and the trace that ties its
+/// answer back to it (NX-R01.T3): the request's correlation and causes, and the coordinator-journal event that recorded
+/// its routing. `reconciling` marks one whose submit failed with an unknown outcome (NEXUS §9; I-13): the world is
+/// asked its status before it is failed or sent again.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct OutstandingRequest {
+    pub request_id: String,
+    pub operation_id: String,
+    pub tick: Tick,
+    pub correlation_id: Option<String>,
+    /// The events the request named as its causes, plus those of the tick it was routed in.
+    pub causation_refs: Vec<String>,
+    /// The coordinator-journal event that recorded the routing (`coordinator.request_routed`).
+    pub routed_event_id: Option<String>,
+    /// An operation whose submit failed and whose outcome at the world is unknown (NEXUS §9; I-13).
+    pub reconciling: bool,
+}
+
+impl OutstandingRequest {
+    fn new(request_id: &str, operation_id: &str, tick: Tick, correlation_id: Option<String>, causation_refs: Vec<String>) -> Self {
+        OutstandingRequest { request_id: request_id.into(), operation_id: operation_id.into(), tick, correlation_id, causation_refs, routed_event_id: None, reconciling: false }
+    }
+
+    fn to_value(&self) -> Value {
+        let mut m = BTreeMap::from([
+            ("request_id".to_string(), self.request_id.as_str().into()),
+            ("operation_id".to_string(), self.operation_id.as_str().into()),
+            ("tick".to_string(), self.tick.into()),
+        ]);
+        if let Some(c) = &self.correlation_id {
+            m.insert("correlation_id".into(), c.as_str().into());
+        }
+        if !self.causation_refs.is_empty() {
+            m.insert("causation_refs".into(), Value::List(self.causation_refs.iter().map(|s| s.as_str().into()).collect()));
+        }
+        if let Some(r) = &self.routed_event_id {
+            m.insert("routed_event_id".into(), r.as_str().into());
+        }
+        if self.reconciling {
+            m.insert("reconciling".into(), true.into());
+        }
+        Value::Map(m)
+    }
+
+    /// Reads an entry; a checkpoint written before the trace was kept (none of the four keys) restores with none.
+    fn from_value(v: &Value) -> Result<Self> {
+        let bad = |what: &str| NexusError::new(ErrorCode::InvalidSchema, format!("an outstanding request {what}"));
+        let optional_text = |key: &str| match v.get(key) {
+            None | Some(Value::Null) => Ok(None),
+            Some(Value::Str(s)) if !s.is_empty() => Ok(Some(s.clone())),
+            Some(_) => Err(bad(&format!("{key} is text, or absent"))),
+        };
+        let causation_refs = match v.get("causation_refs") {
+            None | Some(Value::Null) => Vec::new(),
+            Some(Value::List(l)) => l.iter().map(|x| x.as_str().filter(|s| !s.is_empty()).map(str::to_string).ok_or_else(|| bad("causation_refs holds non-empty text"))).collect::<Result<Vec<_>>>()?,
+            Some(_) => return Err(bad("causation_refs is a list of text, or absent")),
+        };
+        let reconciling = match v.get("reconciling") {
+            None | Some(Value::Null) => false,
+            Some(Value::Bool(b)) => *b,
+            Some(_) => return Err(bad("reconciling is true or false, or absent")),
+        };
+        Ok(OutstandingRequest {
+            request_id: req_str(v, "request_id")?,
+            operation_id: req_str(v, "operation_id")?,
+            tick: req_int(v, "tick")?,
+            correlation_id: optional_text("correlation_id")?,
+            causation_refs,
+            routed_event_id: optional_text("routed_event_id")?,
+            reconciling,
+        })
+    }
+}
+
 /// The executors of a replayed hand-over: they give the answer the record holds, and nothing live is asked
 /// (NEXUS §19: "Supply simulated or recorded host results").
 struct RecordedHandoff<'a> {
@@ -267,8 +342,9 @@ pub struct Composition {
     pub ownership: OwnershipMap,
     world_cursor: Cursor,
     tx_counter: u64,
-    /// Narrative requests sent to the world and not yet answered (NEXUS §12.3): (request id, operation id, tick).
-    outstanding_requests: Vec<(String, String, Tick)>,
+    /// Narrative requests sent to the world and not yet answered (NEXUS §12.3), with the trace that ties the answer
+    /// back to the request: its correlation, its causes and the coordinator-journal event that routed it (NX-R01.T3).
+    outstanding_requests: Vec<OutstandingRequest>,
     /// Operation ids submitted at B3 whose receipt was not terminal: the world queued them, and the agency is owed
     /// the final receipt once the world commits it (NEXUS §9, §12.2). Read again at each B4.
     pending_outcomes: Vec<String>,
@@ -341,6 +417,44 @@ pub struct Composition {
     /// or carve-out and that must be revoked at the world (`core:revoke_decision_provider`) before the next tick
     /// commits (I-14). Entries stay here until the world confirms revocation or reports that no active lease remains.
     partition_revocations: BTreeSet<(String, String)>,
+    /// The trace of each operation whose final receipt is still owed (a receipt the world queued at B3, a request
+    /// routed at B6): its correlation and causes, so the delivered receipt can be correlated and caused by them
+    /// (NX-R01.T3). Kept in the checkpoint; an entry leaves when its receipt is delivered.
+    intent_traces: BTreeMap<String, IntentTrace>,
+}
+
+/// The trace an operation carries while its outcome is owed (NX-R01.T3).
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct IntentTrace {
+    correlation: Option<String>,
+    causes: Vec<String>,
+}
+
+impl IntentTrace {
+    fn to_value(&self) -> Value {
+        let mut m = BTreeMap::new();
+        if let Some(c) = &self.correlation {
+            m.insert("correlation_id".into(), c.as_str().into());
+        }
+        if !self.causes.is_empty() {
+            m.insert("causation_refs".into(), Value::List(self.causes.iter().map(|s| s.as_str().into()).collect()));
+        }
+        Value::Map(m)
+    }
+
+    fn from_value(v: &Value) -> Result<Self> {
+        let correlation = match v.get("correlation_id") {
+            None | Some(Value::Null) => None,
+            Some(Value::Str(s)) if !s.is_empty() => Some(s.clone()),
+            Some(_) => return Err(NexusError::new(ErrorCode::InvalidSchema, "an intent trace's correlation_id is text, or absent")),
+        };
+        let causes = match v.get("causation_refs") {
+            None | Some(Value::Null) => Vec::new(),
+            Some(Value::List(l)) => l.iter().map(|x| x.as_str().filter(|s| !s.is_empty()).map(str::to_string).ok_or_else(|| NexusError::new(ErrorCode::InvalidSchema, "an intent trace's causation_refs holds non-empty text"))).collect::<Result<Vec<_>>>()?,
+            Some(_) => return Err(NexusError::new(ErrorCode::InvalidSchema, "an intent trace's causation_refs is a list of text, or absent")),
+        };
+        Ok(IntentTrace { correlation, causes })
+    }
 }
 
 impl Composition {
@@ -430,6 +544,7 @@ impl Composition {
             entities: BTreeMap::new(),
             execution_partitions: BTreeMap::new(),
             partition_revocations: BTreeSet::new(),
+            intent_traces: BTreeMap::new(),
         })
     }
 
@@ -457,10 +572,10 @@ impl Composition {
 
     /// Spends the wake owed to `part` (NX-02.T2): the evaluation it asked for happened at `tick`. Journaled
     /// `coordinator.part_woken` with its reasons.
-    fn spend_wake(&mut self, part: ScheduledPart, reasons: &[String], tick: Tick, tx_id: &str) {
+    fn spend_wake(&mut self, part: ScheduledPart, reasons: &[String], tick: Tick, tx_id: &str, cause_event_ids: Vec<String>) {
         self.pending_wakes.remove(&part);
         let said = Value::map([("part", part.as_str().into()), ("reasons", Value::List(reasons.iter().map(|r| r.as_str().into()).collect()))]);
-        self.journal(tick, event::PART_WOKEN, tx_id, Vec::new(), said);
+        self.journal(tick, event::PART_WOKEN, tx_id, cause_event_ids, said);
     }
 
     /// Keeps at most the last `events` events in each of the composition's own journals from now on (NEXUS §20:
@@ -517,19 +632,70 @@ impl Composition {
     }
 
     /// Records a final receipt delivered to the agency. Its causes are the events the owner's receipt names.
-    fn journal_receipt(&mut self, tick: Tick, r: &Receipt) {
+    fn journal_receipt(&mut self, tick: Tick, r: &Receipt, intent: Option<&Intent>) {
+        let trace = intent.map(|i| IntentTrace { correlation: i.correlation_id().ok().flatten().map(str::to_string), causes: i.causation_refs().unwrap_or_default() });
+        self.journal_receipt_traced(tick, r, trace.as_ref());
+    }
+
+    /// Records a final receipt delivered to the agency, correlated with the operation or the correlation its intent
+    /// carried, and caused by the world's committed events and by whatever caused the intent (NX-R01.T3).
+    fn journal_receipt_traced(&mut self, tick: Tick, r: &Receipt, trace: Option<&IntentTrace>) {
         let mut said = BTreeMap::from([("operation_id".to_string(), Value::from(r.operation_id.as_str())), ("status".to_string(), r.status.as_str().into())]);
         if let Some(code) = r.code {
             said.insert("code".into(), code.as_str().into());
         }
-        self.journal(tick, event::RECEIPT_DELIVERED, &r.operation_id, r.event_refs.clone(), Value::Map(said));
+        let correlation = trace.and_then(|t| t.correlation.clone()).unwrap_or_else(|| r.operation_id.clone());
+        let mut causes = r.event_refs.clone();
+        if let Some(t) = trace {
+            for c in &t.causes {
+                if !causes.contains(c) {
+                    causes.push(c.clone());
+                }
+            }
+        }
+        self.journal(tick, event::RECEIPT_DELIVERED, &correlation, causes, Value::Map(said));
     }
 
-    /// Adds a routed entry to the tick's report and records it in the coordinator's journal, as it happens.
-    fn route(&mut self, tick: Tick, routed: &mut Vec<Value>, entry: Value) {
-        let correlation = entry.get("operation_id").and_then(Value::as_str).unwrap_or_default().to_string();
-        self.journal(tick, event::REQUEST_ROUTED, &correlation, Vec::new(), entry.clone());
+    /// Adds a routed entry to the tick's report and records it in the coordinator's journal, as it happens: under
+    /// the request's correlation (NX-R01.T3; NEXUS §20), caused by the request's causes, and returns the journal
+    /// event's id, which the outstanding request keeps so its answer can cite it.
+    fn route(&mut self, tick: Tick, routed: &mut Vec<Value>, entry: Value, correlation: Option<&str>, cause_event_ids: &[String]) -> Option<String> {
+        let correlation = correlation.map(str::to_string).or_else(|| entry.get("operation_id").and_then(Value::as_str).map(str::to_string)).unwrap_or_default();
+        let committed = self.coordinator_journal.append(Event {
+            event_id: String::new(),
+            source: String::new(),
+            sequence: 0,
+            tick,
+            event_type: event::REQUEST_ROUTED.into(),
+            actor_id: None,
+            subject_ids: Vec::new(),
+            payload: entry.clone(),
+            cause_event_ids: cause_event_ids.to_vec(),
+            correlation_id: Some(correlation),
+            visibility: INSPECTION.into(),
+            schema_version: 1,
+        });
         routed.push(entry);
+        Some(committed.event_id)
+    }
+
+    /// Whether an error says nothing about whether the receiver took the operation (NEXUS §9; I-13): a provider that
+    /// could not be reached or did not answer in time. A refusal that names the operation (`Rejected`,
+    /// `DuplicateConflict`, a schema or precondition error, `Unsupported`) is final.
+    fn is_unknown_outcome(e: &NexusError) -> bool {
+        matches!(e.code, ErrorCode::ProviderUnavailable | ErrorCode::WorkLimitReached | ErrorCode::Internal)
+    }
+
+    /// Asks the world what became of `operation_id` after a submit whose outcome is unknown (NEXUS §9: "Before
+    /// retrying an operation with an unknown result, query its status"; I-13). `Ok(Some(receipt))` when the world
+    /// knows the operation (taken, queued, resolved or refused: it is outstanding, and its answer returns at a B4);
+    /// `Err(e)` when the world cannot say (`UnknownReference`: it never took it; anything else: status unavailable
+    /// too, and the operation stays in reconciliation).
+    fn reconcile_unknown_outcome<W: Provider + ?Sized>(world: &mut W, operation_id: &str) -> Result<Option<Receipt>> {
+        match world.status(operation_id) {
+            Ok(r) => Ok(Some(r)),
+            Err(e) => Err(e),
+        }
     }
 
     /// Records in the presentation journal something the audience was shown (NEXUS §10, §14). Only the part that
@@ -1410,7 +1576,10 @@ impl Composition {
                     ("revoked_epoch", (req.revoked_epoch as i64).into()),
                     ("granted_epoch", (req.granted_epoch as i64).into()),
                 ]);
-                self.journal(self.coordinator.tick(), event::AUTHORITY_TRANSFERRED, &req.operation_id, Vec::new(), said);
+                // The hand-over happens at a barrier between ticks: it is caused by the commit record of the tick
+                // before it (NX-R01.T3; NEXUS §13: "Transfer authority at a barrier").
+                let commit_id = self.last_tick_committed_id();
+                self.journal(self.coordinator.tick(), event::AUTHORITY_TRANSFERRED, &req.operation_id, commit_id.into_iter().collect(), said);
                 if learnt {
                     self.agency_executors.insert(req.from_executor.clone());
                 }
@@ -1503,12 +1672,7 @@ impl Composition {
             (
                 "outstanding_requests",
                 Value::List(
-                    self.outstanding_requests
-                        .iter()
-                        .map(|(request_id, operation_id, tick)| {
-                            Value::map([("request_id", request_id.as_str().into()), ("operation_id", operation_id.as_str().into()), ("tick", (*tick).into())])
-                        })
-                        .collect(),
+                    self.outstanding_requests.iter().map(OutstandingRequest::to_value).collect(),
                 ),
             ),
             ("pending_outcomes", Value::List(self.pending_outcomes.iter().map(|op| op.as_str().into()).collect())),
@@ -1542,6 +1706,7 @@ impl Composition {
                 ),
             ),
             ("partition_revocations", self.partition_revocations_value()),
+            ("intent_traces", Value::Map(self.intent_traces.iter().map(|(op, t)| (op.clone(), t.to_value())).collect())),
         ]);
         ComponentCheckpoint {
             instance_id: self.coordinator.session_id.clone(),
@@ -1601,7 +1766,7 @@ impl Composition {
         let tx_counter = count("tx_counter")?;
         let mut outstanding_requests = Vec::new();
         for o in req(p, "outstanding_requests")?.as_list().ok_or_else(|| NexusError::new(ErrorCode::InvalidSchema, "outstanding_requests must be a list"))? {
-            outstanding_requests.push((req_str(o, "request_id")?, req_str(o, "operation_id")?, req_int(o, "tick")?));
+            outstanding_requests.push(OutstandingRequest::from_value(o)?);
         }
         let pending_outcomes = str_list(p, "pending_outcomes")?;
         // The receipts the composition made itself and owes (NX-03.T4). A checkpoint written before they were kept has
@@ -1672,6 +1837,18 @@ impl Composition {
             None | Some(Value::Null) => BTreeSet::new(),
             Some(v) => Self::partition_revocations_from(v)?,
         };
+        // The traces of the operations whose receipts are owed (NX-R01.T3). A checkpoint written before they were kept
+        // has none: the receipts are then correlated by their operation id, as before.
+        let mut intent_traces = BTreeMap::new();
+        match p.get("intent_traces") {
+            None | Some(Value::Null) => {}
+            Some(Value::Map(m)) => {
+                for (op, t) in m {
+                    intent_traces.insert(op.clone(), IntentTrace::from_value(t)?);
+                }
+            }
+            Some(_) => return Err(NexusError::new(ErrorCode::InvalidSchema, "intent_traces must be an object")),
+        }
         match p.get("execution_partitions") {
             None | Some(Value::Null) => {}
             Some(Value::List(list)) => {
@@ -1751,6 +1928,7 @@ impl Composition {
         self.coordinator = coordinator;
         self.execution_partitions = execution_partitions;
         self.partition_revocations = partition_revocations;
+        self.intent_traces = intent_traces;
         self.prune_released_partitions();
         Ok(())
     }
@@ -1787,6 +1965,14 @@ impl Composition {
                 Value::map([("operation_id", r.operation_id.as_str().into()), ("status", r.status.as_str().into()), ("cancel", cancel)])
             })
             .collect()
+    }
+
+    /// The id of the last `coordinator.tick_committed` record in the journal, where there is one: what a record
+    /// written between ticks (a hand-over, NEXUS §13) cites as its cause.
+    fn last_tick_committed_id(&self) -> Option<String> {
+        let head = self.coordinator_journal.frontier().cursor;
+        let page = self.coordinator_journal.read(0, Some(head), &EventFilter::of_type(event::TICK_COMMITTED), &Observer::unrestricted("coordinator"), usize::MAX).ok()?;
+        page.events.last().map(|e| e.event_id.clone())
     }
 
     /// Whether a narrative epoch's result reports a gap in the world's event stream: its `history_gap` flag, or
@@ -3041,6 +3227,9 @@ impl Composition {
             submitted_receipts.push(receipt);
         }
         let advanced = if observed { world.get_frontier(journal::WORLD) } else { world.advance_to(world_target, budget) };
+        // The id the tick's commit record will take in the coordinator's journal (sequences are assigned in order):
+        // the wake spent by this tick's evaluation cites it (NX-R01.T3).
+        let tick_committed_id = format!("{}:{}:{}", self.coordinator.session_id, journal::COORDINATOR, self.coordinator_journal.frontier().cursor + 1);
         let world_frontier = match advanced {
             Ok(f) if f.tick < world_target => {
                 // The world stopped short of the authorized tick (its budget): the tick did not happen, and the frontier it
@@ -3088,23 +3277,40 @@ impl Composition {
                     ("frontier_cursor", (f.cursor as i64).into()),
                     ("frontier_tick", f.tick.into()),
                 ]);
-                self.journal(target_tick, event::TICK_COMMITTED, &tx_id, Vec::new(), said);
+                // The tick's record is caused by what caused the intents it submitted (NX-R01.T3; NEXUS §10): a tick
+                // stands for the decisions it committed.
+                let mut tick_causes: Vec<String> = Vec::new();
+                for i in &collected {
+                    for c in i.causation_refs().unwrap_or_default() {
+                        if !tick_causes.contains(&c) {
+                            tick_causes.push(c);
+                        }
+                    }
+                }
+                self.journal(target_tick, event::TICK_COMMITTED, &tx_id, tick_causes.clone(), said);
                 trace.world_frontier = Some(f.clone());
                 // A wake is spent by the evaluation it asked for (NX-02.T2): the agency's, its decisions at B2, which
-                // this commit stands for; the narrative's is spent at B5, by an epoch that succeeds.
+                // this commit stands for; the narrative's is spent at B5, by an epoch that succeeds. Each cites the
+                // commit it was spent at.
                 if let Some(reasons) = &agency_wake {
-                    self.spend_wake(ScheduledPart::Agency, reasons, target_tick, &tx_id);
+                    let mut causes = vec![tick_committed_id.clone()];
+                    causes.extend(tick_causes.iter().cloned().filter(|c| c != &tick_committed_id));
+                    self.spend_wake(ScheduledPart::Agency, reasons, target_tick, &tx_id, causes);
                 }
                 // A receipt that is not terminal is progress, not the outcome (NEXUS §9): a world that resolves
                 // intents inside its tick answers `queued`, and the final receipt is read at the next B4.
                 // A receipt the composition made itself is kept with it: the world cannot answer its status (NX-03.T4).
-                let owe = |pending: &mut Vec<String>, owed: &mut BTreeMap<String, Receipt>, receipts: &[Receipt]| {
+                let owe = |pending: &mut Vec<String>, owed: &mut BTreeMap<String, Receipt>, traces: &mut BTreeMap<String, IntentTrace>, receipts: &[Receipt], intents: &[Intent]| {
                     for r in receipts {
                         if !pending.iter().any(|p| p == &r.operation_id) {
                             pending.push(r.operation_id.clone());
                         }
                         if made_here.contains(&r.operation_id) {
                             owed.insert(r.operation_id.clone(), r.clone());
+                        }
+                        // The trace stays with the operation until its final receipt is delivered (NX-R01.T3).
+                        if let Some(i) = intents.iter().find(|i| i.operation_id == r.operation_id) {
+                            traces.insert(r.operation_id.clone(), IntentTrace { correlation: i.correlation_id().ok().flatten().map(str::to_string), causes: i.causation_refs().unwrap_or_default() });
                         }
                     }
                 };
@@ -3113,24 +3319,36 @@ impl Composition {
                     // next step, and every receipt of this tick is owed to the agency, applied once after the commit.
                     if let Err(e) = ag.commit_decisions(&tx_id) {
                         self.owed_commits.push(tx_id.clone());
-                        owe(&mut self.pending_outcomes, &mut self.owed_receipts, &submitted_receipts);
+                        owe(&mut self.pending_outcomes, &mut self.owed_receipts, &mut self.intent_traces, &submitted_receipts, &collected);
                         return Err(e);
                     }
                     for (i, r) in submitted_receipts.iter().enumerate() {
                         if let Err(e) = ag.apply_outcome(r) {
                             // The receipts not yet applied, this one included, are owed (NEXUS 20).
-                            owe(&mut self.pending_outcomes, &mut self.owed_receipts, &submitted_receipts[i..]);
+                            owe(&mut self.pending_outcomes, &mut self.owed_receipts, &mut self.intent_traces, &submitted_receipts[i..], &collected);
                             return Err(e);
                         }
                         // A receipt that is already terminal is the intent's final one, delivered here.
                         if r.status.is_terminal() {
-                            self.journal_receipt(target_tick, r);
-                        } else if !self.pending_outcomes.iter().any(|p| p == &r.operation_id) {
-                            self.pending_outcomes.push(r.operation_id.clone());
+                            self.journal_receipt(target_tick, r, collected.iter().find(|i| i.operation_id == r.operation_id));
+                        } else {
+                            if !self.pending_outcomes.iter().any(|p| p == &r.operation_id) {
+                                self.pending_outcomes.push(r.operation_id.clone());
+                            }
+                            if let Some(i) = collected.iter().find(|i| i.operation_id == r.operation_id) {
+                                self.intent_traces.insert(r.operation_id.clone(), IntentTrace { correlation: i.correlation_id().ok().flatten().map(str::to_string), causes: i.causation_refs().unwrap_or_default() });
+                            }
                         }
                     }
                 } else {
-                    self.pending_outcomes.extend(submitted_receipts.iter().filter(|r| !r.status.is_terminal()).map(|r| r.operation_id.clone()));
+                    for r in submitted_receipts.iter().filter(|r| !r.status.is_terminal()) {
+                        if !self.pending_outcomes.iter().any(|p| p == &r.operation_id) {
+                            self.pending_outcomes.push(r.operation_id.clone());
+                        }
+                        if let Some(i) = collected.iter().find(|i| i.operation_id == r.operation_id) {
+                            self.intent_traces.insert(r.operation_id.clone(), IntentTrace { correlation: i.correlation_id().ok().flatten().map(str::to_string), causes: i.causation_refs().unwrap_or_default() });
+                        }
+                    }
                 }
                 f
             }
@@ -3222,19 +3440,24 @@ impl Composition {
             let pending = std::mem::take(&mut self.pending_outcomes);
             let mut outcome: Result<()> = Ok(());
             for op in &pending {
-                // A receipt the composition made itself is delivered as it was made; the world's is read from it.
+                // A receipt the composition made itself is delivered as it was made; the world's is read from it. A
+                // status the world cannot answer now is not a loss: the operation stays owed and is asked again at the
+                // next B4 (INT-03.T3; NEXUS §9: the operation is reconciled, never issued again).
                 let r = match self.owed_receipts.get(op) {
                     Some(own) => own.clone(),
                     None => match world.status(op) {
                         Ok(r) if r.status.is_terminal() => r,
-                        _ => continue,
+                        Ok(_) => continue,
+                        Err(_) => continue,
                     },
                 };
                 match ag.apply_outcome(&r) {
                     Ok(()) => {
                         self.owed_receipts.remove(op);
                         self.coordinator.complete_in_flight(&r.operation_id);
-                        self.journal_receipt(target_tick, &r);
+                        let trace = self.intent_traces.get(&r.operation_id).cloned();
+                        self.journal_receipt_traced(target_tick, &r, trace.as_ref());
+                        self.intent_traces.remove(&r.operation_id);
                         final_receipts.push(r);
                     }
                     Err(e) => {
@@ -3256,33 +3479,69 @@ impl Composition {
             let mut still_open = Vec::new();
             let mut outstanding = std::mem::take(&mut self.outstanding_requests).into_iter();
             let mut outcome: Result<()> = Ok(());
-            while let Some((request_id, operation_id, tick)) = outstanding.next() {
+            while let Some(o) = outstanding.next() {
+                let OutstandingRequest { request_id, operation_id, tick, correlation_id, causation_refs, routed_event_id, reconciling } = o;
                 match world.status(&operation_id) {
                     Ok(r) if r.status.is_terminal() => {
                         let status = if r.status == Status::Completed { "completed" } else { "failed" };
-                        let payload = Value::map([
+                        let mut payload = Value::map([
                             ("request_id", request_id.as_str().into()),
                             ("status", status.into()),
                             ("result", Value::map([("code", r.code.map(|c| c.as_str().into()).unwrap_or(Value::Null)), ("message", r.message.as_str().into())])),
                         ]);
+                        // The result carries the request's correlation and is caused by the committed events that
+                        // answered it and by the routing record (NX-R01.T3; NEXUS §10, §12.3).
+                        let mut causes = r.event_refs.clone();
+                        if let Some(routed) = &routed_event_id {
+                            if !causes.contains(routed) {
+                                causes.insert(0, routed.clone());
+                            }
+                        }
+                        if let Value::Map(m) = &mut payload {
+                            if let Some(c) = &correlation_id {
+                                m.insert("correlation_id".into(), c.as_str().into());
+                            }
+                            if !causes.is_empty() {
+                                m.insert("cause_event_ids".into(), Value::List(causes.iter().map(|s| s.as_str().into()).collect()));
+                            }
+                        }
                         let input_op_id = format!("{operation_id}:result");
                         match nar.submit_narrative_input(&input_op_id, INPUT_RECORD_TASK_RESULT, payload.clone()) {
                             Ok(_) => {
                                 narrative_inputs.push(RecordedNarrativeInput { operation_id: input_op_id, input_type: INPUT_RECORD_TASK_RESULT.into(), payload });
                                 self.coordinator.complete_in_flight(&operation_id);
+                                self.intent_traces.remove(&operation_id);
                                 let answered = Value::map([("request_id", request_id.as_str().into()), ("operation_id", operation_id.as_str().into()), ("status", r.status.as_str().into())]);
-                                self.journal(target_tick, event::REQUEST_ANSWERED, &operation_id, r.event_refs.clone(), answered.clone());
+                                self.journal(target_tick, event::REQUEST_ANSWERED, correlation_id.as_deref().unwrap_or(&operation_id), causes, answered.clone());
                                 delivered.push(answered);
                             }
                             Err(e) => {
-                                still_open.push((request_id, operation_id, tick));
+                                still_open.push(OutstandingRequest { request_id, operation_id, tick, correlation_id, causation_refs, routed_event_id, reconciling });
                                 still_open.extend(outstanding);
                                 outcome = Err(e);
                                 break;
                             }
                         }
                     }
-                    _ => still_open.push((request_id, operation_id, tick)),
+                    // The world took it and it is not finished: it stays outstanding, and is no longer reconciling.
+                    Ok(_) => still_open.push(OutstandingRequest { reconciling: false, ..OutstandingRequest { request_id, operation_id, tick, correlation_id, causation_refs, routed_event_id, reconciling } }),
+                    // A request whose submit's outcome was unknown, and which the world now says it never took: the
+                    // request is over, and the narrative is told so (NEXUS §9; I-13).
+                    Err(e) if e.code == ErrorCode::UnknownReference && reconciling => {
+                        self.coordinator.complete_in_flight(&operation_id);
+                        let payload = Value::map([
+                            ("request_id", request_id.as_str().into()),
+                            ("status", "failed".into()),
+                            ("result", Value::map([("code", ErrorCode::ProviderUnavailable.as_str().into()), ("message", "the world did not take the request: its submit failed and the world has no record of it".into())])),
+                        ]);
+                        nar.submit_narrative_input(&format!("{operation_id}:result"), INPUT_RECORD_TASK_RESULT, payload.clone())?;
+                        narrative_inputs.push(RecordedNarrativeInput { operation_id: format!("{operation_id}:result"), input_type: INPUT_RECORD_TASK_RESULT.into(), payload });
+                        let entry = Value::map([("request_id", request_id.as_str().into()), ("operation_id", operation_id.as_str().into()), ("outcome", ErrorCode::ProviderUnavailable.as_str().into()), ("status", "failed".into())]);
+                        self.route(target_tick, &mut delivered, entry, correlation_id.as_deref(), &causation_refs);
+                    }
+                    // The status of one operation cannot be had now: that request stays outstanding (and reconciling, if
+                    // it was) and the others are still asked (INT-03.T3; NEXUS §20: continue independent scopes).
+                    Err(_) => still_open.push(OutstandingRequest { request_id, operation_id, tick, correlation_id, causation_refs, routed_event_id, reconciling }),
                 }
             }
             self.outstanding_requests = still_open;
@@ -3299,7 +3558,15 @@ impl Composition {
                     // The narrative was evaluated: its wake is spent here, and only here (NX-02.T2). An epoch that fails,
                     // or a tick that fails before B5, leaves it owed.
                     if let Some(reasons) = &narrative_wake {
-                        self.spend_wake(ScheduledPart::Narrative, reasons, target_tick, &tx_id);
+                        // The narrative's wake cites the commit of the tick it was spent in and the world events that tick
+                        // delivered, the inputs of the epoch it asked for.
+                        let mut causes: Vec<String> = vec![tick_committed_id.clone()];
+                        for e in &world_events {
+                            if !causes.contains(&e.event_id) {
+                                causes.push(e.event_id.clone());
+                            }
+                        }
+                        self.spend_wake(ScheduledPart::Narrative, reasons, target_tick, &tx_id, causes);
                     }
                     Some(epoch)
                 }
@@ -3375,16 +3642,33 @@ impl Composition {
                         ("status", "failed".into()),
                         ("message", e.message.as_str().into()),
                     ]);
-                    self.route(target_tick, &mut routed, entry);
+                    let request_correlation = entry.get("request_id").and_then(Value::as_str).map(str::to_string);
+                    self.route(target_tick, &mut routed, entry, request_correlation.as_deref(), &[]);
                     continue;
                 }
             };
             let request_id = r.request_id.clone();
+            // The request's trace (NX-R01.T3; NEXUS §10, §14, §20): its correlation, and as causes the events it named
+            // plus those of the tick it is routed in (the world events this step delivered at B4).
+            let request_correlation = r.correlation_id.clone();
+            // The routing record is caused by the commit of the tick it is routed in, the world events that tick
+            // delivered, and what the request itself named.
+            let mut request_causes = vec![tick_committed_id.clone()];
+            for e in &world_events {
+                if !request_causes.contains(&e.event_id) {
+                    request_causes.push(e.event_id.clone());
+                }
+            }
+            for c in &r.causation_refs {
+                if !request_causes.contains(c) {
+                    request_causes.push(c.clone());
+                }
+            }
             // A request already sent and outstanding at the world is not sent again (I-12: "Duplicate messages cannot
             // duplicate effects"). A narrative lists a request until it is told how it ended (NEXUS 12.3), so one the
             // world has not finished is still listed at the narrative's next runs; its result is delivered at the B4
             // after the world commits it.
-            if self.outstanding_requests.iter().any(|(id, _, _)| id == &request_id) {
+            if self.outstanding_requests.iter().any(|o| o.request_id == request_id) {
                 continue;
             }
             let operation_id = format!("{}:request:{}", self.coordinator.session_id, request_id);
@@ -3402,14 +3686,14 @@ impl Composition {
             };
             if let Some(e) = unroutable {
                 let entry = Self::fail_request(narrative.as_deref_mut(), narrative_inputs, &request_id, &operation_id, &e)?;
-                self.route(target_tick, &mut routed, entry);
+                self.route(target_tick, &mut routed, entry, request_correlation.as_deref(), &request_causes);
                 continue;
             }
             // NEXUS §11: reject lossy tick_unit mappings for deadlines that require exact time. The request alone is
             // refused, with a defined outcome (`INVALID_SCHEMA`, failed) told to the narrative; the tick goes on.
             if let Some(Err(e)) = r.deadline_tick.map(|deadline| Self::map_deadline(deadline, self.world_tick_unit)) {
                 let entry = Self::fail_request(narrative.as_deref_mut(), narrative_inputs, &request_id, &operation_id, &e)?;
-                self.route(target_tick, &mut routed, entry);
+                self.route(target_tick, &mut routed, entry, request_correlation.as_deref(), &request_causes);
                 continue;
             }
             let graph_id = r.graph_id.clone().unwrap_or_default();
@@ -3432,7 +3716,7 @@ impl Composition {
                 // and must not be asked (no decision point call, no journal write, no non-controller Defer/Refuse).
                 if let Some(e) = actor.as_deref().and_then(|a| self.decision_unauthorised(a)) {
                     let entry = Self::fail_request(narrative.as_deref_mut(), narrative_inputs, &request_id, &operation_id, &e)?;
-                    self.route(target_tick, &mut routed, entry);
+                    self.route(target_tick, &mut routed, entry, request_correlation.as_deref(), &request_causes);
                     continue;
                 }
                 let req = NarrativeRequest {
@@ -3446,7 +3730,8 @@ impl Composition {
                     parameters: r.parameters.clone(),
                     expiry_tick: r.deadline_tick,
                     correlation_id: r.correlation_id.clone().unwrap_or_default(),
-                };
+                }
+                .with_causation(request_causes.clone());
                 let agency_present = agency.is_some();
                 let decision = match agency.as_deref_mut().filter(|_| agency_active) {
                     Some(ag) => ag.narrative_request(&req)?,
@@ -3476,7 +3761,7 @@ impl Composition {
                     if let (Some(st), Value::Map(m)) = (status, &mut entry) {
                         m.insert("status".into(), st.into());
                     }
-                    self.route(target_tick, &mut routed, entry);
+                    self.route(target_tick, &mut routed, entry, request_correlation.as_deref(), &request_causes);
                     continue;
                 }
                 // NEXUS §7, §14, AUTH-005, AUTH-006: an accepted motivation request acts on behalf of the actor's
@@ -3485,7 +3770,7 @@ impl Composition {
                 // of this operation, or another executor holds `family::DECISIONS` without an agency carve-out).
                 if let Some(e) = actor.as_deref().and_then(|a| self.execution_unauthorised(a, &r.action_type)) {
                     let entry = Self::fail_request(narrative.as_deref_mut(), narrative_inputs, &request_id, &operation_id, &e)?;
-                    self.route(target_tick, &mut routed, entry);
+                    self.route(target_tick, &mut routed, entry, request_correlation.as_deref(), &request_causes);
                     continue;
                 }
                 // Accepted by the actor's decision authority (NEXUS §9, §14; ED-A020; OM-04.T2): obtain the accepting
@@ -3538,6 +3823,11 @@ impl Composition {
                 expected_revisions: BTreeMap::new(),
                 execution_epoch,
                 parameters: r.parameters.clone(),
+            }
+            .with_causation(request_causes.clone());
+            let intent = match request_correlation.as_deref() {
+                Some(c) => intent.with_correlation(c),
+                None => intent,
             };
             let routed_entry = |outcome: &str| {
                 Value::map([
@@ -3556,7 +3846,7 @@ impl Composition {
                         ("outcome", "deferred".into()),
                         ("reason", e.code.as_str().into()),
                     ]);
-                    self.route(target_tick, &mut routed, entry);
+                    self.route(target_tick, &mut routed, entry, request_correlation.as_deref(), &request_causes);
                     Ok(None)
                 }
                 Ok(()) => world.submit(&intent).map(Some),
@@ -3568,31 +3858,62 @@ impl Composition {
                     if rec.status.is_terminal() {
                         self.coordinator.complete_in_flight(&operation_id);
                     }
-                    self.outstanding_requests.push((request_id.clone(), operation_id.clone(), target_tick));
                     let entry = routed_entry(rec.status.as_str());
-                    self.route(target_tick, &mut routed, entry);
+                    let routed_event_id = self.route(target_tick, &mut routed, entry, request_correlation.as_deref(), &request_causes);
+                    self.outstanding_requests.push(OutstandingRequest { routed_event_id, ..OutstandingRequest::new(&request_id, &operation_id, target_tick, request_correlation.clone(), request_causes.clone()) });
                 }
                 Err(e) => {
-                    self.coordinator.complete_in_flight(&operation_id);
-                    // The world did not take the request (one that refuses it answers `Rejected`, whose result returns at a
-                    // B4). The request is over: the narrative is told now, as it is told a refusal (NEXUS §12.3), and
-                    // nothing is left outstanding for a status the world will never have.
-                    let payload = Value::map([
-                        ("request_id", request_id.as_str().into()),
-                        ("status", "failed".into()),
-                        ("result", Value::map([("code", e.code.as_str().into()), ("message", e.message.as_str().into())])),
-                    ]);
-                    if let Some(nar) = narrative.as_deref_mut() {
-                        let input_op_id = format!("{operation_id}:result");
-                        nar.submit_narrative_input(&input_op_id, INPUT_RECORD_TASK_RESULT, payload.clone())?;
-                        narrative_inputs.push(RecordedNarrativeInput { operation_id: input_op_id, input_type: INPUT_RECORD_TASK_RESULT.into(), payload });
+                    // The world did not answer, or answered with an error that says nothing about whether it took the
+                    // operation (a timeout, `PROVIDER_UNAVAILABLE`: NEXUS §9 "Before retrying an operation with an
+                    // unknown result, query its status. If the receiver cannot establish status or deduplicate, retain the
+                    // operation in reconciliation. Do not issue another irreversible operation."; I-13). A refusal that
+                    // names the operation as not taken (`Rejected`, `DuplicateConflict`, a validation error) is final.
+                    match Self::reconcile_unknown_outcome(world, &operation_id) {
+                        // The world took it: it is outstanding like any other, and its result returns at a B4.
+                        Ok(Some(rec)) => {
+                            let entry = routed_entry(rec.status.as_str());
+                            let routed_event_id = self.route(target_tick, &mut routed, entry, request_correlation.as_deref(), &request_causes);
+                            self.outstanding_requests.push(OutstandingRequest { routed_event_id, ..OutstandingRequest::new(&request_id, &operation_id, target_tick, request_correlation.clone(), request_causes.clone()) });
+                        }
+                        // The world cannot say (its status is unavailable too): the operation is kept in reconciliation, not
+                        // failed and not sent again (I-13). The narrative is told it is being reconciled; its entry says so.
+                        Err(status_err) if Self::is_unknown_outcome(&e) && Self::is_unknown_outcome(&status_err) => {
+                            let entry = Value::map([
+                                ("request_id", request_id.as_str().into()),
+                                ("operation_id", operation_id.as_str().into()),
+                                ("outcome", "reconciling".into()),
+                                ("reason", e.code.as_str().into()),
+                            ]);
+                            let routed_event_id = self.route(target_tick, &mut routed, entry, request_correlation.as_deref(), &request_causes);
+                            self.outstanding_requests.push(OutstandingRequest {
+                                reconciling: true,
+                                routed_event_id,
+                                ..OutstandingRequest::new(&request_id, &operation_id, target_tick, request_correlation.clone(), request_causes.clone())
+                            });
+                        }
+                        // The world did not take it (it says so), or it says so through a status it can answer: the request
+                        // is over, the narrative is told now, as it is told a refusal (NEXUS §12.3), and nothing is left
+                        // outstanding for a status the world will never have.
+                        _ => {
+                            self.coordinator.complete_in_flight(&operation_id);
+                            let payload = Value::map([
+                                ("request_id", request_id.as_str().into()),
+                                ("status", "failed".into()),
+                                ("result", Value::map([("code", e.code.as_str().into()), ("message", e.message.as_str().into())])),
+                            ]);
+                            if let Some(nar) = narrative.as_deref_mut() {
+                                let input_op_id = format!("{operation_id}:result");
+                                nar.submit_narrative_input(&input_op_id, INPUT_RECORD_TASK_RESULT, payload.clone())?;
+                                narrative_inputs.push(RecordedNarrativeInput { operation_id: input_op_id, input_type: INPUT_RECORD_TASK_RESULT.into(), payload });
+                            }
+                            // The entry says the request is over, as a delivered result's does (`status`).
+                            let mut entry = routed_entry(e.code.as_str());
+                            if let Value::Map(m) = &mut entry {
+                                m.insert("status".into(), "failed".into());
+                            }
+                            self.route(target_tick, &mut routed, entry, request_correlation.as_deref(), &request_causes);
+                        }
                     }
-                    // The entry says the request is over, as a delivered result's does (`status`).
-                    let mut entry = routed_entry(e.code.as_str());
-                    if let Value::Map(m) = &mut entry {
-                        m.insert("status".into(), "failed".into());
-                    }
-                    self.route(target_tick, &mut routed, entry);
                 }
             }
         }
