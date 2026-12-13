@@ -19,7 +19,7 @@ use crate::ownership::{family, Authority, OwnershipMap, Slots};
 use crate::provider::{cap, journal, ClockMode, EventFilter, EventPage, Journal, Observer, ProjectionPage, Provider, ServiceDescriptor, INSPECTION};
 use crate::value::Value;
 use crate::vocabulary::{Symbol, SymbolKind, Vocabulary};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 /// The reason the composition gives when it asks the world to cancel an intent it submitted this tick: the tick
 /// did not commit, and the operation is withdrawn (NEXUS §8 `action.cancel`; [`WITHDRAW_REASON`]).
@@ -421,6 +421,12 @@ pub struct Composition {
     /// routed at B6): its correlation and causes, so the delivered receipt can be correlated and caused by them
     /// (NX-R01.T3). Kept in the checkpoint; an entry leaves when its receipt is delivered.
     intent_traces: BTreeMap<String, IntentTrace>,
+    /// The agency's intents the composition holds back at B3 because the queues are at `max_queue_depth` (NEXUS §20:
+    /// "Apply backpressure before hard limits. Preserve mandatory receipts and committed outcomes"; §11: "Bound
+    /// immediate reaction queues; retain continuation state when the budget is exhausted"; I-20; INT-03.T5): not
+    /// submitted and not refused, in the order collected, each submitted at the first later B3 with room. Kept in the
+    /// checkpoint, so a restored composition holds and drains the same queue.
+    deferred_intents: VecDeque<Intent>,
 }
 
 /// The trace an operation carries while its outcome is owed (NX-R01.T3).
@@ -545,6 +551,7 @@ impl Composition {
             execution_partitions: BTreeMap::new(),
             partition_revocations: BTreeSet::new(),
             intent_traces: BTreeMap::new(),
+            deferred_intents: VecDeque::new(),
         })
     }
 
@@ -1520,6 +1527,21 @@ impl Composition {
         self.decision_unauthorised(named).or_else(|| self.execution_unauthorised(named, &intent.action_type))
     }
 
+    /// How full the composition's queues are (NEXUS §20: "Expose ... queue depth"): the work it owes between ticks,
+    /// the final receipts owed to the agency and the narrative requests outstanding at the world. This is what
+    /// `max_queue_depth` bounds: at or above it a B3 intent is held back (see
+    /// [`deferred_intents`](Self::deferred_intents)), and the held ones go first once room is made, so a full queue
+    /// always drains as the world answers.
+    pub fn queue_depth(&self) -> usize {
+        self.pending_outcomes.len() + self.outstanding_requests.len()
+    }
+
+    /// The intents held back at B3 by `max_queue_depth`, in the order they were collected (see
+    /// [`queue_depth`](Self::queue_depth)).
+    pub fn deferred_intents(&self) -> Vec<Intent> {
+        self.deferred_intents.iter().cloned().collect()
+    }
+
     /// Where the composition starts reading the world's journal at B4. A composition joining a running world resumes
     /// after the world's frontier (NEXUS §6.3: the stream is resumed strictly after the snapshot's cursor), so its
     /// first tick delivers what that tick commits and not the world's whole past; a host that wants the past perceived
@@ -1707,6 +1729,10 @@ impl Composition {
             ),
             ("partition_revocations", self.partition_revocations_value()),
             ("intent_traces", Value::Map(self.intent_traces.iter().map(|(op, t)| (op.clone(), t.to_value())).collect())),
+            ("deferred_intents", Value::List(self.deferred_intents.iter().map(Intent::to_value).collect())),
+            // The limits the queues are bounded by (NEXUS §20), so a restored composition holds and drains its queues
+            // under the same bounds (INT-03.T5). A checkpoint written before they were kept has none: the host's.
+            ("limits", Value::map([("max_in_flight", (self.coordinator.limits.max_in_flight as i64).into()), ("max_queue_depth", (self.coordinator.limits.max_queue_depth as i64).into())])),
         ]);
         ComponentCheckpoint {
             instance_id: self.coordinator.session_id.clone(),
@@ -1837,6 +1863,21 @@ impl Composition {
             None | Some(Value::Null) => BTreeSet::new(),
             Some(v) => Self::partition_revocations_from(v)?,
         };
+        // The limits (INT-03.T5). A checkpoint written before they were kept has none: the composition keeps its own.
+        let (limit_in_flight, limit_depth) = match p.get("limits") {
+            None | Some(Value::Null) => (None, None),
+            Some(l) => {
+                let count = |key: &str| usize::try_from(req_int(l, key)?).map_err(|_| NexusError::new(ErrorCode::InvalidSchema, format!("limits.{key} must not be negative")));
+                (Some(count("max_in_flight")?), Some(count("max_queue_depth")?))
+            }
+        };
+        // The intents deferred at B3 by the queue depth (INT-03.T5). A checkpoint written before they were kept has
+        // none.
+        let deferred_intents: VecDeque<Intent> = match p.get("deferred_intents") {
+            None | Some(Value::Null) => VecDeque::new(),
+            Some(Value::List(l)) => l.iter().map(Intent::from_value).collect::<Result<VecDeque<_>>>()?,
+            Some(_) => return Err(NexusError::new(ErrorCode::InvalidSchema, "deferred_intents must be a list")),
+        };
         // The traces of the operations whose receipts are owed (NX-R01.T3). A checkpoint written before they were kept
         // has none: the receipts are then correlated by their operation id, as before.
         let mut intent_traces = BTreeMap::new();
@@ -1929,6 +1970,13 @@ impl Composition {
         self.execution_partitions = execution_partitions;
         self.partition_revocations = partition_revocations;
         self.intent_traces = intent_traces;
+        self.deferred_intents = deferred_intents;
+        if let Some(n) = limit_in_flight {
+            self.coordinator.limits.max_in_flight = n;
+        }
+        if let Some(n) = limit_depth {
+            self.coordinator.limits.max_queue_depth = n;
+        }
         self.prune_released_partitions();
         Ok(())
     }
@@ -3187,12 +3235,33 @@ impl Composition {
                 return Err(e);
             }
         }
+        // The intents held back by the queue depth at an earlier B3 go first, in order (INT-03.T5: no reordering),
+        // as the depth allows (NEXUS §20: backpressure before hard limits). A held intent is not refused; the agency
+        // was told it is held (a `Reconciling` receipt) and its outcome is owed like any other's.
+        let mut queued: Vec<Intent> = std::mem::take(&mut self.deferred_intents).into();
+        queued.extend(collected.iter().cloned());
+        let collected = queued;
         let mut submitted_receipts = Vec::with_capacity(collected.len());
         // The operations whose receipt is the composition's own: the world never saw them (NX-03.T4).
         let mut made_here: BTreeSet<String> = BTreeSet::new();
+        // The depth this B3 adds: the intents taken so far whose receipt is not final are owed from this tick on.
+        let depth_before = self.queue_depth();
+        let mut taken_now = 0_usize;
         for intent in &collected {
             if observed {
                 submitted_receipts.push(Receipt::rejected(&intent.operation_id, &Self::observed_world()));
+                made_here.insert(intent.operation_id.clone());
+                continue;
+            }
+            // Backpressure (NEXUS §20; I-20; INT-03.T5): beyond `max_queue_depth` an intent is held over, not
+            // submitted and not refused. It stays in the queue, in order, and is submitted at the first later B3
+            // with room. Nothing is lost.
+            if depth_before + taken_now >= self.coordinator.limits.max_queue_depth {
+                self.deferred_intents.push_back(intent.clone());
+                let mut r = Receipt::new(&intent.operation_id, Status::Reconciling);
+                r.code = Some(ErrorCode::WorkLimitReached);
+                r.message = format!("held: the composition's queues are at max_queue_depth {}", self.coordinator.limits.max_queue_depth);
+                submitted_receipts.push(r);
                 made_here.insert(intent.operation_id.clone());
                 continue;
             }
@@ -3223,6 +3292,8 @@ impl Composition {
             };
             if receipt.status.is_terminal() {
                 self.coordinator.complete_in_flight(&receipt.operation_id);
+            } else {
+                taken_now += 1;
             }
             submitted_receipts.push(receipt);
         }
@@ -3302,6 +3373,11 @@ impl Composition {
                 // A receipt the composition made itself is kept with it: the world cannot answer its status (NX-03.T4).
                 let owe = |pending: &mut Vec<String>, owed: &mut BTreeMap<String, Receipt>, traces: &mut BTreeMap<String, IntentTrace>, receipts: &[Receipt], intents: &[Intent]| {
                     for r in receipts {
+                        // An intent held back by the queue depth (a `Reconciling` hold receipt) was not submitted: its
+                        // outcome is not owed until it is (INT-03.T5).
+                        if r.code == Some(ErrorCode::WorkLimitReached) && r.status == Status::Reconciling {
+                            continue;
+                        }
                         if !pending.iter().any(|p| p == &r.operation_id) {
                             pending.push(r.operation_id.clone());
                         }
@@ -3329,8 +3405,10 @@ impl Composition {
                             return Err(e);
                         }
                         // A receipt that is already terminal is the intent's final one, delivered here.
-                        if r.status.is_terminal() {
-                            self.journal_receipt(target_tick, r, collected.iter().find(|i| i.operation_id == r.operation_id));
+                        if r.status.is_terminal() || (r.code == Some(ErrorCode::WorkLimitReached) && r.status == Status::Reconciling) {
+                            if r.status.is_terminal() {
+                                self.journal_receipt(target_tick, r, collected.iter().find(|i| i.operation_id == r.operation_id));
+                            }
                         } else {
                             if !self.pending_outcomes.iter().any(|p| p == &r.operation_id) {
                                 self.pending_outcomes.push(r.operation_id.clone());
@@ -3341,7 +3419,7 @@ impl Composition {
                         }
                     }
                 } else {
-                    for r in submitted_receipts.iter().filter(|r| !r.status.is_terminal()) {
+                    for r in submitted_receipts.iter().filter(|r| !r.status.is_terminal() && !(r.code == Some(ErrorCode::WorkLimitReached) && r.status == Status::Reconciling)) {
                         if !self.pending_outcomes.iter().any(|p| p == &r.operation_id) {
                             self.pending_outcomes.push(r.operation_id.clone());
                         }

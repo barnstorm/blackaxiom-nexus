@@ -286,6 +286,13 @@ impl Provider for ExternalWorld {
     }
 }
 
+impl ExternalWorld {
+    /// The intents submitted after the first `skip`, as they came.
+    fn asked_since(&self, skip: usize) -> &[Intent] {
+        &self.intents[skip.min(self.intents.len())..]
+    }
+}
+
 impl Advance for ExternalWorld {
     fn advance_to(&mut self, target: Tick, _budget: usize) -> Result<Frontier> {
         if self.fail_on_tick == Some(target) {
@@ -9795,5 +9802,155 @@ fn int_03_t3_a_b4_status_fault_on_one_operation_loses_nothing_and_the_others_are
         assert_eq!(world.events.iter().filter(|e| e.correlation_id.as_deref() == Some(corr)).count(), 1, "{corr} committed once");
     }
 }
+// -------------------------------------------------------------------------- INT-03.T5: bounded queues
+
+#[test]
+fn int_03_t5_max_queue_depth_applies_backpressure_without_loss_or_reordering_across_a_checkpoint_restore() {
+    // INT-03.T5: "Bounded queues carry deferred events and observations without silent loss, reordering or
+    // unauthorized disclosure. Restored queues have the same delivery semantics." NEXUS §20: "Configure maximum
+    // queue size ... Apply backpressure before hard limits. Preserve mandatory receipts and committed outcomes.";
+    // §11: "Bound immediate reaction queues; retain continuation state when the budget is exhausted." I-20:
+    // "Backpressure preserves mandatory outcomes."
+    //
+    // The composition's queues are the work it holds between barriers: the intents deferred at B3 (queue depth
+    // reached), the final receipts owed to the agency, and the narrative requests outstanding at the world. Beyond
+    // `max_queue_depth` an intent is deferred, not submitted and not refused: it waits in order and is submitted at
+    // the first later B3 with room. Nothing is dropped, nothing is reordered, the agency is told nothing false, and a
+    // checkpoint taken with a full queue restores to the same queue.
+    let slots = full_slots();
+    let obs = Observer::unrestricted("coord");
+    let mut world = ExternalWorld::new("ext:world");
+    // The world queues every intent and completes them only two advances later, so receipts pile up as owed.
+    world.queue_then_complete = true;
+    world.completes_after = 3;
+    let mut comp = Composition::new("sess:q", &slots, &[&world]).unwrap();
+    comp.coordinator.limits.max_queue_depth = 2;
+    comp.coordinator.limits.max_in_flight = 64;
+    assert_eq!(comp.queue_depth(), 0);
+
+    // Tick 1: the agency offers three intents; the world takes two (depth 2), the third is deferred in order.
+    struct ThreeAgency {
+        per_tick: usize,
+        deferred_outcomes: Vec<(String, Status)>,
+    }
+    impl DecisionCollector for ThreeAgency {
+        fn collect_decisions(&mut self, tx_id: &str, tick: Tick, _world: &dyn Provider, _observer: &Observer, _budget: usize) -> Result<Vec<Intent>> {
+            Ok((0..self.per_tick).map(|n| act(&format!("op:{tx_id}:{n}"), "actor:1", None).with_effective_tick(tick)).collect())
+        }
+        fn commit_decisions(&mut self, _tx_id: &str) -> Result<()> {
+            Ok(())
+        }
+        fn abort_decisions(&mut self, _tx_id: &str) -> Result<()> {
+            Ok(())
+        }
+        fn observe_events(&mut self, _events: &[Event]) -> Result<()> {
+            Ok(())
+        }
+        fn apply_outcome(&mut self, receipt: &Receipt) -> Result<()> {
+            self.deferred_outcomes.push((receipt.operation_id.clone(), receipt.status));
+            Ok(())
+        }
+    }
+    // `act` has no effective tick; give it one.
+    trait WithTick {
+        fn with_effective_tick(self, tick: Tick) -> Intent;
+    }
+    impl WithTick for Intent {
+        fn with_effective_tick(mut self, tick: Tick) -> Intent {
+            self.effective_tick = Some(tick);
+            self
+        }
+    }
+    let mut agency = ThreeAgency { per_tick: 3, deferred_outcomes: Vec::new() };
+    let rep = comp.step_tick(&mut world, Some(&mut agency), None, &obs, 1, 100).unwrap();
+    assert_eq!(rep.submitted_receipts.len(), 3, "every intent has a receipt: two queued by the world, one the composition holds");
+    assert_eq!(rep.submitted_receipts.iter().filter(|r| r.status == Status::Queued).count(), 2, "{:?}", rep.submitted_receipts);
+    let held = rep.submitted_receipts.iter().find(|r| r.status != Status::Queued).unwrap();
+    assert_eq!((held.status, held.code), (Status::Reconciling, Some(ErrorCode::WorkLimitReached)), "the third is held over, not refused: {held:?}");
+    assert_eq!(world.submitted.len(), 2, "the world saw two");
+    assert_eq!(comp.deferred_intents().iter().map(|i| i.operation_id.as_str()).collect::<Vec<_>>(), vec!["op:sess:q:tx:1:2"], "in order");
+    assert_eq!(comp.queue_depth(), 2, "two owed receipts bound the queue; the held intent waits behind them");
+    // The agency is told the held one is held (a Reconciling receipt: progress, not an outcome), never that it failed.
+    assert_eq!(agency.deferred_outcomes.iter().filter(|(op, st)| op == "op:sess:q:tx:1:2" && *st == Status::Reconciling).count(), 1, "{:?}", agency.deferred_outcomes);
+    assert!(agency.deferred_outcomes.iter().all(|(op, st)| op != "op:sess:q:tx:1:2" || *st == Status::Reconciling), "{:?}", agency.deferred_outcomes);
+
+    // Tick 2: nothing completed (completes_after = 3), so the depth is still 2: the held intent stays held and the
+    // new three are held behind it, in order. Nothing is lost.
+    let rep = comp.step_tick(&mut world, Some(&mut agency), None, &obs, 2, 100).unwrap();
+    assert_eq!(world.submitted.len(), 2, "the world saw nothing new");
+    assert_eq!(comp.deferred_intents().len(), 4, "{:?}", comp.deferred_intents());
+    assert_eq!(comp.deferred_intents()[0].operation_id, "op:sess:q:tx:1:2", "first in, first out");
+
+    // A checkpoint with a full queue restores to the same queue, and the restored composition delivers identically.
+    let cp = comp.checkpoint();
+    assert_eq!(cp.get("payload").and_then(|p| p.get("deferred_intents")).and_then(Value::as_list).unwrap().len(), 4);
+    let mut world_r = world.clone();
+    let mut comp_r = Composition::new("sess:q", &slots, &[&world_r]).unwrap();
+    comp_r.restore(&cp).unwrap();
+    assert_eq!(comp_r.coordinator.limits.max_queue_depth, 2, "the limit is configuration, kept");
+    assert_eq!(comp_r.deferred_intents(), comp.deferred_intents(), "the queue comes back whole and in order");
+    assert_eq!(comp_r.queue_depth(), 2, "as the live one");
+    assert_eq!(comp.queue_depth(), 2);
+
+    // Tick 3: the world completes tick 1's two at its advance and B4 delivers their final receipts, freeing depth
+    // only after this tick's B3 (B3 precedes B4), so at this tick's B3 the queue is still at its bound and the three
+    // new intents wait behind the four held. The same on the restored composition.
+    let mut agency_r = ThreeAgency { per_tick: 3, deferred_outcomes: Vec::new() };
+    let rep = comp.step_tick(&mut world, Some(&mut agency), None, &obs, 3, 100).unwrap();
+    let rep_r = comp_r.step_tick(&mut world_r, Some(&mut agency_r), None, &obs, 3, 100).unwrap();
+    assert_eq!(rep.final_receipts.len(), 2, "tick 1's two are final now: {:?}", rep.final_receipts);
+    assert_eq!(rep.submitted_receipts.iter().filter(|r| r.status == Status::Queued).count(), 0, "nothing taken at this B3: {:?}", rep.submitted_receipts);
+    assert_eq!(rep_r.submitted_receipts, rep.submitted_receipts, "restored: the same");
+    assert_eq!(comp_r.deferred_intents(), comp.deferred_intents());
+    assert_eq!(comp.deferred_intents().len(), 7, "{:?}", comp.deferred_intents());
+    assert_eq!(comp.deferred_intents()[0].operation_id, "op:sess:q:tx:1:2", "still first in, first out");
+    assert_eq!(comp.queue_depth(), 0, "the two finals freed; tick 3's three are held behind the four");
+    assert_eq!(world.submitted.iter().map(|s| s.as_str()).collect::<Vec<_>>(), world_r.submitted.iter().map(|s| s.as_str()).collect::<Vec<_>>());
+    // Tick 4: the two finals freed room at B4, so at B3 the queue takes two, the oldest held first, in order; the
+    // other five held and tick 4's three wait behind them. The same on the restored composition.
+    let rep = comp.step_tick(&mut world, Some(&mut agency), None, &obs, 4, 100).unwrap();
+    let rep_r = comp_r.step_tick(&mut world_r, Some(&mut agency_r), None, &obs, 4, 100).unwrap();
+    assert_eq!(rep.submitted_receipts.iter().filter(|r| r.status == Status::Queued).count(), 2, "{:?}", rep.submitted_receipts);
+    let taken: Vec<String> = world.asked_since(2).iter().map(|i| i.operation_id.clone()).collect();
+    assert_eq!(taken, vec!["op:sess:q:tx:1:2", "op:sess:q:tx:2:0"], "the oldest held first: {taken:?}");
+    assert_eq!(rep_r.submitted_receipts, rep.submitted_receipts, "restored: the same");
+    assert_eq!(comp.deferred_intents().iter().map(|i| i.operation_id.as_str()).collect::<Vec<_>>(), vec!["op:sess:q:tx:2:1", "op:sess:q:tx:2:2", "op:sess:q:tx:3:0", "op:sess:q:tx:3:1", "op:sess:q:tx:3:2", "op:sess:q:tx:4:0", "op:sess:q:tx:4:1", "op:sess:q:tx:4:2"], "{:?}", comp.deferred_intents());
+    // The queue is bounded, not a sink: under three intents a tick against two owed, it grows without loss. From
+    // tick 5 the agency offers one a tick and the world answers within its tick (completes_after 1), input the bound
+    // can carry: as the world answers, the queue drains, and every intent of every tick is committed exactly once,
+    // in order (no loss, no reordering).
+    agency.per_tick = 1;
+    agency_r.per_tick = 1;
+    world.completes_after = 1;
+    world_r.completes_after = 1;
+    for tick in 5..=40 {
+        let _ = comp.step_tick(&mut world, Some(&mut agency), None, &obs, tick, 100).unwrap();
+        let _ = comp_r.step_tick(&mut world_r, Some(&mut agency_r), None, &obs, tick, 100).unwrap();
+    }
+    assert!(comp.deferred_intents().is_empty() && comp_r.deferred_intents().is_empty());
+    assert_eq!(comp.queue_depth(), 0);
+    let ids = |w: &ExternalWorld| w.events.iter().filter(|e| e.correlation_id.as_deref().is_some_and(|c| c.starts_with("op:"))).map(|e| e.correlation_id.clone().unwrap()).collect::<Vec<_>>();
+    let (a, b) = (ids(&world), ids(&world_r));
+    assert_eq!(a, b, "the same committed sequence on both");
+    let expected: Vec<String> = (1..=4).flat_map(|t| (0..3).map(move |n| format!("op:sess:q:tx:{t}:{n}"))).chain((5..=40).map(|t| format!("op:sess:q:tx:{t}:0"))).collect();
+    assert_eq!(a.len(), expected.len(), "every intent, once each: {}", a.len());
+    assert_eq!(a.iter().collect::<std::collections::BTreeSet<_>>().len(), expected.len());
+    // In order: every intent of tick 1 before every intent of tick 2, and so on, each in its collection order.
+    assert_eq!(a, expected);
+    // A malformed deferred queue in a checkpoint is refused atomically.
+    let mut bad = comp.checkpoint();
+    if let Value::Map(top) = &mut bad {
+        if let Some(Value::Map(payload)) = top.get_mut("payload") {
+            payload.insert("deferred_intents".into(), Value::from("not-a-list"));
+        }
+    }
+    if let Value::Map(top) = &mut bad {
+        let h = nexus::json::hash(top.get("payload").unwrap());
+        top.insert("state_hash".into(), h.into());
+    }
+    let mut fresh = Composition::new("sess:q", &slots, &[&ExternalWorld::new("ext:world")]).unwrap();
+    assert_eq!(fresh.restore(&bad).unwrap_err().code, ErrorCode::InvalidSchema);
+}
+
 
 
