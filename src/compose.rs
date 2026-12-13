@@ -3,20 +3,33 @@
 //! This module links NO engine crate. Any slot (world, agency, narrative, host) can be filled by a
 //! BlackAxiom engine or by external/host code implementing `Provider` and the optional contract traits.
 
-use crate::contract::{request_target, ActivityHandoff, Advance, Checkpoint, DecisionCollector, HandoffRequest, InterventionClass, InterventionDecision, NarrativeRequest, NarrativeRunner, PendingRequest};
-use crate::contract::{lease_epoch, INPUT_RECORD_TASK_RESULT, REGISTER_DECISION_PROVIDER_ACTION, REVOKE_DECISION_PROVIDER_ACTION, WITHDRAW_REASON};
-use crate::record::ExternalAnswers;
-use crate::record::{
-    composite_hash, error_from_value, input, result_value, Divergence, DivergenceReport, RecordedCollector, RecordedInput, RecordedIntent, RecordedNarrative,
-    RecordedNarrativeInput, RecordedStep, Recording, ReplayCollector, ReplayMismatch, ReplayNarrative, ReplayParts, RunEntry, RunRecord, RunStart, StepOutcome, TickRecord,
+use crate::contract::{
+    lease_epoch, INPUT_RECORD_TASK_RESULT, REGISTER_DECISION_PROVIDER_ACTION,
+    REVOKE_DECISION_PROVIDER_ACTION, WITHDRAW_REASON,
 };
-use crate::coordinator::{event, Barrier, ComponentCheckpoint, Coordinator, CoordinatorLimits, TxDecision, ENGINE_TYPE};
+use crate::contract::{
+    request_target, ActivityHandoff, Advance, Checkpoint, DecisionCollector, HandoffRequest,
+    InterventionClass, InterventionDecision, NarrativeRequest, NarrativeRunner, PendingRequest,
+};
+use crate::coordinator::{
+    event, Barrier, ComponentCheckpoint, Coordinator, CoordinatorLimits, TxDecision, ENGINE_TYPE,
+};
 use crate::error::{ErrorCode, NexusError, Result};
 use crate::id::{Cursor, Frontier, Revision, Tick};
 use crate::json;
 use crate::message::{req, req_int, req_str, str_list, Event, Intent, Receipt, Status};
 use crate::ownership::{family, Authority, OwnershipMap, Slots};
-use crate::provider::{cap, journal, ClockMode, EventFilter, EventPage, Journal, Observer, Profile, ProfileKind, ProjectionPage, Provider, Registry, ServiceDescriptor, INSPECTION};
+use crate::provider::{
+    cap, journal, ClockMode, EventFilter, EventPage, Journal, Observer, Profile, ProfileKind,
+    ProjectionPage, Provider, Registry, ServiceDescriptor, INSPECTION,
+};
+use crate::record::ExternalAnswers;
+use crate::record::{
+    composite_hash, error_from_value, input, result_value, Divergence, DivergenceReport,
+    RecordedCollector, RecordedInput, RecordedIntent, RecordedNarrative, RecordedNarrativeInput,
+    RecordedStep, Recording, ReplayCollector, ReplayMismatch, ReplayNarrative, ReplayParts,
+    RunEntry, RunRecord, RunStart, StepOutcome, TickRecord,
+};
 use crate::value::Value;
 use crate::vocabulary::{Symbol, SymbolKind, Vocabulary};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
@@ -57,8 +70,19 @@ impl Presentation {
             ("tick".to_string(), Value::from(self.tick)),
             ("event_type".to_string(), self.event_type.as_str().into()),
             ("payload".to_string(), self.payload.clone()),
-            ("subject_ids".to_string(), Value::List(self.subject_ids.iter().map(|s| s.as_str().into()).collect())),
-            ("cause_event_ids".to_string(), Value::List(self.cause_event_ids.iter().map(|s| s.as_str().into()).collect())),
+            (
+                "subject_ids".to_string(),
+                Value::List(self.subject_ids.iter().map(|s| s.as_str().into()).collect()),
+            ),
+            (
+                "cause_event_ids".to_string(),
+                Value::List(
+                    self.cause_event_ids
+                        .iter()
+                        .map(|s| s.as_str().into())
+                        .collect(),
+                ),
+            ),
             ("visibility".to_string(), self.visibility.as_str().into()),
         ]);
         if let Some(c) = &self.correlation_id {
@@ -73,7 +97,10 @@ impl Presentation {
             event_type: req_str(v, "event_type")?,
             payload: req(v, "payload")?.clone(),
             subject_ids: str_list(v, "subject_ids")?,
-            correlation_id: v.get("correlation_id").and_then(Value::as_str).map(str::to_string),
+            correlation_id: v
+                .get("correlation_id")
+                .and_then(Value::as_str)
+                .map(str::to_string),
             cause_event_ids: str_list(v, "cause_event_ids")?,
             visibility: req_str(v, "visibility")?,
         })
@@ -114,21 +141,46 @@ pub(crate) struct OutstandingRequest {
 }
 
 impl OutstandingRequest {
-    fn new(request_id: &str, operation_id: &str, tick: Tick, correlation_id: Option<String>, causation_refs: Vec<String>) -> Self {
-        OutstandingRequest { request_id: request_id.into(), operation_id: operation_id.into(), tick, correlation_id, causation_refs, routed_event_id: None, reconciling: false }
+    fn new(
+        request_id: &str,
+        operation_id: &str,
+        tick: Tick,
+        correlation_id: Option<String>,
+        causation_refs: Vec<String>,
+    ) -> Self {
+        OutstandingRequest {
+            request_id: request_id.into(),
+            operation_id: operation_id.into(),
+            tick,
+            correlation_id,
+            causation_refs,
+            routed_event_id: None,
+            reconciling: false,
+        }
     }
 
     fn to_value(&self) -> Value {
         let mut m = BTreeMap::from([
             ("request_id".to_string(), self.request_id.as_str().into()),
-            ("operation_id".to_string(), self.operation_id.as_str().into()),
+            (
+                "operation_id".to_string(),
+                self.operation_id.as_str().into(),
+            ),
             ("tick".to_string(), self.tick.into()),
         ]);
         if let Some(c) = &self.correlation_id {
             m.insert("correlation_id".into(), c.as_str().into());
         }
         if !self.causation_refs.is_empty() {
-            m.insert("causation_refs".into(), Value::List(self.causation_refs.iter().map(|s| s.as_str().into()).collect()));
+            m.insert(
+                "causation_refs".into(),
+                Value::List(
+                    self.causation_refs
+                        .iter()
+                        .map(|s| s.as_str().into())
+                        .collect(),
+                ),
+            );
         }
         if let Some(r) = &self.routed_event_id {
             m.insert("routed_event_id".into(), r.as_str().into());
@@ -141,7 +193,12 @@ impl OutstandingRequest {
 
     /// Reads an entry; a checkpoint written before the trace was kept (none of the four keys) restores with none.
     fn from_value(v: &Value) -> Result<Self> {
-        let bad = |what: &str| NexusError::new(ErrorCode::InvalidSchema, format!("an outstanding request {what}"));
+        let bad = |what: &str| {
+            NexusError::new(
+                ErrorCode::InvalidSchema,
+                format!("an outstanding request {what}"),
+            )
+        };
         let optional_text = |key: &str| match v.get(key) {
             None | Some(Value::Null) => Ok(None),
             Some(Value::Str(s)) if !s.is_empty() => Ok(Some(s.clone())),
@@ -149,7 +206,15 @@ impl OutstandingRequest {
         };
         let causation_refs = match v.get("causation_refs") {
             None | Some(Value::Null) => Vec::new(),
-            Some(Value::List(l)) => l.iter().map(|x| x.as_str().filter(|s| !s.is_empty()).map(str::to_string).ok_or_else(|| bad("causation_refs holds non-empty text"))).collect::<Result<Vec<_>>>()?,
+            Some(Value::List(l)) => l
+                .iter()
+                .map(|x| {
+                    x.as_str()
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_string)
+                        .ok_or_else(|| bad("causation_refs holds non-empty text"))
+                })
+                .collect::<Result<Vec<_>>>()?,
             Some(_) => return Err(bad("causation_refs is a list of text, or absent")),
         };
         let reconciling = match v.get("reconciling") {
@@ -177,14 +242,20 @@ struct RecordedHandoff<'a> {
 
 impl ActivityHandoff for RecordedHandoff<'_> {
     fn execution_checkpoint(&self, _actor_id: &str) -> Result<Value> {
-        Err(NexusError::new(ErrorCode::Unsupported, "a replay has no executor to ask: the hand-over's answer is the record's"))
+        Err(NexusError::new(
+            ErrorCode::Unsupported,
+            "a replay has no executor to ask: the hand-over's answer is the record's",
+        ))
     }
 
     fn hand_off(&mut self, _req: &HandoffRequest) -> Result<Receipt> {
         match (self.result.get("ok"), self.result.get("error")) {
             (Some(r), _) => Receipt::from_value(r),
             (None, Some(e)) => Err(error_from_value(e)?),
-            _ => Err(NexusError::new(ErrorCode::InvalidSchema, "a recorded result is {ok: ..} or {error: ..}")),
+            _ => Err(NexusError::new(
+                ErrorCode::InvalidSchema,
+                "a recorded result is {ok: ..} or {error: ..}",
+            )),
         }
     }
 }
@@ -258,9 +329,15 @@ impl PartSchedule {
     /// Creates a schedule that runs every `n` ticks starting from `offset`. Rejects `n == 0`.
     pub fn with_offset(n: u64, offset: Tick) -> Result<Self> {
         if n == 0 {
-            return Err(NexusError::new(ErrorCode::InvalidSchema, "every_n_ticks must be positive"));
+            return Err(NexusError::new(
+                ErrorCode::InvalidSchema,
+                "every_n_ticks must be positive",
+            ));
         }
-        Ok(PartSchedule { every_n_ticks: n, offset })
+        Ok(PartSchedule {
+            every_n_ticks: n,
+            offset,
+        })
     }
 
     /// Whether `tick` hits this schedule under `tick_unit`.
@@ -281,7 +358,11 @@ impl PartSchedule {
         }
         let start = (prev_tick + 1).max(self.offset);
         let rem = (start - self.offset) % step;
-        let first_due = if rem == 0 { start } else { start + (step - rem) };
+        let first_due = if rem == 0 {
+            start
+        } else {
+            start + (step - rem)
+        };
         first_due <= target_tick
     }
 
@@ -293,12 +374,16 @@ impl PartSchedule {
     }
 
     pub fn to_value(&self) -> Value {
-        Value::map([("every_n_ticks", (self.every_n_ticks as i64).into()), ("offset", self.offset.into())])
+        Value::map([
+            ("every_n_ticks", (self.every_n_ticks as i64).into()),
+            ("offset", self.offset.into()),
+        ])
     }
 
     pub fn from_value(v: &Value) -> Result<Self> {
-        let n = u64::try_from(req_int(v, "every_n_ticks")?)
-            .map_err(|_| NexusError::new(ErrorCode::InvalidSchema, "every_n_ticks must be positive"))?;
+        let n = u64::try_from(req_int(v, "every_n_ticks")?).map_err(|_| {
+            NexusError::new(ErrorCode::InvalidSchema, "every_n_ticks must be positive")
+        })?;
         let offset = v.get("offset").and_then(Value::as_int).unwrap_or(0);
         Self::with_offset(n, offset)
     }
@@ -447,7 +532,10 @@ impl IntentTrace {
             m.insert("correlation_id".into(), c.as_str().into());
         }
         if !self.causes.is_empty() {
-            m.insert("causation_refs".into(), Value::List(self.causes.iter().map(|s| s.as_str().into()).collect()));
+            m.insert(
+                "causation_refs".into(),
+                Value::List(self.causes.iter().map(|s| s.as_str().into()).collect()),
+            );
         }
         Value::Map(m)
     }
@@ -456,14 +544,40 @@ impl IntentTrace {
         let correlation = match v.get("correlation_id") {
             None | Some(Value::Null) => None,
             Some(Value::Str(s)) if !s.is_empty() => Some(s.clone()),
-            Some(_) => return Err(NexusError::new(ErrorCode::InvalidSchema, "an intent trace's correlation_id is text, or absent")),
+            Some(_) => {
+                return Err(NexusError::new(
+                    ErrorCode::InvalidSchema,
+                    "an intent trace's correlation_id is text, or absent",
+                ))
+            }
         };
         let causes = match v.get("causation_refs") {
             None | Some(Value::Null) => Vec::new(),
-            Some(Value::List(l)) => l.iter().map(|x| x.as_str().filter(|s| !s.is_empty()).map(str::to_string).ok_or_else(|| NexusError::new(ErrorCode::InvalidSchema, "an intent trace's causation_refs holds non-empty text"))).collect::<Result<Vec<_>>>()?,
-            Some(_) => return Err(NexusError::new(ErrorCode::InvalidSchema, "an intent trace's causation_refs is a list of text, or absent")),
+            Some(Value::List(l)) => l
+                .iter()
+                .map(|x| {
+                    x.as_str()
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_string)
+                        .ok_or_else(|| {
+                            NexusError::new(
+                                ErrorCode::InvalidSchema,
+                                "an intent trace's causation_refs holds non-empty text",
+                            )
+                        })
+                })
+                .collect::<Result<Vec<_>>>()?,
+            Some(_) => {
+                return Err(NexusError::new(
+                    ErrorCode::InvalidSchema,
+                    "an intent trace's causation_refs is a list of text, or absent",
+                ))
+            }
         };
-        Ok(IntentTrace { correlation, causes })
+        Ok(IntentTrace {
+            correlation,
+            causes,
+        })
     }
 }
 
@@ -498,7 +612,10 @@ impl Composition {
             }
             if let Some(u) = desc.tick_unit {
                 if u == 0 {
-                    return Err(NexusError::new(ErrorCode::InvalidSchema, "tick_unit must be positive"));
+                    return Err(NexusError::new(
+                        ErrorCode::InvalidSchema,
+                        "tick_unit must be positive",
+                    ));
                 }
                 if slots.world.as_deref() == Some(desc.instance_id.as_str()) {
                     world_tick_unit = u;
@@ -512,7 +629,8 @@ impl Composition {
             }
             for scope in &desc.authority_scopes {
                 // If already owned by the same provider (from the reference profile), idempotent.
-                if ownership.owner(scope, Authority::Write, None) == Some(desc.instance_id.as_str()) {
+                if ownership.owner(scope, Authority::Write, None) == Some(desc.instance_id.as_str())
+                {
                     continue;
                 }
                 ownership.register(scope, Authority::Write, &desc.instance_id, None)?;
@@ -523,7 +641,8 @@ impl Composition {
         let content_hash = Self::hashed_content(&ownership, &Profile::default());
         let own_journal = |scope: &str| {
             let mut j = Journal::new(session_id, scope);
-            j.set_retention(JOURNAL_RETENTION).expect("the default retention is positive");
+            j.set_retention(JOURNAL_RETENTION)
+                .expect("the default retention is positive");
             j
         };
         Ok(Composition {
@@ -573,7 +692,12 @@ impl Composition {
     /// [`new`](Self::new) does. The profile is configuration: it is part of the checkpoint's content hash (a
     /// checkpoint of another profile is refused, I-22) and of the step scheduling a record keeps (a replay under
     /// another profile is a divergence, NEXUS §19).
-    pub fn with_profile(session_id: &str, slots: &Slots, providers: &[&dyn Provider], profile: Profile) -> Result<Self> {
+    pub fn with_profile(
+        session_id: &str,
+        slots: &Slots,
+        providers: &[&dyn Provider],
+        profile: Profile,
+    ) -> Result<Self> {
         profile.kind.check_supported()?;
         let mut registry = Registry::new();
         for p in providers {
@@ -582,7 +706,8 @@ impl Composition {
         registry.activate(&profile)?;
         let mut composition = Self::new(session_id, slots, providers)?;
         composition.profile = profile;
-        composition.content_hash = Self::hashed_content(&composition.ownership, &composition.profile);
+        composition.content_hash =
+            Self::hashed_content(&composition.ownership, &composition.profile);
         Ok(composition)
     }
 
@@ -594,7 +719,10 @@ impl Composition {
 
     /// The content hash of a composition's configuration (I-22): the authority map and the profile.
     fn hashed_content(ownership: &OwnershipMap, profile: &Profile) -> String {
-        json::hash(&Value::map([("ownership", ownership.to_value()), ("profile", profile.to_value())]))
+        json::hash(&Value::map([
+            ("ownership", ownership.to_value()),
+            ("profile", profile.to_value()),
+        ]))
     }
 
     /// Configures a [`PartSchedule`] for the agency or narrative (NX-02, NEXUS §11).
@@ -621,9 +749,22 @@ impl Composition {
 
     /// Spends the wake owed to `part` (NX-02.T2): the evaluation it asked for happened at `tick`. Journaled
     /// `coordinator.part_woken` with its reasons.
-    fn spend_wake(&mut self, part: ScheduledPart, reasons: &[String], tick: Tick, tx_id: &str, cause_event_ids: Vec<String>) {
+    fn spend_wake(
+        &mut self,
+        part: ScheduledPart,
+        reasons: &[String],
+        tick: Tick,
+        tx_id: &str,
+        cause_event_ids: Vec<String>,
+    ) {
         self.pending_wakes.remove(&part);
-        let said = Value::map([("part", part.as_str().into()), ("reasons", Value::List(reasons.iter().map(|r| r.as_str().into()).collect()))]);
+        let said = Value::map([
+            ("part", part.as_str().into()),
+            (
+                "reasons",
+                Value::List(reasons.iter().map(|r| r.as_str().into()).collect()),
+            ),
+        ]);
         self.journal(tick, event::PART_WOKEN, tx_id, cause_event_ids, said);
     }
 
@@ -632,7 +773,10 @@ impl Composition {
     /// `HistoryGap`. Refused for 0.
     pub fn set_journal_retention(&mut self, events: usize) -> Result<()> {
         if events == 0 {
-            return Err(NexusError::new(ErrorCode::InvalidSchema, "a journal keeps at least one event"));
+            return Err(NexusError::new(
+                ErrorCode::InvalidSchema,
+                "a journal keeps at least one event",
+            ));
         }
         self.coordinator_journal.set_retention(events)?;
         self.presentation_journal.set_retention(events)
@@ -640,7 +784,14 @@ impl Composition {
 
     /// Appends one record to the coordinator's journal (NEXUS §10): read on the inspection channel, correlated by
     /// `correlation_id`, its causes events their owner named.
-    fn journal(&mut self, tick: Tick, event_type: &str, correlation_id: &str, cause_event_ids: Vec<String>, payload: Value) {
+    fn journal(
+        &mut self,
+        tick: Tick,
+        event_type: &str,
+        correlation_id: &str,
+        cause_event_ids: Vec<String>,
+        payload: Value,
+    ) {
         self.coordinator_journal.append(Event {
             event_id: String::new(),
             source: String::new(),
@@ -658,18 +809,43 @@ impl Composition {
     }
 
     /// Records that `scope` was suspended or resumed, once: a change the journal already holds is not written again.
-    fn journal_scope(&mut self, tick: Tick, correlation_id: &str, scope: &str, suspended: bool, reason: &str) {
-        let changed = if suspended { self.journaled_suspended.insert(scope.into()) } else { self.journaled_suspended.remove(scope) };
+    fn journal_scope(
+        &mut self,
+        tick: Tick,
+        correlation_id: &str,
+        scope: &str,
+        suspended: bool,
+        reason: &str,
+    ) {
+        let changed = if suspended {
+            self.journaled_suspended.insert(scope.into())
+        } else {
+            self.journaled_suspended.remove(scope)
+        };
         if changed {
-            let event_type = if suspended { event::SCOPE_SUSPENDED } else { event::SCOPE_RESUMED };
-            self.journal(tick, event_type, correlation_id, Vec::new(), Value::map([("scope", scope.into()), ("reason", reason.into())]));
+            let event_type = if suspended {
+                event::SCOPE_SUSPENDED
+            } else {
+                event::SCOPE_RESUMED
+            };
+            self.journal(
+                tick,
+                event_type,
+                correlation_id,
+                Vec::new(),
+                Value::map([("scope", scope.into()), ("reason", reason.into())]),
+            );
         }
     }
 
     /// Records the scopes the host suspended or resumed on the coordinator since the journal last looked (NEXUS §20:
     /// an administrative intervention leaves an audit record).
     fn journal_host_scopes(&mut self, tick: Tick, correlation_id: &str) {
-        let now: BTreeSet<String> = self.coordinator.suspended_scopes().map(str::to_string).collect();
+        let now: BTreeSet<String> = self
+            .coordinator
+            .suspended_scopes()
+            .map(str::to_string)
+            .collect();
         let suspended: Vec<String> = now.difference(&self.journaled_suspended).cloned().collect();
         let resumed: Vec<String> = self.journaled_suspended.difference(&now).cloned().collect();
         for scope in suspended {
@@ -682,18 +858,29 @@ impl Composition {
 
     /// Records a final receipt delivered to the agency. Its causes are the events the owner's receipt names.
     fn journal_receipt(&mut self, tick: Tick, r: &Receipt, intent: Option<&Intent>) {
-        let trace = intent.map(|i| IntentTrace { correlation: i.correlation_id().ok().flatten().map(str::to_string), causes: i.causation_refs().unwrap_or_default() });
+        let trace = intent.map(|i| IntentTrace {
+            correlation: i.correlation_id().ok().flatten().map(str::to_string),
+            causes: i.causation_refs().unwrap_or_default(),
+        });
         self.journal_receipt_traced(tick, r, trace.as_ref());
     }
 
     /// Records a final receipt delivered to the agency, correlated with the operation or the correlation its intent
     /// carried, and caused by the world's committed events and by whatever caused the intent (NX-R01.T3).
     fn journal_receipt_traced(&mut self, tick: Tick, r: &Receipt, trace: Option<&IntentTrace>) {
-        let mut said = BTreeMap::from([("operation_id".to_string(), Value::from(r.operation_id.as_str())), ("status".to_string(), r.status.as_str().into())]);
+        let mut said = BTreeMap::from([
+            (
+                "operation_id".to_string(),
+                Value::from(r.operation_id.as_str()),
+            ),
+            ("status".to_string(), r.status.as_str().into()),
+        ]);
         if let Some(code) = r.code {
             said.insert("code".into(), code.as_str().into());
         }
-        let correlation = trace.and_then(|t| t.correlation.clone()).unwrap_or_else(|| r.operation_id.clone());
+        let correlation = trace
+            .and_then(|t| t.correlation.clone())
+            .unwrap_or_else(|| r.operation_id.clone());
         let mut causes = r.event_refs.clone();
         if let Some(t) = trace {
             for c in &t.causes {
@@ -702,14 +889,35 @@ impl Composition {
                 }
             }
         }
-        self.journal(tick, event::RECEIPT_DELIVERED, &correlation, causes, Value::Map(said));
+        self.journal(
+            tick,
+            event::RECEIPT_DELIVERED,
+            &correlation,
+            causes,
+            Value::Map(said),
+        );
     }
 
     /// Adds a routed entry to the tick's report and records it in the coordinator's journal, as it happens: under
     /// the request's correlation (NX-R01.T3; NEXUS §20), caused by the request's causes, and returns the journal
     /// event's id, which the outstanding request keeps so its answer can cite it.
-    fn route(&mut self, tick: Tick, routed: &mut Vec<Value>, entry: Value, correlation: Option<&str>, cause_event_ids: &[String]) -> Option<String> {
-        let correlation = correlation.map(str::to_string).or_else(|| entry.get("operation_id").and_then(Value::as_str).map(str::to_string)).unwrap_or_default();
+    fn route(
+        &mut self,
+        tick: Tick,
+        routed: &mut Vec<Value>,
+        entry: Value,
+        correlation: Option<&str>,
+        cause_event_ids: &[String],
+    ) -> Option<String> {
+        let correlation = correlation
+            .map(str::to_string)
+            .or_else(|| {
+                entry
+                    .get("operation_id")
+                    .and_then(Value::as_str)
+                    .map(str::to_string)
+            })
+            .unwrap_or_default();
         let committed = self.coordinator_journal.append(Event {
             event_id: String::new(),
             source: String::new(),
@@ -732,7 +940,10 @@ impl Composition {
     /// could not be reached or did not answer in time. A refusal that names the operation (`Rejected`,
     /// `DuplicateConflict`, a schema or precondition error, `Unsupported`) is final.
     fn is_unknown_outcome(e: &NexusError) -> bool {
-        matches!(e.code, ErrorCode::ProviderUnavailable | ErrorCode::WorkLimitReached | ErrorCode::Internal)
+        matches!(
+            e.code,
+            ErrorCode::ProviderUnavailable | ErrorCode::WorkLimitReached | ErrorCode::Internal
+        )
     }
 
     /// Asks the world what became of `operation_id` after a submit whose outcome is unknown (NEXUS §9: "Before
@@ -740,7 +951,10 @@ impl Composition {
     /// knows the operation (taken, queued, resolved or refused: it is outstanding, and its answer returns at a B4);
     /// `Err(e)` when the world cannot say (`UnknownReference`: it never took it; anything else: status unavailable
     /// too, and the operation stays in reconciliation).
-    fn reconcile_unknown_outcome<W: Provider + ?Sized>(world: &mut W, operation_id: &str) -> Result<Option<Receipt>> {
+    fn reconcile_unknown_outcome<W: Provider + ?Sized>(
+        world: &mut W,
+        operation_id: &str,
+    ) -> Result<Option<Receipt>> {
         match world.status(operation_id) {
             Ok(r) => Ok(Some(r)),
             Err(e) => Err(e),
@@ -756,9 +970,13 @@ impl Composition {
     /// journal's last (`PreconditionFailed`), a cause that is not such an event (`UnknownReference`). Returns the
     /// event as committed. It is never delivered to an agency: agents observe the world's journal.
     pub fn record_presentation(&mut self, issuer: &str, shown: Presentation) -> Result<Event> {
-        self.ownership.authorise(family::ACKNOWLEDGMENT, Authority::Write, issuer, None)?;
+        self.ownership
+            .authorise(family::ACKNOWLEDGMENT, Authority::Write, issuer, None)?;
         if shown.event_type.is_empty() || shown.visibility.is_empty() {
-            return Err(NexusError::new(ErrorCode::InvalidSchema, "a presentation event names its schema and its visibility"));
+            return Err(NexusError::new(
+                ErrorCode::InvalidSchema,
+                "a presentation event names its schema and its visibility",
+            ));
         }
         let last = self.presentation_journal.frontier().tick;
         if shown.tick > self.coordinator.tick() || shown.tick < last {
@@ -767,7 +985,9 @@ impl Composition {
                 format!("a presentation is recorded at a committed tick, from {last} (the journal's last) to {} (the coordinator's); {} is not", self.coordinator.tick(), shown.tick),
             ));
         }
-        if let Some(unknown) = shown.cause_event_ids.iter().find(|c| !self.coordinator_journal.contains(c) && !self.presentation_journal.contains(c)) {
+        if let Some(unknown) = shown.cause_event_ids.iter().find(|c| {
+            !self.coordinator_journal.contains(c) && !self.presentation_journal.contains(c)
+        }) {
             return Err(NexusError::new(ErrorCode::UnknownReference, format!("cause {unknown} is not an event of the coordinator's or the presentation journal")));
         }
         Ok(self.presentation_journal.append(Event {
@@ -800,7 +1020,10 @@ impl Composition {
     /// Rejects lossy mappings (where `deadline` is not an exact multiple of `tick_unit`) with [`ErrorCode::InvalidSchema`].
     pub fn map_deadline(deadline: Tick, tick_unit: u64) -> Result<Tick> {
         if tick_unit == 0 {
-            return Err(NexusError::new(ErrorCode::InvalidSchema, "tick_unit must be positive"));
+            return Err(NexusError::new(
+                ErrorCode::InvalidSchema,
+                "tick_unit must be positive",
+            ));
         }
         let u = tick_unit as i64;
         if deadline % u != 0 {
@@ -828,20 +1051,29 @@ impl Composition {
     /// Whether the agency's scope is suspended (I-23): a host suspends it after the agency failed; until the host
     /// resumes it, the agency takes no part in a tick.
     fn agency_suspended(&self) -> bool {
-        self.agency_scope.as_deref().map_or(false, |s| self.coordinator.is_scope_suspended(s))
+        self.agency_scope
+            .as_deref()
+            .map_or(false, |s| self.coordinator.is_scope_suspended(s))
     }
 
     /// Whether the narrative's scope is suspended: by the composition when an epoch reports a gap (I-15), or by the
     /// host after the narrative failed. An epoch without a gap resumes it.
     fn narrative_suspended(&self) -> bool {
-        self.narrative_scope.as_deref().map_or(false, |s| self.coordinator.is_scope_suspended(s))
+        self.narrative_scope
+            .as_deref()
+            .map_or(false, |s| self.coordinator.is_scope_suspended(s))
     }
 
     /// Registers who holds decision authority for one actor (AUTH-005). Refuses a second active controller, including
     /// across an actor's registered agent id and world entity.
     pub fn register_decision_controller(&mut self, actor_id: &str, controller: &str) -> Result<()> {
         let mut ownership = self.ownership.clone();
-        ownership.register(family::DECISIONS, Authority::Decision, controller, Some(actor_id))?;
+        ownership.register(
+            family::DECISIONS,
+            Authority::Decision,
+            controller,
+            Some(actor_id),
+        )?;
         Self::check_names_agree(&ownership, &self.identities)?;
         self.ownership = ownership;
         Ok(())
@@ -884,7 +1116,11 @@ impl Composition {
         let actors: Vec<String> = self
             .ownership
             .grants()
-            .filter(|g| g.family == family::DECISIONS && g.authority == Authority::Decision && Some(g.owner.as_str()) == self.agency_scope.as_deref())
+            .filter(|g| {
+                g.family == family::DECISIONS
+                    && g.authority == Authority::Decision
+                    && Some(g.owner.as_str()) == self.agency_scope.as_deref()
+            })
             .filter_map(|g| g.partition.clone())
             .collect();
         Ok(base.reading_for(actors))
@@ -921,11 +1157,23 @@ impl Composition {
             let scopes = match symbol.definition.get("authority") {
                 None | Some(Value::Null) => continue,
                 Some(Value::Str(s)) if !s.is_empty() => vec![s.clone()],
-                Some(Value::List(l)) if !l.is_empty() && l.iter().all(|x| x.as_str().is_some_and(|s| !s.is_empty())) => {
-                    l.iter().filter_map(Value::as_str).map(str::to_string).collect()
+                Some(Value::List(l))
+                    if !l.is_empty()
+                        && l.iter().all(|x| x.as_str().is_some_and(|s| !s.is_empty())) =>
+                {
+                    l.iter()
+                        .filter_map(Value::as_str)
+                        .map(str::to_string)
+                        .collect()
                 }
                 Some(_) => {
-                    return Err(NexusError::new(ErrorCode::InvalidSchema, format!("action {}: `authority` names a state family or a list of them", symbol.id)));
+                    return Err(NexusError::new(
+                        ErrorCode::InvalidSchema,
+                        format!(
+                            "action {}: `authority` names a state family or a list of them",
+                            symbol.id
+                        ),
+                    ));
                 }
             };
             declared.push((symbol.id.clone(), scopes));
@@ -939,13 +1187,25 @@ impl Composition {
     /// The execution authority an `authority_scope` symbol assigns, as (operation, actor or none, holder) triples:
     /// none where its definition names no `holder` (a scope that assigns nothing). See
     /// [`declare_operations`](Self::declare_operations).
-    fn execution_assignments(symbol: &Symbol, vocabulary: &Vocabulary) -> Result<Vec<(String, Option<String>, String)>> {
+    fn execution_assignments(
+        symbol: &Symbol,
+        vocabulary: &Vocabulary,
+    ) -> Result<Vec<(String, Option<String>, String)>> {
         let d = &symbol.definition;
-        let invalid = |m: &str| NexusError::new(ErrorCode::InvalidSchema, format!("authority_scope {}: {m}", symbol.id));
+        let invalid = |m: &str| {
+            NexusError::new(
+                ErrorCode::InvalidSchema,
+                format!("authority_scope {}: {m}", symbol.id),
+            )
+        };
         let holder = match d.get("holder") {
             None | Some(Value::Null) => return Ok(Vec::new()),
             Some(Value::Str(h)) if !h.is_empty() => h.clone(),
-            Some(_) => return Err(invalid("`holder` names the graph or executor that holds the authority")),
+            Some(_) => {
+                return Err(invalid(
+                    "`holder` names the graph or executor that holds the authority",
+                ))
+            }
         };
         if d.get("authority").and_then(Value::as_str) != Some(Authority::Execution.as_str()) {
             return Err(invalid("a scope with a `holder` assigns `authority` `execution` (NEXUS 14: direct execution)"));
@@ -954,13 +1214,22 @@ impl Composition {
             match d.get(field) {
                 None | Some(Value::Null) => Ok(None),
                 Some(Value::Str(s)) if !s.is_empty() => Ok(Some(vec![s.clone()])),
-                Some(Value::List(l)) if !l.is_empty() && l.iter().all(|x| x.as_str().is_some_and(|s| !s.is_empty())) => {
-                    Ok(Some(l.iter().filter_map(Value::as_str).map(str::to_string).collect()))
+                Some(Value::List(l))
+                    if !l.is_empty()
+                        && l.iter().all(|x| x.as_str().is_some_and(|s| !s.is_empty())) =>
+                {
+                    Ok(Some(
+                        l.iter()
+                            .filter_map(Value::as_str)
+                            .map(str::to_string)
+                            .collect(),
+                    ))
                 }
                 Some(_) => Err(invalid(&format!("`{field}` names one or more"))),
             }
         };
-        let operations = names("operations")?.ok_or_else(|| invalid("`operations` names the operation types it assigns"))?;
+        let operations = names("operations")?
+            .ok_or_else(|| invalid("`operations` names the operation types it assigns"))?;
         for op in &operations {
             if family::ALL.contains(&op.as_str()) {
                 return Err(invalid(&format!("{op} is a state family, not an operation type: an actor's whole execution authority moves by a hand-over (NEXUS 13)")));
@@ -982,9 +1251,17 @@ impl Composition {
 
     /// Registers `holder` as the execution authority over `operation` for `actor` in `ownership` (see
     /// [`assign_execution_authority`](Self::assign_execution_authority)).
-    fn assign_into(ownership: &mut OwnershipMap, operation: &str, actor: Option<&str>, holder: &str) -> Result<()> {
+    fn assign_into(
+        ownership: &mut OwnershipMap,
+        operation: &str,
+        actor: Option<&str>,
+        holder: &str,
+    ) -> Result<()> {
         if operation.is_empty() || holder.is_empty() || actor == Some("") {
-            return Err(NexusError::new(ErrorCode::InvalidSchema, "an execution assignment names an operation type, a holder and, if any, an actor"));
+            return Err(NexusError::new(
+                ErrorCode::InvalidSchema,
+                "an execution assignment names an operation type, a holder and, if any, an actor",
+            ));
         }
         if family::ALL.contains(&operation) {
             return Err(NexusError::new(
@@ -1009,7 +1286,12 @@ impl Composition {
     /// overlapping assignment (`DuplicateConflict`; for any actor overlaps for each, and an actor's agent id overlaps its
     /// registered world entity). The actor may be named by its agent id or its world entity ([`register_identity`]
     /// (Self::register_identity)): the assignment covers the actor by both names, whichever it is keyed by.
-    pub fn assign_execution_authority(&mut self, operation: &str, actor: Option<&str>, holder: &str) -> Result<()> {
+    pub fn assign_execution_authority(
+        &mut self,
+        operation: &str,
+        actor: Option<&str>,
+        holder: &str,
+    ) -> Result<()> {
         let mut ownership = self.ownership.clone();
         Self::assign_into(&mut ownership, operation, actor, holder)?;
         Self::check_names_agree(&ownership, &self.identities)?;
@@ -1027,7 +1309,11 @@ impl Composition {
     /// Refused (`InvalidSchema`), with nothing changed: an empty operation or actor name, or a state family in
     /// [`family::ALL`] (including [`family::DECISIONS`]): an actor's whole execution authority moves only by a
     /// hand-over ([`hand_off`](Self::hand_off), NEXUS §13, AUTH-006).
-    pub fn release_execution_authority(&mut self, operation: &str, actor: Option<&str>) -> Result<Option<String>> {
+    pub fn release_execution_authority(
+        &mut self,
+        operation: &str,
+        actor: Option<&str>,
+    ) -> Result<Option<String>> {
         if operation.is_empty() || actor == Some("") {
             return Err(NexusError::new(
                 ErrorCode::InvalidSchema,
@@ -1041,12 +1327,22 @@ impl Composition {
             ));
         }
         let prev = match actor {
-            None => self.ownership.revoke(operation, Authority::Execution, None)?,
+            None => self
+                .ownership
+                .revoke(operation, Authority::Execution, None)?,
             Some(named) => {
-                let names: Vec<String> = self.names_of(named).1.into_iter().map(str::to_string).collect();
+                let names: Vec<String> = self
+                    .names_of(named)
+                    .1
+                    .into_iter()
+                    .map(str::to_string)
+                    .collect();
                 let mut revoked: Option<String> = None;
                 for name in &names {
-                    if let Ok(Some(holder)) = self.ownership.revoke(operation, Authority::Execution, Some(name)) {
+                    if let Ok(Some(holder)) =
+                        self.ownership
+                            .revoke(operation, Authority::Execution, Some(name))
+                    {
                         revoked = Some(holder);
                     }
                 }
@@ -1055,7 +1351,10 @@ impl Composition {
                     None => {
                         return Err(NexusError::new(
                             ErrorCode::UnknownReference,
-                            format!("no {} authority over {operation}[{named}] to revoke", Authority::Execution.as_str()),
+                            format!(
+                                "no {} authority over {operation}[{named}] to revoke",
+                                Authority::Execution.as_str()
+                            ),
                         ));
                     }
                 }
@@ -1073,26 +1372,42 @@ impl Composition {
     /// Whether an operation type is a write of the agency's decision state to the world that holds it: the vocabulary
     /// declares that it writes only families of [`family::AGENCY_UPDATES`] ([`declare_operations`]
     /// (Self::declare_operations)). An operation type the vocabulary gives no family is not.
-    fn writes_decision_state(operation_scopes: &BTreeMap<String, Vec<String>>, action_type: &str) -> bool {
-        operation_scopes
-            .get(action_type)
-            .is_some_and(|scopes| !scopes.is_empty() && scopes.iter().all(|s| family::AGENCY_UPDATES.contains(&s.as_str())))
+    fn writes_decision_state(
+        operation_scopes: &BTreeMap<String, Vec<String>>,
+        action_type: &str,
+    ) -> bool {
+        operation_scopes.get(action_type).is_some_and(|scopes| {
+            !scopes.is_empty()
+                && scopes
+                    .iter()
+                    .all(|s| family::AGENCY_UPDATES.contains(&s.as_str()))
+        })
     }
 
     /// Whether `holder` is the composition's agency slot or one of its registered/learnt executors (NEXUS §13).
-    fn is_agency_holder(agency_scope: Option<&str>, agency_executors: &BTreeSet<String>, holder: &str) -> bool {
+    fn is_agency_holder(
+        agency_scope: Option<&str>,
+        agency_executors: &BTreeSet<String>,
+        holder: &str,
+    ) -> bool {
         agency_scope == Some(holder) || agency_executors.contains(holder)
     }
 
     /// Who holds an explicit execution assignment over `action_type` in `ownership` (across `names`, falling back to
     /// an any-actor assignment via `OwnershipMap::owner`, or unpartitioned when `names` is `None`). Returns `None` for
     /// empty names or state families in [`family::ALL`] (a state family is never an operation assignment).
-    fn operation_execution_owner<'a>(ownership: &'a OwnershipMap, names: Option<&[&str]>, action_type: &str) -> Option<&'a str> {
+    fn operation_execution_owner<'a>(
+        ownership: &'a OwnershipMap,
+        names: Option<&[&str]>,
+        action_type: &str,
+    ) -> Option<&'a str> {
         if action_type.is_empty() || family::ALL.contains(&action_type) {
             return None;
         }
         match names {
-            Some(ns) => ns.iter().find_map(|a| ownership.owner(action_type, Authority::Execution, Some(a))),
+            Some(ns) => ns
+                .iter()
+                .find_map(|a| ownership.owner(action_type, Authority::Execution, Some(a))),
             None => ownership.owner(action_type, Authority::Execution, None),
         }
     }
@@ -1123,7 +1438,9 @@ impl Composition {
             return None;
         }
         let whole = match names {
-            Some(ns) => ns.iter().find_map(|a| ownership.owner(family::DECISIONS, Authority::Execution, Some(a))),
+            Some(ns) => ns
+                .iter()
+                .find_map(|a| ownership.owner(family::DECISIONS, Authority::Execution, Some(a))),
             None => ownership.owner(family::DECISIONS, Authority::Execution, None),
         };
         whole.map(ExecutionGrant::WholeActor)
@@ -1177,11 +1494,19 @@ impl Composition {
     ///
     /// Routes through [`resolve_execution_authority`](Self::resolve_execution_authority) so hosts (at dispatch and
     /// commit fencing) and the composition (at B3, B6, and `handle_narrative_request`) enforce one rule.
-    pub fn authorise_execution(&self, executor: &str, actor: Option<&str>, action_type: &str) -> Result<()> {
+    pub fn authorise_execution(
+        &self,
+        executor: &str,
+        actor: Option<&str>,
+        action_type: &str,
+    ) -> Result<()> {
         let refuse = |message: String, holder: Option<&str>| {
             let mut details = BTreeMap::from([
                 ("operation".to_string(), Value::from(action_type)),
-                ("authority".to_string(), Authority::Execution.as_str().into()),
+                (
+                    "authority".to_string(),
+                    Authority::Execution.as_str().into(),
+                ),
                 ("refused".to_string(), executor.into()),
             ]);
             if let Some(a) = actor {
@@ -1190,25 +1515,42 @@ impl Composition {
             if let Some(h) = holder {
                 details.insert("holder".into(), h.into());
             }
-            Err(NexusError::new(ErrorCode::NotAuthorised, message).with_details(Value::Map(details)))
+            Err(NexusError::new(ErrorCode::NotAuthorised, message)
+                .with_details(Value::Map(details)))
         };
         if executor.is_empty() || action_type.is_empty() || actor == Some("") {
-            return refuse("execution authority requires a non-empty executor, operation type, and actor name".into(), None);
+            return refuse(
+                "execution authority requires a non-empty executor, operation type, and actor name"
+                    .into(),
+                None,
+            );
         }
         let (label, grant) = match actor {
             Some(named) => {
                 let (canonical, names) = self.names_of(named);
                 (
                     format!("{action_type} for {canonical}"),
-                    Self::resolve_execution_authority(&self.ownership, &self.operation_scopes, Some(&names), action_type),
+                    Self::resolve_execution_authority(
+                        &self.ownership,
+                        &self.operation_scopes,
+                        Some(&names),
+                        action_type,
+                    ),
                 )
             }
             None => (
                 action_type.to_string(),
-                Self::resolve_execution_authority(&self.ownership, &self.operation_scopes, None, action_type),
+                Self::resolve_execution_authority(
+                    &self.ownership,
+                    &self.operation_scopes,
+                    None,
+                    action_type,
+                ),
             ),
         };
-        let is_agency = |who: &str| Self::is_agency_holder(self.agency_scope.as_deref(), &self.agency_executors, who);
+        let is_agency = |who: &str| {
+            Self::is_agency_holder(self.agency_scope.as_deref(), &self.agency_executors, who)
+        };
         match grant {
             Some(ExecutionGrant::Operation(holder)) => {
                 if holder == executor || (is_agency(holder) && is_agency(executor)) {
@@ -1268,7 +1610,8 @@ impl Composition {
             .execution_partitions
             .iter()
             .filter(|((actor, op), grant)| {
-                self.world_entity_of(actor) != actor.as_str() || !self.executes_directly(&grant.holder, actor, op)
+                self.world_entity_of(actor) != actor.as_str()
+                    || !self.executes_directly(&grant.holder, actor, op)
             })
             .map(|(key, _)| key.clone())
             .collect();
@@ -1283,10 +1626,21 @@ impl Composition {
     /// Returns `Ok(Some(epoch))` when the world confirms the lease, `Ok(None)` on an expected domain refusal or
     /// unsupported schema (so the world's fence governs submission, Rule 1), and `Err(e)` on a transient provider
     /// failure so B6 does not submit an unpartitioned intent or mark the request permanently failed.
-    fn register_partition<W: Provider + ?Sized>(&mut self, world: &mut W, scope: &str, operation: &str, holder: &str, tick: Tick, tag: &str) -> Result<Option<u64>> {
+    fn register_partition<W: Provider + ?Sized>(
+        &mut self,
+        world: &mut W,
+        scope: &str,
+        operation: &str,
+        holder: &str,
+        tick: Tick,
+        tag: &str,
+    ) -> Result<Option<u64>> {
         let narrative_issuer = format!("{}:narrative", self.coordinator.session_id);
         let intent = Intent {
-            operation_id: format!("{}:partition:{tag}:{scope}:{operation}:{tick}:{}", self.coordinator.session_id, self.tx_counter),
+            operation_id: format!(
+                "{}:partition:{tag}:{scope}:{operation}:{tick}:{}",
+                self.coordinator.session_id, self.tx_counter
+            ),
             issuer_id: narrative_issuer.clone(),
             actor_ref: None,
             action_type: REGISTER_DECISION_PROVIDER_ACTION.into(),
@@ -1314,7 +1668,13 @@ impl Composition {
         match world.submit(&intent) {
             Ok(r) => {
                 if let Some(epoch) = lease_epoch(&r) {
-                    self.execution_partitions.insert((scope.to_string(), operation.to_string()), PartitionGrant { holder: holder.to_string(), epoch });
+                    self.execution_partitions.insert(
+                        (scope.to_string(), operation.to_string()),
+                        PartitionGrant {
+                            holder: holder.to_string(),
+                            epoch,
+                        },
+                    );
                     Ok(Some(epoch))
                 } else if r.code.is_some_and(is_domain_refusal) || r.status == Status::Completed {
                     Ok(None)
@@ -1344,7 +1704,11 @@ impl Composition {
     /// On a coordinated restore (NEXUS §18, NX-03.T2), the restored world already carries its own lease checkpoint
     /// (active or revoked, EDICT E12.3); the composition restores `execution_partitions` and `partition_revocations`
     /// and never blindly re-grants partitions on restore, so a partition revoked directly at the world stays revoked.
-    fn flush_partition_revocations<W: Provider + ?Sized>(&mut self, world: &mut W, target_tick: Tick) -> Result<()> {
+    fn flush_partition_revocations<W: Provider + ?Sized>(
+        &mut self,
+        world: &mut W,
+        target_tick: Tick,
+    ) -> Result<()> {
         if self.partition_revocations.is_empty() {
             return Ok(());
         }
@@ -1357,7 +1721,10 @@ impl Composition {
         let pending: Vec<(String, String)> = self.partition_revocations.iter().cloned().collect();
         for (scope, operation) in pending {
             let intent = Intent {
-                operation_id: format!("{}:partition:revoke:{scope}:{operation}:{target_tick}:{}", self.coordinator.session_id, self.tx_counter),
+                operation_id: format!(
+                    "{}:partition:revoke:{scope}:{operation}:{target_tick}:{}",
+                    self.coordinator.session_id, self.tx_counter
+                ),
                 issuer_id: narrative_issuer.clone(),
                 actor_ref: None,
                 action_type: REVOKE_DECISION_PROVIDER_ACTION.into(),
@@ -1375,7 +1742,12 @@ impl Composition {
                 Ok(r) if r.status == Status::Completed => {
                     self.partition_revocations.remove(&(scope, operation));
                 }
-                Ok(r) if matches!(r.code, Some(ErrorCode::UnknownReference | ErrorCode::InvalidTransition)) => {
+                Ok(r)
+                    if matches!(
+                        r.code,
+                        Some(ErrorCode::UnknownReference | ErrorCode::InvalidTransition)
+                    ) =>
+                {
                     self.partition_revocations.remove(&(scope, operation));
                 }
                 Ok(r) => {
@@ -1388,7 +1760,12 @@ impl Composition {
                         },
                     ));
                 }
-                Err(e) if matches!(e.code, ErrorCode::UnknownReference | ErrorCode::InvalidTransition) => {
+                Err(e)
+                    if matches!(
+                        e.code,
+                        ErrorCode::UnknownReference | ErrorCode::InvalidTransition
+                    ) =>
+                {
                     self.partition_revocations.remove(&(scope, operation));
                 }
                 Err(e) => return Err(e),
@@ -1427,19 +1804,39 @@ impl Composition {
     /// Who holds `authority` over `family` (a state family or an operation type) for the actor that goes by `names`,
     /// whichever of its names the grant is keyed by, or for any actor. Two holders for one actor by its two names are
     /// refused where they would meet ([`check_names_agree`](Self::check_names_agree)), so the first found is the holder.
-    fn held_by<'a>(&'a self, family: &str, authority: Authority, names: &[&str]) -> Option<&'a str> {
-        names.iter().find_map(|a| self.ownership.owner(family, authority, Some(a)))
+    fn held_by<'a>(
+        &'a self,
+        family: &str,
+        authority: Authority,
+        names: &[&str],
+    ) -> Option<&'a str> {
+        names
+            .iter()
+            .find_map(|a| self.ownership.owner(family, authority, Some(a)))
     }
 
     /// Refuses (`DuplicateConflict`, AUTH-005, I-05) an authority map in which one actor's exclusive authority over one
     /// family or operation type is held by two holders under its two names, given the identities `identities` (world
     /// entity -> actor). Run before an assignment, a declaration or an identity takes effect.
-    fn check_names_agree(ownership: &OwnershipMap, identities: &BTreeMap<String, String>) -> Result<()> {
-        let grants: Vec<_> = ownership.grants().filter(|g| g.authority.exclusive() && g.partition.is_some()).collect();
+    fn check_names_agree(
+        ownership: &OwnershipMap,
+        identities: &BTreeMap<String, String>,
+    ) -> Result<()> {
+        let grants: Vec<_> = ownership
+            .grants()
+            .filter(|g| g.authority.exclusive() && g.partition.is_some())
+            .collect();
         for g in &grants {
             let entity = g.partition.as_deref().unwrap_or_default();
-            let Some(actor) = identities.get(entity) else { continue };
-            if let Some(other) = grants.iter().find(|o| o.family == g.family && o.authority == g.authority && o.partition.as_deref() == Some(actor.as_str()) && o.owner != g.owner) {
+            let Some(actor) = identities.get(entity) else {
+                continue;
+            };
+            if let Some(other) = grants.iter().find(|o| {
+                o.family == g.family
+                    && o.authority == g.authority
+                    && o.partition.as_deref() == Some(actor.as_str())
+                    && o.owner != g.owner
+            }) {
                 return Err(NexusError::new(
                     ErrorCode::DuplicateConflict,
                     format!(
@@ -1457,7 +1854,10 @@ impl Composition {
 
     /// Sets the identity map (world entity -> actor) and the map the other way.
     fn set_identities(&mut self, identities: BTreeMap<String, String>) {
-        self.entities = identities.iter().map(|(entity, actor)| (actor.clone(), entity.clone())).collect();
+        self.entities = identities
+            .iter()
+            .map(|(entity, actor)| (actor.clone(), entity.clone()))
+            .collect();
         self.identities = identities;
     }
 
@@ -1473,13 +1873,30 @@ impl Composition {
     /// keyed by the agent id, the other by the entity; AUTH-005). An empty name is refused (`InvalidSchema`).
     pub fn register_identity(&mut self, actor_id: &str, entity: &str) -> Result<()> {
         if actor_id.is_empty() || entity.is_empty() {
-            return Err(NexusError::new(ErrorCode::InvalidSchema, "an identity names an actor and its world entity"));
+            return Err(NexusError::new(
+                ErrorCode::InvalidSchema,
+                "an identity names an actor and its world entity",
+            ));
         }
-        if let Some(held) = self.identities.get(entity).filter(|a| a.as_str() != actor_id) {
-            return Err(NexusError::new(ErrorCode::DuplicateConflict, format!("world entity {entity} is actor {held}'s, not {actor_id}'s")));
+        if let Some(held) = self
+            .identities
+            .get(entity)
+            .filter(|a| a.as_str() != actor_id)
+        {
+            return Err(NexusError::new(
+                ErrorCode::DuplicateConflict,
+                format!("world entity {entity} is actor {held}'s, not {actor_id}'s"),
+            ));
         }
-        if let Some((held, _)) = self.identities.iter().find(|(e, a)| a.as_str() == actor_id && e.as_str() != entity) {
-            return Err(NexusError::new(ErrorCode::DuplicateConflict, format!("actor {actor_id} is world entity {held}, not {entity}")));
+        if let Some((held, _)) = self
+            .identities
+            .iter()
+            .find(|(e, a)| a.as_str() == actor_id && e.as_str() != entity)
+        {
+            return Err(NexusError::new(
+                ErrorCode::DuplicateConflict,
+                format!("actor {actor_id} is world entity {held}, not {entity}"),
+            ));
         }
         let mut identities = self.identities.clone();
         identities.insert(entity.to_string(), actor_id.to_string());
@@ -1566,7 +1983,8 @@ impl Composition {
     /// is the world's to judge.
     fn unauthorised(&self, intent: &Intent) -> Option<NexusError> {
         let named = intent.actor_ref.as_deref()?;
-        self.decision_unauthorised(named).or_else(|| self.execution_unauthorised(named, &intent.action_type))
+        self.decision_unauthorised(named)
+            .or_else(|| self.execution_unauthorised(named, &intent.action_type))
     }
 
     /// How full the composition's queues are (NEXUS §20: "Expose ... queue depth"): the work it owes between ticks,
@@ -1590,18 +2008,38 @@ impl Composition {
     /// (a fresh export's setup) sets 0 before the first tick. Refused once the composition has stepped.
     pub fn set_world_cursor(&mut self, cursor: Cursor) -> Result<()> {
         if self.tx_counter != 0 || self.coordinator.tick() != 0 {
-            return Err(NexusError::new(ErrorCode::InvalidTransition, "the world cursor is set before the first tick"));
+            return Err(NexusError::new(
+                ErrorCode::InvalidTransition,
+                "the world cursor is set before the first tick",
+            ));
         }
         self.world_cursor = cursor;
         Ok(())
     }
 
     /// Checks that `issuer` holds write authority over `state_family` (AUTH-001) before submitting an intent.
-    pub fn submit_as<W: Provider + ?Sized>(&self, issuer: &str, state_family: &str, partition: Option<&str>, world: &mut W, intent: &Intent) -> Result<Receipt> {
-        self.ownership.authorise(state_family, Authority::Write, issuer, partition)?;
+    pub fn submit_as<W: Provider + ?Sized>(
+        &self,
+        issuer: &str,
+        state_family: &str,
+        partition: Option<&str>,
+        world: &mut W,
+        intent: &Intent,
+    ) -> Result<Receipt> {
+        self.ownership
+            .authorise(state_family, Authority::Write, issuer, partition)?;
         // A read-only profile issues no world-changing request, whoever asks (NEXUS §3; I-19).
-        if matches!(self.profile.kind, ProfileKind::Observation | ProfileKind::Analysis) {
-            return Err(NexusError::new(ErrorCode::NotAuthorised, format!("the {} profile issues no world-changing request (NEXUS §3)", self.profile.kind.as_str())));
+        if matches!(
+            self.profile.kind,
+            ProfileKind::Observation | ProfileKind::Analysis
+        ) {
+            return Err(NexusError::new(
+                ErrorCode::NotAuthorised,
+                format!(
+                    "the {} profile issues no world-changing request (NEXUS §3)",
+                    self.profile.kind.as_str()
+                ),
+            ));
         }
         world.submit(intent)
     }
@@ -1611,27 +2049,70 @@ impl Composition {
     /// epoch is higher than the revoked, the agency revokes the old lease and grants the new one
     /// (`ActivityHandoff::hand_off`), and the execution authority over the actor moves in the ownership map with
     /// it. Any refusal leaves the map, and the agency, as they were.
-    pub fn hand_off(&mut self, agency: &mut dyn ActivityHandoff, req: HandoffRequest) -> Result<Receipt> {
+    pub fn hand_off(
+        &mut self,
+        agency: &mut dyn ActivityHandoff,
+        req: HandoffRequest,
+    ) -> Result<Receipt> {
+        // NEXUS §3, I-19: Observation and Analysis profiles issue no live state-changing or authority-transfer
+        // requests. Refuse before mutating ownership or calling the live ActivityHandoff service.
+        if matches!(
+            self.profile.kind,
+            ProfileKind::Observation | ProfileKind::Analysis
+        ) {
+            return Err(NexusError::new(
+                ErrorCode::NotAuthorised,
+                format!(
+                    "the {} profile forbids live authority hand-off (NEXUS §3, I-19)",
+                    self.profile.kind.as_str()
+                ),
+            ));
+        }
         if self.coordinator.tick_in_progress() {
             return Err(NexusError::new(
                 ErrorCode::InvalidTransition,
-                format!("an activity changes hands between ticks, not at {:?} with a tick in progress", self.coordinator.barrier()),
+                format!(
+                    "an activity changes hands between ticks, not at {:?} with a tick in progress",
+                    self.coordinator.barrier()
+                ),
             ));
         }
         if req.granted_epoch <= req.revoked_epoch {
-            return Err(NexusError::new(ErrorCode::PreconditionFailed, format!("the granted epoch {} must be higher than the revoked {}", req.granted_epoch, req.revoked_epoch)));
+            return Err(NexusError::new(
+                ErrorCode::PreconditionFailed,
+                format!(
+                    "the granted epoch {} must be higher than the revoked {}",
+                    req.granted_epoch, req.revoked_epoch
+                ),
+            ));
         }
         let actor = req.actor_id.as_str();
-        let names: Vec<String> = self.names_of(actor).1.into_iter().map(str::to_string).collect();
+        let names: Vec<String> = self
+            .names_of(actor)
+            .1
+            .into_iter()
+            .map(str::to_string)
+            .collect();
         let prior_ownership = self.ownership.clone();
-        let had_owner = names.iter().any(|n| self.ownership.owner(family::DECISIONS, Authority::Execution, Some(n)).is_some());
+        let had_owner = names.iter().any(|n| {
+            self.ownership
+                .owner(family::DECISIONS, Authority::Execution, Some(n))
+                .is_some()
+        });
         // An actor nobody has taken over is carried out by the agency's own executor: the one it is handed from now.
-        let learnt = !had_owner && !req.from_executor.is_empty() && !self.agency_executors.contains(&req.from_executor);
+        let learnt = !had_owner
+            && !req.from_executor.is_empty()
+            && !self.agency_executors.contains(&req.from_executor);
         let mut next_ownership = self.ownership.clone();
         for n in &names {
             let _ = next_ownership.revoke(family::DECISIONS, Authority::Execution, Some(n));
         }
-        next_ownership.register(family::DECISIONS, Authority::Execution, &req.to_executor, Some(actor))?;
+        next_ownership.register(
+            family::DECISIONS,
+            Authority::Execution,
+            &req.to_executor,
+            Some(actor),
+        )?;
         Self::check_names_agree(&next_ownership, &self.identities)?;
         self.ownership = next_ownership;
         match agency.hand_off(&req) {
@@ -1647,7 +2128,13 @@ impl Composition {
                 // The hand-over happens at a barrier between ticks: it is caused by the commit record of the tick
                 // before it (NX-R01.T3; NEXUS §13: "Transfer authority at a barrier").
                 let commit_id = self.last_tick_committed_id();
-                self.journal(self.coordinator.tick(), event::AUTHORITY_TRANSFERRED, &req.operation_id, commit_id.into_iter().collect(), said);
+                self.journal(
+                    self.coordinator.tick(),
+                    event::AUTHORITY_TRANSFERRED,
+                    &req.operation_id,
+                    commit_id.into_iter().collect(),
+                    said,
+                );
                 if learnt {
                     self.agency_executors.insert(req.from_executor.clone());
                 }
@@ -1661,7 +2148,11 @@ impl Composition {
                     .filter(|((part_actor, op), grant)| {
                         name_refs.contains(&part_actor.as_str())
                             && grant.holder == req.from_executor
-                            && Self::operation_execution_owner(&self.ownership, Some(&name_refs), op) != Some(grant.holder.as_str())
+                            && Self::operation_execution_owner(
+                                &self.ownership,
+                                Some(&name_refs),
+                                op,
+                            ) != Some(grant.holder.as_str())
                     })
                     .map(|(k, _)| k.clone())
                     .collect();
@@ -1683,7 +2174,11 @@ impl Composition {
     /// Evaluates a narrative request against registered authority (AUTH-003, AUTH-004) and an optional
     /// decision callback (Rule 3). Without an explicit decision callback or direct-execution authority,
     /// motivation and direct-execution requests are refused by default.
-    pub fn handle_narrative_request<F>(&self, req: &NarrativeRequest, decide: Option<&mut F>) -> InterventionDecision
+    pub fn handle_narrative_request<F>(
+        &self,
+        req: &NarrativeRequest,
+        decide: Option<&mut F>,
+    ) -> InterventionDecision
     where
         F: FnMut(&NarrativeRequest) -> InterventionDecision,
     {
@@ -1692,7 +2187,9 @@ impl Composition {
             InterventionClass::EstablishOpportunity => InterventionDecision::Accept,
             InterventionClass::RequestMotivation => match decide {
                 Some(f) => f(req),
-                None => InterventionDecision::Refuse { reason: "NO_DECISION_HANDLER".into() },
+                None => InterventionDecision::Refuse {
+                    reason: "NO_DECISION_HANDLER".into(),
+                },
             },
             InterventionClass::DirectExecution => {
                 let assigned = match req.actor_id.as_deref() {
@@ -1712,7 +2209,9 @@ impl Composition {
                     }
                 };
                 if !assigned {
-                    return InterventionDecision::Refuse { reason: "NO_EXECUTION_AUTHORITY".into() };
+                    return InterventionDecision::Refuse {
+                        reason: "NO_EXECUTION_AUTHORITY".into(),
+                    };
                 }
                 match decide {
                     Some(f) => f(req),
@@ -1740,21 +2239,62 @@ impl Composition {
             (
                 "outstanding_requests",
                 Value::List(
-                    self.outstanding_requests.iter().map(OutstandingRequest::to_value).collect(),
+                    self.outstanding_requests
+                        .iter()
+                        .map(OutstandingRequest::to_value)
+                        .collect(),
                 ),
             ),
-            ("pending_outcomes", Value::List(self.pending_outcomes.iter().map(|op| op.as_str().into()).collect())),
-            ("owed_receipts", Value::List(self.owed_receipts.values().map(Receipt::to_value).collect())),
+            (
+                "pending_outcomes",
+                Value::List(
+                    self.pending_outcomes
+                        .iter()
+                        .map(|op| op.as_str().into())
+                        .collect(),
+                ),
+            ),
+            (
+                "owed_receipts",
+                Value::List(self.owed_receipts.values().map(Receipt::to_value).collect()),
+            ),
             ("coordinator", self.coordinator.to_value()),
             ("ownership", self.ownership.to_value()),
             (
                 "journals",
-                Value::map([(journal::COORDINATOR, self.coordinator_journal.to_value()), (journal::PRESENTATION, self.presentation_journal.to_value())]),
+                Value::map([
+                    (journal::COORDINATOR, self.coordinator_journal.to_value()),
+                    (journal::PRESENTATION, self.presentation_journal.to_value()),
+                ]),
             ),
-            ("journaled_suspended", Value::List(self.journaled_suspended.iter().map(|s| s.as_str().into()).collect())),
+            (
+                "journaled_suspended",
+                Value::List(
+                    self.journaled_suspended
+                        .iter()
+                        .map(|s| s.as_str().into())
+                        .collect(),
+                ),
+            ),
             ("wakes", self.wakes_value()),
-            ("agency_executors", Value::List(self.agency_executors.iter().map(|s| s.as_str().into()).collect())),
-            ("owed_commits", Value::List(self.owed_commits.iter().map(|s| s.as_str().into()).collect())),
+            (
+                "agency_executors",
+                Value::List(
+                    self.agency_executors
+                        .iter()
+                        .map(|s| s.as_str().into())
+                        .collect(),
+                ),
+            ),
+            (
+                "owed_commits",
+                Value::List(
+                    self.owed_commits
+                        .iter()
+                        .map(|s| s.as_str().into())
+                        .collect(),
+                ),
+            ),
             ("operation_scopes", self.operation_scopes_value()),
             ("identities", self.identities_value()),
             (
@@ -1774,11 +2314,34 @@ impl Composition {
                 ),
             ),
             ("partition_revocations", self.partition_revocations_value()),
-            ("intent_traces", Value::Map(self.intent_traces.iter().map(|(op, t)| (op.clone(), t.to_value())).collect())),
-            ("deferred_intents", Value::List(self.deferred_intents.iter().map(Intent::to_value).collect())),
+            (
+                "intent_traces",
+                Value::Map(
+                    self.intent_traces
+                        .iter()
+                        .map(|(op, t)| (op.clone(), t.to_value()))
+                        .collect(),
+                ),
+            ),
+            (
+                "deferred_intents",
+                Value::List(self.deferred_intents.iter().map(Intent::to_value).collect()),
+            ),
             // The limits the queues are bounded by (NEXUS §20), so a restored composition holds and drains its queues
             // under the same bounds (INT-03.T5). A checkpoint written before they were kept has none: the host's.
-            ("limits", Value::map([("max_in_flight", (self.coordinator.limits.max_in_flight as i64).into()), ("max_queue_depth", (self.coordinator.limits.max_queue_depth as i64).into())])),
+            (
+                "limits",
+                Value::map([
+                    (
+                        "max_in_flight",
+                        (self.coordinator.limits.max_in_flight as i64).into(),
+                    ),
+                    (
+                        "max_queue_depth",
+                        (self.coordinator.limits.max_queue_depth as i64).into(),
+                    ),
+                ]),
+            ),
         ]);
         ComponentCheckpoint {
             instance_id: self.coordinator.session_id.clone(),
@@ -1787,7 +2350,10 @@ impl Composition {
             content_hash: self.content_hash.clone(),
             state_hash: json::hash(&payload),
             frontier: Frontier {
-                revision: Revision(format!("{}:tx:{}", self.coordinator.session_id, self.tx_counter)),
+                revision: Revision(format!(
+                    "{}:tx:{}",
+                    self.coordinator.session_id, self.tx_counter
+                )),
                 cursor: self.world_cursor,
                 tick: self.coordinator.tick(),
             },
@@ -1806,22 +2372,38 @@ impl Composition {
     pub fn restore(&mut self, checkpoint: &Value) -> Result<()> {
         let c = ComponentCheckpoint::from_value(checkpoint)?;
         if c.engine_type != ENGINE_TYPE {
-            return Err(NexusError::new(ErrorCode::IncompatibleVersion, format!("not a coordinator checkpoint: engine type is {}", c.engine_type)));
+            return Err(NexusError::new(
+                ErrorCode::IncompatibleVersion,
+                format!(
+                    "not a coordinator checkpoint: engine type is {}",
+                    c.engine_type
+                ),
+            ));
         }
         if c.engine_version != env!("CARGO_PKG_VERSION") {
             return Err(NexusError::new(
                 ErrorCode::IncompatibleVersion,
-                format!("the coordinator checkpoint is of version {}; this composition is {}", c.engine_version, env!("CARGO_PKG_VERSION")),
+                format!(
+                    "the coordinator checkpoint is of version {}; this composition is {}",
+                    c.engine_version,
+                    env!("CARGO_PKG_VERSION")
+                ),
             ));
         }
         if c.instance_id != self.coordinator.session_id {
             return Err(NexusError::new(
                 ErrorCode::IncompatibleVersion,
-                format!("the coordinator checkpoint is of session {}; this composition is {}", c.instance_id, self.coordinator.session_id),
+                format!(
+                    "the coordinator checkpoint is of session {}; this composition is {}",
+                    c.instance_id, self.coordinator.session_id
+                ),
             ));
         }
         if json::hash(&c.payload) != c.state_hash {
-            return Err(NexusError::new(ErrorCode::InvalidSchema, "coordinator checkpoint checksum mismatch"));
+            return Err(NexusError::new(
+                ErrorCode::InvalidSchema,
+                "coordinator checkpoint checksum mismatch",
+            ));
         }
         if self.tx_counter != 0 || self.coordinator.tick() != 0 {
             return Err(NexusError::new(ErrorCode::InvalidTransition, "a coordinator checkpoint restores into a new composition, not one that has stepped (NEXUS §18)"));
@@ -1833,11 +2415,23 @@ impl Composition {
             ));
         }
         let p = &c.payload;
-        let count = |key: &str| u64::try_from(req_int(p, key)?).map_err(|_| NexusError::new(ErrorCode::InvalidSchema, format!("{key} must not be negative")));
+        let count = |key: &str| {
+            u64::try_from(req_int(p, key)?).map_err(|_| {
+                NexusError::new(
+                    ErrorCode::InvalidSchema,
+                    format!("{key} must not be negative"),
+                )
+            })
+        };
         let world_cursor = count("world_cursor")?;
         let tx_counter = count("tx_counter")?;
         let mut outstanding_requests = Vec::new();
-        for o in req(p, "outstanding_requests")?.as_list().ok_or_else(|| NexusError::new(ErrorCode::InvalidSchema, "outstanding_requests must be a list"))? {
+        for o in req(p, "outstanding_requests")?.as_list().ok_or_else(|| {
+            NexusError::new(
+                ErrorCode::InvalidSchema,
+                "outstanding_requests must be a list",
+            )
+        })? {
             outstanding_requests.push(OutstandingRequest::from_value(o)?);
         }
         let pending_outcomes = str_list(p, "pending_outcomes")?;
@@ -1852,7 +2446,12 @@ impl Composition {
                     owed_receipts.insert(r.operation_id.clone(), r);
                 }
             }
-            Some(_) => return Err(NexusError::new(ErrorCode::InvalidSchema, "owed_receipts must be a list")),
+            Some(_) => {
+                return Err(NexusError::new(
+                    ErrorCode::InvalidSchema,
+                    "owed_receipts must be a list",
+                ))
+            }
         }
         let ownership = OwnershipMap::from_value(req(p, "ownership")?)?;
         let mut coordinator = self.coordinator.clone();
@@ -1876,13 +2475,23 @@ impl Composition {
         let agency_executors: Option<BTreeSet<String>> = match p.get("agency_executors") {
             None | Some(Value::Null) => None,
             Some(Value::List(_)) => Some(str_list(p, "agency_executors")?.into_iter().collect()),
-            Some(_) => return Err(NexusError::new(ErrorCode::InvalidSchema, "agency_executors must be a list")),
+            Some(_) => {
+                return Err(NexusError::new(
+                    ErrorCode::InvalidSchema,
+                    "agency_executors must be a list",
+                ))
+            }
         };
         // The agency's commits owed (NX-03.T4). A checkpoint written before they were kept has none.
         let owed_commits = match p.get("owed_commits") {
             None | Some(Value::Null) => Vec::new(),
             Some(Value::List(_)) => str_list(p, "owed_commits")?,
-            Some(_) => return Err(NexusError::new(ErrorCode::InvalidSchema, "owed_commits must be a list")),
+            Some(_) => {
+                return Err(NexusError::new(
+                    ErrorCode::InvalidSchema,
+                    "owed_commits must be a list",
+                ))
+            }
         };
         // What B3 fences by (NX-01.T2): the families each operation type writes and the actors' identities, kept with
         // the hand-overs they fence, so that a restored composition refuses what the saved one refused. A checkpoint
@@ -1904,7 +2513,8 @@ impl Composition {
         // before they were kept has none.
         let mut execution_partitions = BTreeMap::new();
         let mut seen_partitions = BTreeSet::new();
-        let effective_agency_executors = agency_executors.as_ref().unwrap_or(&self.agency_executors);
+        let effective_agency_executors =
+            agency_executors.as_ref().unwrap_or(&self.agency_executors);
         let mut partition_revocations = match p.get("partition_revocations") {
             None | Some(Value::Null) => BTreeSet::new(),
             Some(v) => Self::partition_revocations_from(v)?,
@@ -1913,16 +2523,34 @@ impl Composition {
         let (limit_in_flight, limit_depth) = match p.get("limits") {
             None | Some(Value::Null) => (None, None),
             Some(l) => {
-                let count = |key: &str| usize::try_from(req_int(l, key)?).map_err(|_| NexusError::new(ErrorCode::InvalidSchema, format!("limits.{key} must not be negative")));
-                (Some(count("max_in_flight")?), Some(count("max_queue_depth")?))
+                let count = |key: &str| {
+                    usize::try_from(req_int(l, key)?).map_err(|_| {
+                        NexusError::new(
+                            ErrorCode::InvalidSchema,
+                            format!("limits.{key} must not be negative"),
+                        )
+                    })
+                };
+                (
+                    Some(count("max_in_flight")?),
+                    Some(count("max_queue_depth")?),
+                )
             }
         };
         // The intents deferred at B3 by the queue depth (INT-03.T5). A checkpoint written before they were kept has
         // none.
         let deferred_intents: VecDeque<Intent> = match p.get("deferred_intents") {
             None | Some(Value::Null) => VecDeque::new(),
-            Some(Value::List(l)) => l.iter().map(Intent::from_value).collect::<Result<VecDeque<_>>>()?,
-            Some(_) => return Err(NexusError::new(ErrorCode::InvalidSchema, "deferred_intents must be a list")),
+            Some(Value::List(l)) => l
+                .iter()
+                .map(Intent::from_value)
+                .collect::<Result<VecDeque<_>>>()?,
+            Some(_) => {
+                return Err(NexusError::new(
+                    ErrorCode::InvalidSchema,
+                    "deferred_intents must be a list",
+                ))
+            }
         };
         // The traces of the operations whose receipts are owed (NX-R01.T3). A checkpoint written before they were kept
         // has none: the receipts are then correlated by their operation id, as before.
@@ -1934,7 +2562,12 @@ impl Composition {
                     intent_traces.insert(op.clone(), IntentTrace::from_value(t)?);
                 }
             }
-            Some(_) => return Err(NexusError::new(ErrorCode::InvalidSchema, "intent_traces must be an object")),
+            Some(_) => {
+                return Err(NexusError::new(
+                    ErrorCode::InvalidSchema,
+                    "intent_traces must be an object",
+                ))
+            }
         }
         match p.get("execution_partitions") {
             None | Some(Value::Null) => {}
@@ -1945,15 +2578,26 @@ impl Composition {
                     let epoch = u64::try_from(req_int(entry, "epoch")?)
                         .ok()
                         .filter(|&e| e >= 1)
-                        .ok_or_else(|| NexusError::new(ErrorCode::InvalidSchema, "execution_partitions epoch must be a positive integer"))?;
+                        .ok_or_else(|| {
+                            NexusError::new(
+                                ErrorCode::InvalidSchema,
+                                "execution_partitions epoch must be a positive integer",
+                            )
+                        })?;
                     if actor.is_empty() || operation.is_empty() {
-                        return Err(NexusError::new(ErrorCode::InvalidSchema, "execution_partitions entry requires non-empty actor and operation"));
+                        return Err(NexusError::new(
+                            ErrorCode::InvalidSchema,
+                            "execution_partitions entry requires non-empty actor and operation",
+                        ));
                     }
                     let key = (actor, operation);
                     if !seen_partitions.insert(key.clone()) {
                         return Err(NexusError::new(
                             ErrorCode::DuplicateConflict,
-                            format!("execution_partitions lists duplicate entry for ({}, {})", key.0, key.1),
+                            format!(
+                                "execution_partitions lists duplicate entry for ({}, {})",
+                                key.0, key.1
+                            ),
                         ));
                     }
                     match entry.get("holder") {
@@ -1961,14 +2605,29 @@ impl Composition {
                             // An agency executor is never an external execution holder, and a key already queued in
                             // `partition_revocations` stays queued for revocation (fail-closed, I-14).
                             if partition_revocations.contains(&key)
-                                || Self::is_agency_holder(self.agency_scope.as_deref(), effective_agency_executors, h)
+                                || Self::is_agency_holder(
+                                    self.agency_scope.as_deref(),
+                                    effective_agency_executors,
+                                    h,
+                                )
                             {
                                 partition_revocations.insert(key);
                             } else {
-                                execution_partitions.insert(key, PartitionGrant { holder: h.clone(), epoch });
+                                execution_partitions.insert(
+                                    key,
+                                    PartitionGrant {
+                                        holder: h.clone(),
+                                        epoch,
+                                    },
+                                );
                             }
                         }
-                        Some(_) => return Err(NexusError::new(ErrorCode::InvalidSchema, "execution_partitions holder must be a non-empty string")),
+                        Some(_) => {
+                            return Err(NexusError::new(
+                                ErrorCode::InvalidSchema,
+                                "execution_partitions holder must be a non-empty string",
+                            ))
+                        }
                         // Pre-round-7 (`9170fdf`) checkpoints omitted `holder`. Neither restored `ownership` (which
                         // records only the post-change holder) nor the world's coordinated lease checkpoint (which
                         // records only `<session>:narrative`, not which graph or executor authorized it) establishes
@@ -1983,12 +2642,24 @@ impl Composition {
                     }
                 }
             }
-            Some(_) => return Err(NexusError::new(ErrorCode::InvalidSchema, "execution_partitions must be a list")),
+            Some(_) => {
+                return Err(NexusError::new(
+                    ErrorCode::InvalidSchema,
+                    "execution_partitions must be a list",
+                ))
+            }
         }
         let journaled_suspended: BTreeSet<String> = match p.get("journaled_suspended") {
-            None | Some(Value::Null) => coordinator.suspended_scopes().map(str::to_string).collect(),
+            None | Some(Value::Null) => {
+                coordinator.suspended_scopes().map(str::to_string).collect()
+            }
             Some(Value::List(_)) => str_list(p, "journaled_suspended")?.into_iter().collect(),
-            Some(_) => return Err(NexusError::new(ErrorCode::InvalidSchema, "journaled_suspended must be a list")),
+            Some(_) => {
+                return Err(NexusError::new(
+                    ErrorCode::InvalidSchema,
+                    "journaled_suspended must be a list",
+                ))
+            }
         };
         self.coordinator_journal = coordinator_journal;
         self.presentation_journal = presentation_journal;
@@ -2032,8 +2703,13 @@ impl Composition {
     /// tick that fails after B0 and before the world commits (NEXUS §11: "Commit the associated A-Life decision state
     /// only when PWSE commits the tick; otherwise discard or restore it"). The abort's own error is not raised over
     /// the tick's.
-    fn abort_tx<'a, 'b: 'a>(&mut self, tx_id: &str, agency: Option<&'a mut (dyn DecisionCollector + 'b)>) {
-        self.coordinator.record_tx_decision(tx_id, TxDecision::Aborted);
+    fn abort_tx<'a, 'b: 'a>(
+        &mut self,
+        tx_id: &str,
+        agency: Option<&'a mut (dyn DecisionCollector + 'b)>,
+    ) {
+        self.coordinator
+            .record_tx_decision(tx_id, TxDecision::Aborted);
         if let Some(ag) = agency {
             let _ = ag.abort_decisions(tx_id);
         }
@@ -2056,7 +2732,11 @@ impl Composition {
                         Err(e) => e.code.as_str().into(),
                     }
                 };
-                Value::map([("operation_id", r.operation_id.as_str().into()), ("status", r.status.as_str().into()), ("cancel", cancel)])
+                Value::map([
+                    ("operation_id", r.operation_id.as_str().into()),
+                    ("status", r.status.as_str().into()),
+                    ("cancel", cancel),
+                ])
             })
             .collect()
     }
@@ -2065,19 +2745,32 @@ impl Composition {
     /// written between ticks (a hand-over, NEXUS §13) cites as its cause.
     fn last_tick_committed_id(&self) -> Option<String> {
         let head = self.coordinator_journal.frontier().cursor;
-        let page = self.coordinator_journal.read(0, Some(head), &EventFilter::of_type(event::TICK_COMMITTED), &Observer::unrestricted("coordinator"), usize::MAX).ok()?;
+        let page = self
+            .coordinator_journal
+            .read(
+                0,
+                Some(head),
+                &EventFilter::of_type(event::TICK_COMMITTED),
+                &Observer::unrestricted("coordinator"),
+                usize::MAX,
+            )
+            .ok()?;
         page.events.last().map(|e| e.event_id.clone())
     }
 
     /// Whether a narrative epoch's result reports a gap in the world's event stream: its `history_gap` flag, or
     /// `code` `HISTORY_GAP` (OMEN 22.2 names it either way).
     fn history_gap(epoch: &Value) -> bool {
-        epoch.get("history_gap").and_then(Value::as_bool) == Some(true) || epoch.get("code").and_then(Value::as_str) == Some(ErrorCode::HistoryGap.as_str())
+        epoch.get("history_gap").and_then(Value::as_bool) == Some(true)
+            || epoch.get("code").and_then(Value::as_str) == Some(ErrorCode::HistoryGap.as_str())
     }
 
     /// The refusal of a write to a world whose clock is observed.
     fn observed_world() -> NexusError {
-        NexusError::new(ErrorCode::NotAuthorised, "the world's clock is observed: it is read, and takes no intent (NEXUS §3)")
+        NexusError::new(
+            ErrorCode::NotAuthorised,
+            "the world's clock is observed: it is read, and takes no intent (NEXUS §3)",
+        )
     }
 
     /// Tells the narrative that its request is over and failed, as a task result (NEXUS §12.3), and gives the routed
@@ -2092,12 +2785,22 @@ impl Composition {
         let payload = Value::map([
             ("request_id", request_id.into()),
             ("status", "failed".into()),
-            ("result", Value::map([("code", e.code.as_str().into()), ("message", e.message.as_str().into())])),
+            (
+                "result",
+                Value::map([
+                    ("code", e.code.as_str().into()),
+                    ("message", e.message.as_str().into()),
+                ]),
+            ),
         ]);
         if let Some(nar) = narrative {
             let input_op_id = format!("{operation_id}:result");
             nar.submit_narrative_input(&input_op_id, INPUT_RECORD_TASK_RESULT, payload.clone())?;
-            narrative_inputs.push(RecordedNarrativeInput { operation_id: input_op_id, input_type: INPUT_RECORD_TASK_RESULT.into(), payload });
+            narrative_inputs.push(RecordedNarrativeInput {
+                operation_id: input_op_id,
+                input_type: INPUT_RECORD_TASK_RESULT.into(),
+                payload,
+            });
         }
         Ok(Value::map([
             ("request_id", request_id.into()),
@@ -2114,19 +2817,34 @@ impl Composition {
     /// continue is `HISTORY_GAP`, with what was wrong in the details.
     fn page_continues(after: Cursor, page: &crate::provider::EventPage) -> Result<()> {
         let gap = |what: String| {
-            Err(NexusError::new(ErrorCode::HistoryGap, format!("the page read from cursor {after} does not continue from it: {what}"))
-                .with_details(Value::map([("after", (after as i64).into()), ("next_cursor", (page.next_cursor as i64).into())])))
+            Err(NexusError::new(
+                ErrorCode::HistoryGap,
+                format!("the page read from cursor {after} does not continue from it: {what}"),
+            )
+            .with_details(Value::map([
+                ("after", (after as i64).into()),
+                ("next_cursor", (page.next_cursor as i64).into()),
+            ])))
         };
         if page.next_cursor < after {
-            return gap(format!("its next cursor {} is before the cursor", page.next_cursor));
+            return gap(format!(
+                "its next cursor {} is before the cursor",
+                page.next_cursor
+            ));
         }
         let mut last = after;
         for e in &page.events {
             if e.sequence <= last {
-                return gap(format!("event {} has sequence {}, not after {last}", e.event_id, e.sequence));
+                return gap(format!(
+                    "event {} has sequence {}, not after {last}",
+                    e.event_id, e.sequence
+                ));
             }
             if e.sequence > page.next_cursor {
-                return gap(format!("event {} has sequence {}, beyond the page's next cursor {}", e.event_id, e.sequence, page.next_cursor));
+                return gap(format!(
+                    "event {} has sequence {}, beyond the page's next cursor {}",
+                    e.event_id, e.sequence, page.next_cursor
+                ));
             }
             last = e.sequence;
         }
@@ -2164,7 +2882,10 @@ impl Composition {
             native => BTreeMap::from([("native".to_string(), native)]),
         };
         details.insert("cancelled".into(), Value::List(cancelled));
-        NexusError { details: Value::Map(details), ..e }
+        NexusError {
+            details: Value::Map(details),
+            ..e
+        }
     }
 
     /// Drives one coordinated tick through barriers B0–B7 (NEXUS §11, I-07 to I-10).
@@ -2215,7 +2936,16 @@ impl Composition {
     where
         W: Provider + Advance,
     {
-        self.step_tick_inner(None, world, agency, narrative, observer, target_tick, budget, &mut StepTrace::default())
+        self.step_tick_inner(
+            None,
+            world,
+            agency,
+            narrative,
+            observer,
+            target_tick,
+            budget,
+            &mut StepTrace::default(),
+        )
     }
 
     /// Drives one coordinated tick on behalf of `caller` (NEXUS §11).
@@ -2234,7 +2964,16 @@ impl Composition {
     where
         W: Provider + Advance,
     {
-        self.step_tick_inner(Some(caller), world, agency, narrative, observer, target_tick, budget, &mut StepTrace::default())
+        self.step_tick_inner(
+            Some(caller),
+            world,
+            agency,
+            narrative,
+            observer,
+            target_tick,
+            budget,
+            &mut StepTrace::default(),
+        )
     }
 
     /// Advances the composition to `target_tick` one world tick at a time, so that a host stepping by any interval gets
@@ -2265,17 +3004,35 @@ impl Composition {
         W: Provider + Advance,
     {
         if target_tick <= self.coordinator.tick() {
-            return self.step_tick_inner(caller, world, agency, narrative, observer, target_tick, budget, &mut StepTrace::default()).map(|r| vec![r]);
+            return self
+                .step_tick_inner(
+                    caller,
+                    world,
+                    agency,
+                    narrative,
+                    observer,
+                    target_tick,
+                    budget,
+                    &mut StepTrace::default(),
+                )
+                .map(|r| vec![r]);
         }
         let unit = self.world_tick_unit.max(1) as i64;
         let mut reports = Vec::new();
         while self.coordinator.tick() < target_tick {
             // Where the run stands: the coordinator's tick, or the world's when the composition joined it later.
-            let world_at = world.get_frontier(journal::WORLD)?.tick.saturating_mul(unit);
+            let world_at = world
+                .get_frontier(journal::WORLD)?
+                .tick
+                .saturating_mul(unit);
             let from = self.coordinator.tick().max(world_at);
             // The next world tick after `from`, on the world's own grid; never past the target.
             let next_world_tick = (from + 1) + (unit - (from + 1).rem_euclid(unit)) % unit;
-            let next = if from >= target_tick { target_tick } else { next_world_tick.min(target_tick) };
+            let next = if from >= target_tick {
+                target_tick
+            } else {
+                next_world_tick.min(target_tick)
+            };
             let ag: Option<&mut dyn DecisionCollector> = match agency {
                 Some(ref mut a) => Some(&mut **a),
                 None => None,
@@ -2284,14 +3041,27 @@ impl Composition {
                 Some(ref mut n) => Some(&mut **n),
                 None => None,
             };
-            reports.push(self.step_tick_inner(caller, world, ag, nar, observer, next, budget, &mut StepTrace::default())?);
+            reports.push(self.step_tick_inner(
+                caller,
+                world,
+                ag,
+                nar,
+                observer,
+                next,
+                budget,
+                &mut StepTrace::default(),
+            )?);
         }
         Ok(reports)
     }
 
     /// The canonical hash of the coordinator's component as [`checkpoint`](Self::checkpoint) writes it.
     fn coordinator_hash(&self) -> String {
-        self.checkpoint().get("state_hash").and_then(Value::as_str).unwrap_or_default().to_string()
+        self.checkpoint()
+            .get("state_hash")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_string()
     }
 
     /// What decides which part takes part in a step, as it stands (NEXUS §19: "scheduling order"): the clock's
@@ -2304,15 +3074,58 @@ impl Composition {
         let count = |n: usize| Value::from(n.min(i64::MAX as usize) as i64);
         Value::map([
             ("profile", self.profile.to_value()),
-            ("clock_owner", self.coordinator.clock_owner().map(Value::from).unwrap_or(Value::Null)),
+            (
+                "clock_owner",
+                self.coordinator
+                    .clock_owner()
+                    .map(Value::from)
+                    .unwrap_or(Value::Null),
+            ),
             ("schedules", self.schedules_value()),
             ("wakes", self.wakes_value()),
-            ("suspended_scopes", Value::List(self.coordinator.suspended_scopes().map(Value::from).collect())),
-            ("limits", Value::map([("max_in_flight", count(self.coordinator.limits.max_in_flight)), ("max_queue_depth", count(self.coordinator.limits.max_queue_depth))])),
+            (
+                "suspended_scopes",
+                Value::List(
+                    self.coordinator
+                        .suspended_scopes()
+                        .map(Value::from)
+                        .collect(),
+                ),
+            ),
+            (
+                "limits",
+                Value::map([
+                    (
+                        "max_in_flight",
+                        count(self.coordinator.limits.max_in_flight),
+                    ),
+                    (
+                        "max_queue_depth",
+                        count(self.coordinator.limits.max_queue_depth),
+                    ),
+                ]),
+            ),
             ("ownership", self.ownership.to_value()),
-            ("journal_retention", count(self.coordinator_journal.retention())),
-            ("decision_observer", self.decision_observer.as_ref().map(Observer::to_value).unwrap_or(Value::Null)),
-            ("agency_executors", Value::List(self.agency_executors.iter().map(|s| s.as_str().into()).collect())),
+            (
+                "journal_retention",
+                count(self.coordinator_journal.retention()),
+            ),
+            (
+                "decision_observer",
+                self.decision_observer
+                    .as_ref()
+                    .map(Observer::to_value)
+                    .unwrap_or(Value::Null),
+            ),
+            (
+                "agency_executors",
+                Value::List(
+                    self.agency_executors
+                        .iter()
+                        .map(|s| s.as_str().into())
+                        .collect(),
+                ),
+            ),
             ("operation_scopes", self.operation_scopes_value()),
             ("identities", self.identities_value()),
             ("partition_revocations", self.partition_revocations_value()),
@@ -2324,7 +3137,12 @@ impl Composition {
         Value::List(
             self.partition_revocations
                 .iter()
-                .map(|(actor, operation)| Value::map([("actor", actor.as_str().into()), ("operation", operation.as_str().into())]))
+                .map(|(actor, operation)| {
+                    Value::map([
+                        ("actor", actor.as_str().into()),
+                        ("operation", operation.as_str().into()),
+                    ])
+                })
                 .collect(),
         )
     }
@@ -2332,12 +3150,20 @@ impl Composition {
     /// Reads what [`partition_revocations_value`](Self::partition_revocations_value) wrote.
     fn partition_revocations_from(v: &Value) -> Result<BTreeSet<(String, String)>> {
         let mut revocations = BTreeSet::new();
-        let list = v.as_list().ok_or_else(|| NexusError::new(ErrorCode::InvalidSchema, "partition_revocations must be a list"))?;
+        let list = v.as_list().ok_or_else(|| {
+            NexusError::new(
+                ErrorCode::InvalidSchema,
+                "partition_revocations must be a list",
+            )
+        })?;
         for entry in list {
             let actor = req_str(entry, "actor")?;
             let operation = req_str(entry, "operation")?;
             if actor.is_empty() || operation.is_empty() {
-                return Err(NexusError::new(ErrorCode::InvalidSchema, "partition_revocations entry requires non-empty actor and operation"));
+                return Err(NexusError::new(
+                    ErrorCode::InvalidSchema,
+                    "partition_revocations entry requires non-empty actor and operation",
+                ));
             }
             revocations.insert((actor, operation));
         }
@@ -2346,21 +3172,51 @@ impl Composition {
 
     /// The state families each operation type writes, by operation type.
     fn operation_scopes_value(&self) -> Value {
-        Value::Map(self.operation_scopes.iter().map(|(op, scopes)| (op.clone(), Value::List(scopes.iter().map(|s| s.as_str().into()).collect()))).collect())
+        Value::Map(
+            self.operation_scopes
+                .iter()
+                .map(|(op, scopes)| {
+                    (
+                        op.clone(),
+                        Value::List(scopes.iter().map(|s| s.as_str().into()).collect()),
+                    )
+                })
+                .collect(),
+        )
     }
 
     /// The actors' identities: world entity -> actor.
     fn identities_value(&self) -> Value {
-        Value::Map(self.identities.iter().map(|(entity, actor)| (entity.clone(), actor.as_str().into())).collect())
+        Value::Map(
+            self.identities
+                .iter()
+                .map(|(entity, actor)| (entity.clone(), actor.as_str().into()))
+                .collect(),
+        )
     }
 
     /// Reads what [`operation_scopes_value`](Self::operation_scopes_value) wrote.
     fn operation_scopes_from(v: &Value) -> Result<BTreeMap<String, Vec<String>>> {
-        let invalid = |m: &str| NexusError::new(ErrorCode::InvalidSchema, format!("operation_scopes: {m}"));
+        let invalid =
+            |m: &str| NexusError::new(ErrorCode::InvalidSchema, format!("operation_scopes: {m}"));
         let mut operation_scopes = BTreeMap::new();
-        for (op, scopes) in v.as_map().ok_or_else(|| invalid("an object by operation type"))? {
-            let list = scopes.as_list().ok_or_else(|| invalid("an operation's scopes are a list"))?;
-            operation_scopes.insert(op.clone(), list.iter().map(|s| s.as_str().map(str::to_string).ok_or_else(|| invalid("a scope is text"))).collect::<Result<Vec<_>>>()?);
+        for (op, scopes) in v
+            .as_map()
+            .ok_or_else(|| invalid("an object by operation type"))?
+        {
+            let list = scopes
+                .as_list()
+                .ok_or_else(|| invalid("an operation's scopes are a list"))?;
+            operation_scopes.insert(
+                op.clone(),
+                list.iter()
+                    .map(|s| {
+                        s.as_str()
+                            .map(str::to_string)
+                            .ok_or_else(|| invalid("a scope is text"))
+                    })
+                    .collect::<Result<Vec<_>>>()?,
+            );
         }
         Ok(operation_scopes)
     }
@@ -2369,14 +3225,20 @@ impl Composition {
     /// Rejects non-object values, non-string or empty entity/actor names (`InvalidSchema`), and two world entities
     /// mapped to the same actor id (`DuplicateConflict`), matching [`register_identity`](Self::register_identity).
     fn identities_from(v: &Value) -> Result<BTreeMap<String, String>> {
-        let invalid = |m: &str| NexusError::new(ErrorCode::InvalidSchema, format!("identities: {m}"));
+        let invalid =
+            |m: &str| NexusError::new(ErrorCode::InvalidSchema, format!("identities: {m}"));
         let mut identities = BTreeMap::new();
         let mut seen_actors: BTreeMap<String, String> = BTreeMap::new();
-        for (entity, actor) in v.as_map().ok_or_else(|| invalid("an object by world entity"))? {
+        for (entity, actor) in v
+            .as_map()
+            .ok_or_else(|| invalid("an object by world entity"))?
+        {
             if entity.is_empty() {
                 return Err(invalid("a world entity name must not be empty"));
             }
-            let actor = actor.as_str().ok_or_else(|| invalid("an identity's actor is text"))?;
+            let actor = actor
+                .as_str()
+                .ok_or_else(|| invalid("an identity's actor is text"))?;
             if actor.is_empty() {
                 return Err(invalid("an identity's actor must not be empty"));
             }
@@ -2394,7 +3256,10 @@ impl Composition {
     /// The parts' intervals, by part name.
     fn schedules_value(&self) -> Value {
         let mut schedules = BTreeMap::new();
-        for (part, schedule) in [(ScheduledPart::Agency, &self.agency_schedule), (ScheduledPart::Narrative, &self.narrative_schedule)] {
+        for (part, schedule) in [
+            (ScheduledPart::Agency, &self.agency_schedule),
+            (ScheduledPart::Narrative, &self.narrative_schedule),
+        ] {
             if let Some(s) = schedule {
                 schedules.insert(part.as_str().to_string(), s.to_value());
             }
@@ -2404,21 +3269,43 @@ impl Composition {
 
     /// The wakes owed, by part name, each with its reasons in the order asked.
     fn wakes_value(&self) -> Value {
-        Value::Map(self.pending_wakes.iter().map(|(part, reasons)| (part.as_str().to_string(), Value::List(reasons.iter().map(|r| r.as_str().into()).collect()))).collect())
+        Value::Map(
+            self.pending_wakes
+                .iter()
+                .map(|(part, reasons)| {
+                    (
+                        part.as_str().to_string(),
+                        Value::List(reasons.iter().map(|r| r.as_str().into()).collect()),
+                    )
+                })
+                .collect(),
+        )
     }
 
     /// Reads what [`schedules_value`](Self::schedules_value) wrote: the agency's and the narrative's interval.
     fn schedules_from(v: &Value) -> Result<(Option<PartSchedule>, Option<PartSchedule>)> {
-        let schedule = |part: ScheduledPart| v.get(part.as_str()).map(PartSchedule::from_value).transpose();
-        Ok((schedule(ScheduledPart::Agency)?, schedule(ScheduledPart::Narrative)?))
+        let schedule = |part: ScheduledPart| {
+            v.get(part.as_str())
+                .map(PartSchedule::from_value)
+                .transpose()
+        };
+        Ok((
+            schedule(ScheduledPart::Agency)?,
+            schedule(ScheduledPart::Narrative)?,
+        ))
     }
 
     /// Reads what [`wakes_value`](Self::wakes_value) wrote.
     fn wakes_from(v: &Value) -> Result<BTreeMap<ScheduledPart, Vec<String>>> {
         let invalid = |m: &str| NexusError::new(ErrorCode::InvalidSchema, format!("wakes: {m}"));
         let mut pending_wakes = BTreeMap::new();
-        for part in v.as_map().ok_or_else(|| invalid("an object by part"))?.keys() {
-            let scheduled = ScheduledPart::parse(part).ok_or_else(|| invalid("a wake is the agency's or the narrative's"))?;
+        for part in v
+            .as_map()
+            .ok_or_else(|| invalid("an object by part"))?
+            .keys()
+        {
+            let scheduled = ScheduledPart::parse(part)
+                .ok_or_else(|| invalid("a wake is the agency's or the narrative's"))?;
             pending_wakes.insert(scheduled, str_list(v, part)?);
         }
         Ok(pending_wakes)
@@ -2431,15 +3318,27 @@ impl Composition {
     /// this composition's, each canonical JSON (`null` where one has none). Only the fields the record holds are
     /// compared (a record made before a field was kept says nothing of it); the observer the agency declares is the
     /// agency's, not the host's, and is not compared.
-    fn scheduling_divergence<W>(&self, recorded: &Value, tick: Tick, entry: usize, world: &W) -> Result<Option<Divergence>>
+    fn scheduling_divergence<W>(
+        &self,
+        recorded: &Value,
+        tick: Tick,
+        entry: usize,
+        world: &W,
+    ) -> Result<Option<Divergence>>
     where
         W: Provider + ?Sized,
     {
         let actual = self.scheduling();
         let Some(expected) = recorded.as_map() else {
-            return Err(NexusError::new(ErrorCode::InvalidSchema, "a recorded step's scheduling is an object"));
+            return Err(NexusError::new(
+                ErrorCode::InvalidSchema,
+                "a recorded step's scheduling is an object",
+            ));
         };
-        for (field, want) in expected.iter().filter(|(k, _)| k.as_str() != AGENCY_OBSERVER) {
+        for (field, want) in expected
+            .iter()
+            .filter(|(k, _)| k.as_str() != AGENCY_OBSERVER)
+        {
             let have = actual.get(field).cloned().unwrap_or(Value::Null);
             if *want == have {
                 continue;
@@ -2447,32 +3346,64 @@ impl Composition {
             let (input, want, have) = match (want.as_map(), have.as_map()) {
                 (Some(w), Some(h)) => {
                     let keys: BTreeSet<&String> = w.keys().chain(h.keys()).collect();
-                    let key = keys.into_iter().find(|k| w.get(*k) != h.get(*k)).expect("two maps that differ differ at a key");
-                    (format!("{field} {key}"), w.get(key).cloned().unwrap_or(Value::Null), h.get(key).cloned().unwrap_or(Value::Null))
+                    let key = keys
+                        .into_iter()
+                        .find(|k| w.get(*k) != h.get(*k))
+                        .expect("two maps that differ differ at a key");
+                    (
+                        format!("{field} {key}"),
+                        w.get(key).cloned().unwrap_or(Value::Null),
+                        h.get(key).cloned().unwrap_or(Value::Null),
+                    )
                 }
                 _ => (field.clone(), want.clone(), have),
             };
-            let report = DivergenceReport { tick, component: "scheduling".into(), expected: json::encode(&want), actual: json::encode(&have), first_differing_event: None, first_differing_receipt: None };
-            return Ok(Some(Divergence { report, entry: Some(entry), expected_frontier: None, actual_frontier: Some(world.get_frontier(journal::WORLD)?), input: Some(input) }));
+            let report = DivergenceReport {
+                tick,
+                component: "scheduling".into(),
+                expected: json::encode(&want),
+                actual: json::encode(&have),
+                first_differing_event: None,
+                first_differing_receipt: None,
+            };
+            return Ok(Some(Divergence {
+                report,
+                entry: Some(entry),
+                expected_frontier: None,
+                actual_frontier: Some(world.get_frontier(journal::WORLD)?),
+                input: Some(input),
+            }));
         }
         Ok(None)
     }
 
     /// Sets what [`scheduling`](Self::scheduling) wrote (the record-driven replay, NEXUS §19).
     fn apply_scheduling(&mut self, v: &Value) -> Result<()> {
-        let invalid = |m: &str| NexusError::new(ErrorCode::InvalidSchema, format!("a recorded step's scheduling: {m}"));
+        let invalid = |m: &str| {
+            NexusError::new(
+                ErrorCode::InvalidSchema,
+                format!("a recorded step's scheduling: {m}"),
+            )
+        };
         let clock_owner = match v.get("clock_owner") {
             None | Some(Value::Null) => None,
-            Some(o) => Some(o.as_str().ok_or_else(|| invalid("clock_owner is text or null"))?.to_string()),
+            Some(o) => Some(
+                o.as_str()
+                    .ok_or_else(|| invalid("clock_owner is text or null"))?
+                    .to_string(),
+            ),
         };
         let (agency_schedule, narrative_schedule) = Self::schedules_from(req(v, "schedules")?)?;
         let pending_wakes = Self::wakes_from(req(v, "wakes")?)?;
         let suspended: BTreeSet<String> = str_list(v, "suspended_scopes")?.into_iter().collect();
         let limits = req(v, "limits")?;
-        let count = |key: &str| usize::try_from(req_int(limits, key)?).map_err(|_| invalid("a limit is not negative"));
+        let count = |key: &str| {
+            usize::try_from(req_int(limits, key)?).map_err(|_| invalid("a limit is not negative"))
+        };
         let (max_in_flight, max_queue_depth) = (count("max_in_flight")?, count("max_queue_depth")?);
         let ownership = OwnershipMap::from_value(req(v, "ownership")?)?;
-        let retention = usize::try_from(req_int(v, "journal_retention")?).map_err(|_| invalid("journal_retention is positive"))?;
+        let retention = usize::try_from(req_int(v, "journal_retention")?)
+            .map_err(|_| invalid("journal_retention is positive"))?;
         // A record made before the decision observer was kept has none: the agency's own id, no policy.
         let decision_observer = match v.get("decision_observer") {
             None | Some(Value::Null) => None,
@@ -2519,7 +3450,11 @@ impl Composition {
         self.agency_schedule = agency_schedule;
         self.narrative_schedule = narrative_schedule;
         self.pending_wakes = pending_wakes;
-        let now: Vec<String> = self.coordinator.suspended_scopes().map(str::to_string).collect();
+        let now: Vec<String> = self
+            .coordinator
+            .suspended_scopes()
+            .map(str::to_string)
+            .collect();
         for scope in now.iter().filter(|s| !suspended.contains(*s)) {
             self.coordinator.resume_scope(scope);
         }
@@ -2558,7 +3493,12 @@ impl Composition {
     /// record may begin at any tick. Its entries are written by the recorded calls:
     /// [`step_tick_recorded`](Self::step_tick_recorded), [`submit_recorded`](Self::submit_recorded),
     /// [`hand_off_recorded`](Self::hand_off_recorded) and [`present_recorded`](Self::present_recorded).
-    pub fn begin_run<W>(&self, world: &W, content_versions: BTreeMap<String, String>, random_state: Value) -> Result<RunRecord>
+    pub fn begin_run<W>(
+        &self,
+        world: &W,
+        content_versions: BTreeMap<String, String>,
+        random_state: Value,
+    ) -> Result<RunRecord>
     where
         W: Provider + Checkpoint + ?Sized,
     {
@@ -2569,7 +3509,13 @@ impl Composition {
     /// ([`DecisionCollector::state_hash`], kept in [`RunStart::agency_hash`]): a record begun at a coordinated
     /// checkpoint of a running session (NEXUS 18), which a replay runs the real agency again from
     /// ([`replay_with`](Self::replay_with)).
-    pub fn begin_run_with<W>(&self, world: &W, agency: Option<&dyn DecisionCollector>, content_versions: BTreeMap<String, String>, random_state: Value) -> Result<RunRecord>
+    pub fn begin_run_with<W>(
+        &self,
+        world: &W,
+        agency: Option<&dyn DecisionCollector>,
+        content_versions: BTreeMap<String, String>,
+        random_state: Value,
+    ) -> Result<RunRecord>
     where
         W: Provider + Checkpoint + ?Sized,
     {
@@ -2577,10 +3523,16 @@ impl Composition {
         let own = self.describe();
         let mut recording = Recording::new(self.coordinator.session_id.clone());
         recording.content_versions = content_versions;
-        recording.content_versions.insert(self.coordinator.session_id.clone(), self.content_hash.clone());
+        recording.content_versions.insert(
+            self.coordinator.session_id.clone(),
+            self.content_hash.clone(),
+        );
         Ok(RunRecord {
             recording,
-            components: BTreeMap::from([(world_descriptor.instance_id.clone(), world_descriptor), (own.instance_id.clone(), own)]),
+            components: BTreeMap::from([
+                (world_descriptor.instance_id.clone(), world_descriptor),
+                (own.instance_id.clone(), own),
+            ]),
             random_state,
             start: RunStart {
                 coordinator: self.checkpoint(),
@@ -2596,7 +3548,15 @@ impl Composition {
 
     /// [`submit_as`](Self::submit_as), with the host's intent and what came of it, a refusal included, added to
     /// `record` as an accepted input (NEXUS §19), with the world's state hash after it.
-    pub fn submit_recorded<W>(&self, issuer: &str, state_family: &str, partition: Option<&str>, world: &mut W, intent: &Intent, record: &mut RunRecord) -> Result<Receipt>
+    pub fn submit_recorded<W>(
+        &self,
+        issuer: &str,
+        state_family: &str,
+        partition: Option<&str>,
+        world: &mut W,
+        intent: &Intent,
+        record: &mut RunRecord,
+    ) -> Result<Receipt>
     where
         W: Provider + Checkpoint + ?Sized,
     {
@@ -2609,25 +3569,53 @@ impl Composition {
         if let Some(p) = partition {
             args.insert("partition".into(), p.into());
         }
-        record.entries.push(RunEntry::Input(RecordedInput { call: input::SUBMIT.into(), args: Value::Map(args), result: result_value(&r, Receipt::to_value), world_hash: Some(world.state_hash()), component_hashes: BTreeMap::new() }));
+        record.entries.push(RunEntry::Input(RecordedInput {
+            call: input::SUBMIT.into(),
+            args: Value::Map(args),
+            result: result_value(&r, Receipt::to_value),
+            world_hash: Some(world.state_hash()),
+            component_hashes: BTreeMap::new(),
+        }));
         r
     }
 
     /// [`hand_off`](Self::hand_off), with the request and the answer (the executors', or the composition's refusal)
     /// added to `record` (NEXUS §19). A replay gives that answer back for the executors, who are not asked again.
-    pub fn hand_off_recorded(&mut self, executors: &mut dyn ActivityHandoff, req: HandoffRequest, record: &mut RunRecord) -> Result<Receipt> {
+    pub fn hand_off_recorded(
+        &mut self,
+        executors: &mut dyn ActivityHandoff,
+        req: HandoffRequest,
+        record: &mut RunRecord,
+    ) -> Result<Receipt> {
         let args = req.to_value();
         let r = self.hand_off(executors, req);
-        record.entries.push(RunEntry::Input(RecordedInput { call: input::HAND_OFF.into(), args, result: result_value(&r, Receipt::to_value), world_hash: None, component_hashes: BTreeMap::new() }));
+        record.entries.push(RunEntry::Input(RecordedInput {
+            call: input::HAND_OFF.into(),
+            args,
+            result: result_value(&r, Receipt::to_value),
+            world_hash: None,
+            component_hashes: BTreeMap::new(),
+        }));
         r
     }
 
     /// [`record_presentation`](Self::record_presentation), with what was shown and the event committed (or the
     /// refusal) added to `record` (NEXUS §19).
-    pub fn present_recorded(&mut self, issuer: &str, shown: Presentation, record: &mut RunRecord) -> Result<Event> {
+    pub fn present_recorded(
+        &mut self,
+        issuer: &str,
+        shown: Presentation,
+        record: &mut RunRecord,
+    ) -> Result<Event> {
         let args = Value::map([("issuer", issuer.into()), ("shown", shown.to_value())]);
         let r = self.record_presentation(issuer, shown);
-        record.entries.push(RunEntry::Input(RecordedInput { call: input::PRESENTATION.into(), args, result: result_value(&r, Event::to_value), world_hash: None, component_hashes: BTreeMap::new() }));
+        record.entries.push(RunEntry::Input(RecordedInput {
+            call: input::PRESENTATION.into(),
+            args,
+            result: result_value(&r, Event::to_value),
+            world_hash: None,
+            component_hashes: BTreeMap::new(),
+        }));
         r
     }
 
@@ -2657,7 +3645,10 @@ impl Composition {
         let mut scheduling = self.scheduling();
         // The observer the agency declares is kept with the step, so that a replay whose agency answers from the record
         // declares the same one (and reads, and is shown, what the run's agency was).
-        if let (Some(declared), Value::Map(m)) = (agency.as_deref().and_then(|a| a.observer()), &mut scheduling) {
+        if let (Some(declared), Value::Map(m)) = (
+            agency.as_deref().and_then(|a| a.observer()),
+            &mut scheduling,
+        ) {
             m.insert(AGENCY_OBSERVER.into(), declared.to_value());
         }
         let (with_agency, with_narrative) = (agency.is_some(), narrative.is_some());
@@ -2665,9 +3656,20 @@ impl Composition {
         let mut narrative = narrative.map(RecordedNarrative::new);
         let mut trace = StepTrace::default();
         let result = {
-            let ag: Option<&mut dyn DecisionCollector> = agency.as_mut().map(|a| a as &mut dyn DecisionCollector);
-            let nar: Option<&mut dyn NarrativeRunner> = narrative.as_mut().map(|n| n as &mut dyn NarrativeRunner);
-            self.step_tick_inner(caller, world, ag, nar, observer, target_tick, budget, &mut trace)
+            let ag: Option<&mut dyn DecisionCollector> =
+                agency.as_mut().map(|a| a as &mut dyn DecisionCollector);
+            let nar: Option<&mut dyn NarrativeRunner> =
+                narrative.as_mut().map(|n| n as &mut dyn NarrativeRunner);
+            self.step_tick_inner(
+                caller,
+                world,
+                ag,
+                nar,
+                observer,
+                target_tick,
+                budget,
+                &mut trace,
+            )
         };
         let agency_hash = agency.as_ref().and_then(|a| a.state_hash());
         if let Some(a) = agency {
@@ -2676,7 +3678,10 @@ impl Composition {
         if let Some(n) = narrative {
             record.narrative_answers.extend(n.into_answers());
         }
-        let mut component_hashes = BTreeMap::from([("world".to_string(), world.state_hash()), ("coordinator".to_string(), self.coordinator_hash())]);
+        let mut component_hashes = BTreeMap::from([
+            ("world".to_string(), world.state_hash()),
+            ("coordinator".to_string(), self.coordinator_hash()),
+        ]);
         if let Some(h) = agency_hash {
             component_hashes.insert("agency".into(), h);
         }
@@ -2686,9 +3691,18 @@ impl Composition {
                     target_tick,
                     budget,
                     observer: observer.clone(),
-                    submitted_intents: trace.collected.iter().flatten().map(RecordedIntent::from_intent).collect(),
+                    submitted_intents: trace
+                        .collected
+                        .iter()
+                        .flatten()
+                        .map(RecordedIntent::from_intent)
+                        .collect(),
                     submitted_receipts: report.submitted_receipts.clone(),
-                    delivered_event_ids: report.world_events.iter().map(|e| e.event_id.clone()).collect(),
+                    delivered_event_ids: report
+                        .world_events
+                        .iter()
+                        .map(|e| e.event_id.clone())
+                        .collect(),
                     final_receipts: report.final_receipts.clone(),
                     routed_requests: report.routed_requests.clone(),
                     narrative_inputs: trace.narrative_inputs.clone(),
@@ -2704,7 +3718,11 @@ impl Composition {
                     history_gap: report.history_gap.clone(),
                 }
             }
-            Err(e) => StepOutcome::Failed { code: e.code, message: e.message.clone(), world_frontier: trace.world_frontier.clone() },
+            Err(e) => StepOutcome::Failed {
+                code: e.code,
+                message: e.message.clone(),
+                world_frontier: trace.world_frontier.clone(),
+            },
         };
         record.entries.push(RunEntry::Step(RecordedStep {
             caller: caller.map(str::to_string),
@@ -2737,7 +3755,18 @@ impl Composition {
     where
         W: Provider + Advance + Checkpoint,
     {
-        Self::replay_with(record, slots, world, ReplayParts { agency: None, narrative, answers: None }, content_versions, random_state)
+        Self::replay_with(
+            record,
+            slots,
+            world,
+            ReplayParts {
+                agency: None,
+                narrative,
+                answers: None,
+            },
+            content_versions,
+            random_state,
+        )
     }
 
     /// Replays a [`RunRecord`] with live dispatch disabled (NEXUS §19, I-18, I-19), running again the parts `parts`
@@ -2779,10 +3808,16 @@ impl Composition {
         let mut comp = Composition::new(&session_id, slots, &[&*world])?;
         // An input the host gave one of its own parts is the host's to give again: with no host here, such a record is
         // refused before anything runs. The host replays it on its own composition (`replay_begin`, `Replay::host_input`).
-        let host_input = record.entries.iter().enumerate().find_map(|(n, e)| match e {
-            RunEntry::Input(i) if !input::is_composition_input(&i.call) => Some((n, i.call.clone())),
-            _ => None,
-        });
+        let host_input = record
+            .entries
+            .iter()
+            .enumerate()
+            .find_map(|(n, e)| match e {
+                RunEntry::Input(i) if !input::is_composition_input(&i.call) => {
+                    Some((n, i.call.clone()))
+                }
+                _ => None,
+            });
         if let Some((index, call)) = host_input {
             return Err(NexusError::new(
                 ErrorCode::Unsupported,
@@ -2791,7 +3826,13 @@ impl Composition {
         }
         comp.check_record_components(record, &*world, content_versions)?;
         comp.restore(&record.start.coordinator)?;
-        let mut replay = match comp.replay_begin(record, &*world, parts.agency.as_deref(), content_versions, random_state)? {
+        let mut replay = match comp.replay_begin(
+            record,
+            &*world,
+            parts.agency.as_deref(),
+            content_versions,
+            random_state,
+        )? {
             Ok(r) => r,
             Err(d) => return Ok(Err(d)),
         };
@@ -2832,27 +3873,49 @@ impl Composition {
 
     /// Refuses a record made with other components than `world` and this composition's coordinator, or of other engine
     /// types or versions, or with other content versions (`IncompatibleVersion`, NEXUS §6, §15; I-22).
-    fn check_record_components<W>(&self, record: &RunRecord, world: &W, content_versions: &BTreeMap<String, String>) -> Result<()>
+    fn check_record_components<W>(
+        &self,
+        record: &RunRecord,
+        world: &W,
+        content_versions: &BTreeMap<String, String>,
+    ) -> Result<()>
     where
         W: Provider + ?Sized,
     {
         let incompatible = |m: String| NexusError::new(ErrorCode::IncompatibleVersion, m);
         let present = [world.describe(), self.describe()];
         if record.components.len() != present.len() {
-            return Err(incompatible(format!("the record was made with the components {:?}", record.components.keys().collect::<Vec<_>>())));
+            return Err(incompatible(format!(
+                "the record was made with the components {:?}",
+                record.components.keys().collect::<Vec<_>>()
+            )));
         }
         for d in &present {
             let Some(r) = record.components.get(&d.instance_id) else {
-                return Err(incompatible(format!("{} took no part in the recorded run", d.instance_id)));
+                return Err(incompatible(format!(
+                    "{} took no part in the recorded run",
+                    d.instance_id
+                )));
             };
-            if (r.engine_type.as_str(), r.engine_version.as_str()) != (d.engine_type.as_str(), d.engine_version.as_str()) {
-                return Err(incompatible(format!("{} is {} {} here and was {} {} in the record", d.instance_id, d.engine_type, d.engine_version, r.engine_type, r.engine_version)));
+            if (r.engine_type.as_str(), r.engine_version.as_str())
+                != (d.engine_type.as_str(), d.engine_version.as_str())
+            {
+                return Err(incompatible(format!(
+                    "{} is {} {} here and was {} {} in the record",
+                    d.instance_id, d.engine_type, d.engine_version, r.engine_type, r.engine_version
+                )));
             }
         }
         let mut versions = content_versions.clone();
-        versions.insert(self.coordinator.session_id.clone(), self.content_hash.clone());
+        versions.insert(
+            self.coordinator.session_id.clone(),
+            self.content_hash.clone(),
+        );
         if versions != record.recording.content_versions {
-            return Err(incompatible(format!("the content versions are {versions:?}; the record's are {:?}", record.recording.content_versions)));
+            return Err(incompatible(format!(
+                "the content versions are {versions:?}; the record's are {:?}",
+                record.recording.content_versions
+            )));
         }
         Ok(())
     }
@@ -2864,7 +3927,15 @@ impl Composition {
     /// and the agency's ([`DecisionCollector::state_hash`]) after it are kept with it, so that a replay in which the
     /// host gives it again ([`Replay::host_input`]) finds a changed input where it happened. Refused (`InvalidSchema`),
     /// with nothing added: an empty name or one of the composition's own.
-    pub fn input_recorded<W>(&self, call: &str, args: Value, result: Value, world: &W, agency: Option<&dyn DecisionCollector>, record: &mut RunRecord) -> Result<()>
+    pub fn input_recorded<W>(
+        &self,
+        call: &str,
+        args: Value,
+        result: Value,
+        world: &W,
+        agency: Option<&dyn DecisionCollector>,
+        record: &mut RunRecord,
+    ) -> Result<()>
     where
         W: Provider + Checkpoint + ?Sized,
     {
@@ -2878,7 +3949,13 @@ impl Composition {
         if let Some(h) = agency.and_then(|a| a.state_hash()) {
             component_hashes.insert("agency".to_string(), h);
         }
-        record.entries.push(RunEntry::Input(RecordedInput { call: call.into(), args, result, world_hash: Some(world.state_hash()), component_hashes }));
+        record.entries.push(RunEntry::Input(RecordedInput {
+            call: call.into(),
+            args,
+            result,
+            world_hash: Some(world.state_hash()),
+            component_hashes,
+        }));
         Ok(())
     }
 
@@ -2906,14 +3983,35 @@ impl Composition {
     {
         self.check_record_components(record, world, content_versions)?;
         let start_tick = record.start.world_frontier.tick;
-        let at_start = |component: &str, expected: String, actual: String, actual_frontier: Option<Frontier>, input: Option<String>| Divergence {
-            report: DivergenceReport { tick: start_tick, component: component.into(), expected, actual, first_differing_event: None, first_differing_receipt: None },
+        let at_start = |component: &str,
+                        expected: String,
+                        actual: String,
+                        actual_frontier: Option<Frontier>,
+                        input: Option<String>| Divergence {
+            report: DivergenceReport {
+                tick: start_tick,
+                component: component.into(),
+                expected,
+                actual,
+                first_differing_event: None,
+                first_differing_receipt: None,
+            },
             entry: None,
-            expected_frontier: if component == "world" { Some(record.start.world_frontier.clone()) } else { None },
+            expected_frontier: if component == "world" {
+                Some(record.start.world_frontier.clone())
+            } else {
+                None
+            },
             actual_frontier,
             input,
         };
-        let expected = record.start.coordinator.get("state_hash").and_then(Value::as_str).unwrap_or_default().to_string();
+        let expected = record
+            .start
+            .coordinator
+            .get("state_hash")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_string();
         let actual = self.coordinator_hash();
         if actual != expected {
             return Ok(Err(at_start("coordinator", expected, actual, None, None)));
@@ -2921,17 +4019,35 @@ impl Composition {
         let frontier = world.get_frontier(journal::WORLD)?;
         let hash = world.state_hash();
         if frontier != record.start.world_frontier || hash != record.start.world_hash {
-            return Ok(Err(at_start("world", record.start.world_hash.clone(), hash, Some(frontier), None)));
+            return Ok(Err(at_start(
+                "world",
+                record.start.world_hash.clone(),
+                hash,
+                Some(frontier),
+                None,
+            )));
         }
         // The agency that decides again starts where the record began (NEXUS 18: restore every component, then replay).
         if let (Some(live), Some(expected)) = (agency, &record.start.agency_hash) {
             let actual = live.state_hash().unwrap_or_default();
             if &actual != expected {
-                return Ok(Err(at_start("agency", expected.clone(), actual, Some(frontier), None)));
+                return Ok(Err(at_start(
+                    "agency",
+                    expected.clone(),
+                    actual,
+                    Some(frontier),
+                    None,
+                )));
             }
         }
         if *random_state != record.random_state {
-            return Ok(Err(at_start("random_state", json::hash(&record.random_state), json::hash(random_state), None, Some("random_state".into()))));
+            return Ok(Err(at_start(
+                "random_state",
+                json::hash(&record.random_state),
+                json::hash(random_state),
+                None,
+                Some("random_state".into()),
+            )));
         }
         Ok(Ok(Replay {
             record,
@@ -2943,26 +4059,59 @@ impl Composition {
     }
 
     /// Gives a recorded host input again and compares its result with the record's (a replay, NEXUS §19).
-    fn replay_input<W>(&mut self, index: usize, given: &RecordedInput, world: &mut W) -> Result<Option<Divergence>>
+    fn replay_input<W>(
+        &mut self,
+        index: usize,
+        given: &RecordedInput,
+        world: &mut W,
+    ) -> Result<Option<Divergence>>
     where
         W: Provider + Checkpoint,
     {
         let (actual, component, label) = match given.call.as_str() {
             input::SUBMIT => {
                 let a = &given.args;
-                let (issuer, family, intent) = (req_str(a, "issuer")?, req_str(a, "state_family")?, Intent::from_value(req(a, "intent")?)?);
-                let partition = a.get("partition").and_then(Value::as_str).map(str::to_string);
-                let authorised = self.ownership.authorise(&family, Authority::Write, &issuer, partition.as_deref()).is_ok();
-                let recorded_authorised = given.result.get("error").and_then(|e| e.get("code")).and_then(Value::as_str) != Some(ErrorCode::NotAuthorised.as_str());
+                let (issuer, family, intent) = (
+                    req_str(a, "issuer")?,
+                    req_str(a, "state_family")?,
+                    Intent::from_value(req(a, "intent")?)?,
+                );
+                let partition = a
+                    .get("partition")
+                    .and_then(Value::as_str)
+                    .map(str::to_string);
+                let authorised = self
+                    .ownership
+                    .authorise(&family, Authority::Write, &issuer, partition.as_deref())
+                    .is_ok();
+                let recorded_authorised = given
+                    .result
+                    .get("error")
+                    .and_then(|e| e.get("code"))
+                    .and_then(Value::as_str)
+                    != Some(ErrorCode::NotAuthorised.as_str());
                 let r = self.submit_as(&issuer, &family, partition.as_deref(), world, &intent);
                 // The authority map is the coordinator's; what the world answered is the world's.
-                let component = if authorised == recorded_authorised { "world" } else { "coordinator" };
-                (result_value(&r, Receipt::to_value), component, format!("{} {}", input::SUBMIT, intent.operation_id))
+                let component = if authorised == recorded_authorised {
+                    "world"
+                } else {
+                    "coordinator"
+                };
+                (
+                    result_value(&r, Receipt::to_value),
+                    component,
+                    format!("{} {}", input::SUBMIT, intent.operation_id),
+                )
             }
             input::HAND_OFF => {
                 let req = HandoffRequest::from_value(&given.args)?;
                 let label = format!("{} {}", input::HAND_OFF, req.operation_id);
-                let r = self.hand_off(&mut RecordedHandoff { result: &given.result }, req);
+                let r = self.hand_off(
+                    &mut RecordedHandoff {
+                        result: &given.result,
+                    },
+                    req,
+                );
                 (result_value(&r, Receipt::to_value), "coordinator", label)
             }
             input::PRESENTATION => {
@@ -2971,7 +4120,12 @@ impl Composition {
                 let r = self.record_presentation(&req_str(&given.args, "issuer")?, shown);
                 (result_value(&r, Event::to_value), "presentation", label)
             }
-            other => return Err(NexusError::new(ErrorCode::InvalidSchema, format!("a run record has no input {other:?}"))),
+            other => {
+                return Err(NexusError::new(
+                    ErrorCode::InvalidSchema,
+                    format!("a run record has no input {other:?}"),
+                ))
+            }
         };
         if actual == given.result {
             // The same answer, and the world as it was after the input (a host intent the world took otherwise, with
@@ -2986,7 +4140,13 @@ impl Composition {
                         first_differing_event: None,
                         first_differing_receipt: None,
                     };
-                    return Ok(Some(Divergence { report, entry: Some(index), expected_frontier: None, actual_frontier: Some(world.get_frontier(journal::WORLD)?), input: Some(label) }));
+                    return Ok(Some(Divergence {
+                        report,
+                        entry: Some(index),
+                        expected_frontier: None,
+                        actual_frontier: Some(world.get_frontier(journal::WORLD)?),
+                        input: Some(label),
+                    }));
                 }
                 _ => return Ok(None),
             }
@@ -2999,7 +4159,13 @@ impl Composition {
             first_differing_event: None,
             first_differing_receipt: None,
         };
-        Ok(Some(Divergence { report, entry: Some(index), expected_frontier: None, actual_frontier: Some(world.get_frontier(journal::WORLD)?), input: Some(label) }))
+        Ok(Some(Divergence {
+            report,
+            entry: Some(index),
+            expected_frontier: None,
+            actual_frontier: Some(world.get_frontier(journal::WORLD)?),
+            input: Some(label),
+        }))
     }
 
     /// Compares a replayed step with the recorded one, in the order [`replay`](Self::replay) gives.
@@ -3034,9 +4200,21 @@ impl Composition {
             StepOutcome::Committed { .. } => recorded.and_then(|t| t.world_frontier.clone()),
             StepOutcome::Failed { world_frontier, .. } => world_frontier.clone(),
         };
-        let diverge = |component: &str, expected: String, actual: String, event: Option<String>, receipt: Option<String>, input: String| {
+        let diverge = |component: &str,
+                       expected: String,
+                       actual: String,
+                       event: Option<String>,
+                       receipt: Option<String>,
+                       input: String| {
             Some(Divergence {
-                report: DivergenceReport { tick: step.target_tick, component: component.into(), expected, actual, first_differing_event: event, first_differing_receipt: receipt },
+                report: DivergenceReport {
+                    tick: step.target_tick,
+                    component: component.into(),
+                    expected,
+                    actual,
+                    first_differing_event: event,
+                    first_differing_receipt: receipt,
+                },
                 entry: Some(index),
                 expected_frontier: expected_frontier.clone(),
                 actual_frontier: trace.world_frontier.clone(),
@@ -3047,13 +4225,34 @@ impl Composition {
 
         // The agency's decisions: what it submitted against what the original submitted.
         if let (Some(t), Some(collected)) = (recorded, &trace.collected) {
-            let actual: Vec<RecordedIntent> = collected.iter().map(RecordedIntent::from_intent).collect();
+            let actual: Vec<RecordedIntent> =
+                collected.iter().map(RecordedIntent::from_intent).collect();
             if actual != t.submitted_intents {
-                let at = t.submitted_intents.iter().zip(&actual).position(|(e, a)| e != a).unwrap_or(t.submitted_intents.len().min(actual.len()));
-                let operation = actual.get(at).or(t.submitted_intents.get(at)).map(|i| i.operation_id.clone());
-                let expected_hash = hash_list(t.submitted_intents.iter().map(RecordedIntent::to_value).collect());
+                let at = t
+                    .submitted_intents
+                    .iter()
+                    .zip(&actual)
+                    .position(|(e, a)| e != a)
+                    .unwrap_or(t.submitted_intents.len().min(actual.len()));
+                let operation = actual
+                    .get(at)
+                    .or(t.submitted_intents.get(at))
+                    .map(|i| i.operation_id.clone());
+                let expected_hash = hash_list(
+                    t.submitted_intents
+                        .iter()
+                        .map(RecordedIntent::to_value)
+                        .collect(),
+                );
                 let actual_hash = hash_list(actual.iter().map(RecordedIntent::to_value).collect());
-                return Ok(diverge("agency", expected_hash, actual_hash, None, operation, crate::record::call::COLLECT_DECISIONS.into()));
+                return Ok(diverge(
+                    "agency",
+                    expected_hash,
+                    actual_hash,
+                    None,
+                    operation,
+                    crate::record::call::COLLECT_DECISIONS.into(),
+                ));
             }
         }
         // The world, where either run committed this tick. A failed step recorded with a committed frontier (format
@@ -3063,19 +4262,52 @@ impl Composition {
         let world_hash = world.state_hash();
         let frontier_differs = match &step.outcome {
             StepOutcome::Committed { .. } => expected_frontier != trace.world_frontier,
-            StepOutcome::Failed { world_frontier: Some(_), .. } => expected_frontier != trace.world_frontier,
-            StepOutcome::Failed { world_frontier: None, .. } => false,
+            StepOutcome::Failed {
+                world_frontier: Some(_),
+                ..
+            } => expected_frontier != trace.world_frontier,
+            StepOutcome::Failed {
+                world_frontier: None,
+                ..
+            } => false,
         };
         if step.component_hashes.get("world") != Some(&world_hash) || frontier_differs {
-            let expected_events = recorded.map(|t| t.delivered_event_ids.clone()).unwrap_or_default();
-            let actual_events: Vec<String> = trace.world_events.iter().flatten().map(|e| e.event_id.clone()).collect();
+            let expected_events = recorded
+                .map(|t| t.delivered_event_ids.clone())
+                .unwrap_or_default();
+            let actual_events: Vec<String> = trace
+                .world_events
+                .iter()
+                .flatten()
+                .map(|e| e.event_id.clone())
+                .collect();
             let event = first_difference(&expected_events, &actual_events);
-            return Ok(diverge("world", step.component_hashes.get("world").cloned().unwrap_or_default(), world_hash, event, None, label));
+            return Ok(diverge(
+                "world",
+                step.component_hashes
+                    .get("world")
+                    .cloned()
+                    .unwrap_or_default(),
+                world_hash,
+                event,
+                None,
+                label,
+            ));
         }
         // A call the record does not answer.
-        for (component, mismatch) in [("agency", agency_mismatch), ("narrative", narrative_mismatch)] {
+        for (component, mismatch) in [
+            ("agency", agency_mismatch),
+            ("narrative", narrative_mismatch),
+        ] {
             if let Some(m) = mismatch {
-                return Ok(diverge(component, m.expected, m.actual, None, None, m.actual_call));
+                return Ok(diverge(
+                    component,
+                    m.expected,
+                    m.actual,
+                    None,
+                    None,
+                    m.actual_call,
+                ));
             }
         }
         // How the step ended.
@@ -3090,47 +4322,143 @@ impl Composition {
         if expected_end != actual_end {
             return Ok(diverge("step", expected_end, actual_end, None, None, label));
         }
-        if let (Some(t), StepOutcome::Committed { agency_ran, narrative_ran, narrative_epoch, narrative_requests, history_gap, .. }, Ok(report)) = (recorded, &step.outcome, result) {
+        if let (
+            Some(t),
+            StepOutcome::Committed {
+                agency_ran,
+                narrative_ran,
+                narrative_epoch,
+                narrative_requests,
+                history_gap,
+                ..
+            },
+            Ok(report),
+        ) = (recorded, &step.outcome, result)
+        {
             let took_part = |a: bool, n: bool| format!("agency:{a} narrative:{n}");
             if (*agency_ran, *narrative_ran) != (trace.agency_ran, trace.narrative_ran) {
-                return Ok(diverge("schedule", took_part(*agency_ran, *narrative_ran), took_part(trace.agency_ran, trace.narrative_ran), None, None, label));
+                return Ok(diverge(
+                    "schedule",
+                    took_part(*agency_ran, *narrative_ran),
+                    took_part(trace.agency_ran, trace.narrative_ran),
+                    None,
+                    None,
+                    label,
+                ));
             }
-            let actual_events: Vec<String> = report.world_events.iter().map(|e| e.event_id.clone()).collect();
+            let actual_events: Vec<String> = report
+                .world_events
+                .iter()
+                .map(|e| e.event_id.clone())
+                .collect();
             if let Some(event) = first_difference(&t.delivered_event_ids, &actual_events) {
-                let ids = |l: &[String]| json::encode(&Value::List(l.iter().map(|s| s.as_str().into()).collect()));
-                return Ok(diverge("events", ids(&t.delivered_event_ids), ids(&actual_events), Some(event), None, label));
+                let ids = |l: &[String]| {
+                    json::encode(&Value::List(l.iter().map(|s| s.as_str().into()).collect()))
+                };
+                return Ok(diverge(
+                    "events",
+                    ids(&t.delivered_event_ids),
+                    ids(&actual_events),
+                    Some(event),
+                    None,
+                    label,
+                ));
             }
-            let expected_receipts: Vec<&Receipt> = t.submitted_receipts.iter().chain(&t.final_receipts).collect();
-            let actual_receipts: Vec<&Receipt> = report.submitted_receipts.iter().chain(&report.final_receipts).collect();
+            let expected_receipts: Vec<&Receipt> = t
+                .submitted_receipts
+                .iter()
+                .chain(&t.final_receipts)
+                .collect();
+            let actual_receipts: Vec<&Receipt> = report
+                .submitted_receipts
+                .iter()
+                .chain(&report.final_receipts)
+                .collect();
             if expected_receipts != actual_receipts {
-                let at = expected_receipts.iter().zip(&actual_receipts).position(|(e, a)| e != a).unwrap_or(expected_receipts.len().min(actual_receipts.len()));
-                let operation = actual_receipts.get(at).or(expected_receipts.get(at)).map(|r| r.operation_id.clone());
+                let at = expected_receipts
+                    .iter()
+                    .zip(&actual_receipts)
+                    .position(|(e, a)| e != a)
+                    .unwrap_or(expected_receipts.len().min(actual_receipts.len()));
+                let operation = actual_receipts
+                    .get(at)
+                    .or(expected_receipts.get(at))
+                    .map(|r| r.operation_id.clone());
                 let hashed = |l: &[&Receipt]| hash_list(l.iter().map(|r| r.to_value()).collect());
-                return Ok(diverge("receipts", hashed(&expected_receipts), hashed(&actual_receipts), None, operation, label));
+                return Ok(diverge(
+                    "receipts",
+                    hashed(&expected_receipts),
+                    hashed(&actual_receipts),
+                    None,
+                    operation,
+                    label,
+                ));
             }
-            let narrative_said = |epoch: &Option<Value>, requests: &[Value], inputs: &[RecordedNarrativeInput]| {
-                Value::map([
-                    ("epoch", epoch.clone().unwrap_or(Value::Null)),
-                    ("epoch_ran", epoch.is_some().into()),
-                    ("requests", Value::List(requests.to_vec())),
-                    ("inputs", Value::List(inputs.iter().map(RecordedNarrativeInput::to_value).collect())),
-                ])
-            };
-            let expected_narrative = narrative_said(narrative_epoch, narrative_requests, &t.narrative_inputs);
-            let actual_narrative = narrative_said(&report.narrative_epoch, &report.narrative_requests, &trace.narrative_inputs);
+            let narrative_said =
+                |epoch: &Option<Value>, requests: &[Value], inputs: &[RecordedNarrativeInput]| {
+                    Value::map([
+                        ("epoch", epoch.clone().unwrap_or(Value::Null)),
+                        ("epoch_ran", epoch.is_some().into()),
+                        ("requests", Value::List(requests.to_vec())),
+                        (
+                            "inputs",
+                            Value::List(
+                                inputs
+                                    .iter()
+                                    .map(RecordedNarrativeInput::to_value)
+                                    .collect(),
+                            ),
+                        ),
+                    ])
+                };
+            let expected_narrative =
+                narrative_said(narrative_epoch, narrative_requests, &t.narrative_inputs);
+            let actual_narrative = narrative_said(
+                &report.narrative_epoch,
+                &report.narrative_requests,
+                &trace.narrative_inputs,
+            );
             if expected_narrative != actual_narrative {
-                return Ok(diverge("narrative", json::hash(&expected_narrative), json::hash(&actual_narrative), None, None, label));
+                return Ok(diverge(
+                    "narrative",
+                    json::hash(&expected_narrative),
+                    json::hash(&actual_narrative),
+                    None,
+                    None,
+                    label,
+                ));
             }
             if t.routed_requests != report.routed_requests {
-                return Ok(diverge("routing", hash_list(t.routed_requests.clone()), hash_list(report.routed_requests.clone()), None, None, label));
+                return Ok(diverge(
+                    "routing",
+                    hash_list(t.routed_requests.clone()),
+                    hash_list(report.routed_requests.clone()),
+                    None,
+                    None,
+                    label,
+                ));
             }
             if *history_gap != report.history_gap {
-                let said = |g: &Option<Value>| g.as_ref().map(json::encode).unwrap_or_else(|| "none".into());
-                return Ok(diverge("history_gap", said(history_gap), said(&report.history_gap), None, None, label));
+                let said = |g: &Option<Value>| {
+                    g.as_ref()
+                        .map(json::encode)
+                        .unwrap_or_else(|| "none".into())
+                };
+                return Ok(diverge(
+                    "history_gap",
+                    said(history_gap),
+                    said(&report.history_gap),
+                    None,
+                    None,
+                    label,
+                ));
             }
         }
         // The canonical hash of each component after the step.
-        let mut actual_hashes = BTreeMap::from([("world".to_string(), world_hash), ("coordinator".to_string(), self.coordinator_hash())]);
+        let mut actual_hashes = BTreeMap::from([
+            ("world".to_string(), world_hash),
+            ("coordinator".to_string(), self.coordinator_hash()),
+        ]);
         // The agency's hash where it decided again; where its answers are the record's, it has none to compare.
         let agency_runs_again = agency_hash.is_some();
         if let Some(h) = agency_hash {
@@ -3142,7 +4470,14 @@ impl Composition {
             }
             let actual = actual_hashes.get(component).cloned().unwrap_or_default();
             if &actual != expected {
-                return Ok(diverge(component, expected.clone(), actual, None, None, label));
+                return Ok(diverge(
+                    component,
+                    expected.clone(),
+                    actual,
+                    None,
+                    None,
+                    label,
+                ));
             }
         }
         Ok(None)
@@ -3168,12 +4503,30 @@ impl Composition {
         W: Provider + Advance,
     {
         let tx_before = self.tx_counter;
-        let result = self.run_barriers(clock_caller, world, agency, narrative, observer, target_tick, budget, trace);
+        let result = self.run_barriers(
+            clock_caller,
+            world,
+            agency,
+            narrative,
+            observer,
+            target_tick,
+            budget,
+            trace,
+        );
         if let Err(e) = &result {
             if self.tx_counter != tx_before {
                 let tx_id = format!("{}:tx:{}", self.coordinator.session_id, self.tx_counter);
-                let event_type = if self.coordinator.tx_decision(&tx_id) == Some(TxDecision::Committed) { event::TICK_INTERRUPTED } else { event::TICK_ABORTED };
-                let said = Value::map([("tx_id", tx_id.as_str().into()), ("code", e.code.as_str().into()), ("barrier", (self.coordinator.barrier() as u8 as i64).into())]);
+                let event_type =
+                    if self.coordinator.tx_decision(&tx_id) == Some(TxDecision::Committed) {
+                        event::TICK_INTERRUPTED
+                    } else {
+                        event::TICK_ABORTED
+                    };
+                let said = Value::map([
+                    ("tx_id", tx_id.as_str().into()),
+                    ("code", e.code.as_str().into()),
+                    ("barrier", (self.coordinator.barrier() as u8 as i64).into()),
+                ]);
                 self.journal(target_tick, event_type, &tx_id, Vec::new(), said);
             }
         }
@@ -3218,12 +4571,15 @@ impl Composition {
 
         // B0: advance tx_counter only after the target tick is authorized so a refused target leaves no gap.
         match clock_caller {
-            Some(caller) => self.coordinator.begin_tick_as(caller, target_tick, &tx_id)?,
+            Some(caller) => self
+                .coordinator
+                .begin_tick_as(caller, target_tick, &tx_id)?,
             None => self.coordinator.begin_tick(target_tick, &tx_id)?,
         }
         self.tx_counter = next_tx;
         // B1
-        self.coordinator.advance_barrier(Barrier::B1WorldPreDecision)?;
+        self.coordinator
+            .advance_barrier(Barrier::B1WorldPreDecision)?;
 
         // What the host did to the scopes since the last tick is recorded before anything is decided by it.
         self.journal_host_scopes(target_tick, &tx_id);
@@ -3235,23 +4591,39 @@ impl Composition {
         // A wake is taken when the tick commits: one owed to a tick that fails is still owed at the next. It is taken
         // only by a tick its part takes part in (NX-02.T2: the wake asks an evaluation of the part): one the host steps
         // without the part (not passed) evaluates nothing of it, and the wake waits for the first tick that does.
-        let agency_wake = if agency_suspended || agency.is_none() { None } else { self.pending_wakes.get(&ScheduledPart::Agency).cloned() };
+        let agency_wake = if agency_suspended || agency.is_none() {
+            None
+        } else {
+            self.pending_wakes.get(&ScheduledPart::Agency).cloned()
+        };
         let agency_woken = agency_wake.is_some();
         let agency_due = agency_woken
-            || self.agency_schedule.as_ref().map_or(true, |s| s.is_due_in_range(prev_tick, target_tick, self.agency_tick_unit));
+            || self.agency_schedule.as_ref().map_or(true, |s| {
+                s.is_due_in_range(prev_tick, target_tick, self.agency_tick_unit)
+            });
         let agency_active = !agency_suspended && agency_due;
 
-        let narrative_wake = if narrative.is_none() { None } else { self.pending_wakes.get(&ScheduledPart::Narrative).cloned() };
+        let narrative_wake = if narrative.is_none() {
+            None
+        } else {
+            self.pending_wakes.get(&ScheduledPart::Narrative).cloned()
+        };
         let narrative_woken = narrative_wake.is_some();
         let narrative_due = narrative_woken
-            || self.narrative_schedule.as_ref().map_or(true, |s| s.is_due_in_range(prev_tick, target_tick, self.narrative_tick_unit));
+            || self.narrative_schedule.as_ref().map_or(true, |s| {
+                s.is_due_in_range(prev_tick, target_tick, self.narrative_tick_unit)
+            });
         trace.agency_ran = agency.is_some() && agency_active;
         trace.narrative_ran = narrative.is_some() && narrative_due;
 
         // B2: collect decisions against immutable world view, read through the agency's own scoped observer, never the
         // host's (NEXUS 8: "The coordinator shall not pass an unrestricted provider projection to a decision module").
-        self.coordinator.advance_barrier(Barrier::B2DecisionCollect)?;
-        let declared = agency.as_deref().filter(|_| agency_active).and_then(|a| a.observer());
+        self.coordinator
+            .advance_barrier(Barrier::B2DecisionCollect)?;
+        let declared = agency
+            .as_deref()
+            .filter(|_| agency_active)
+            .and_then(|a| a.observer());
         let agency_observer = match self.agency_observer(declared) {
             Ok(o) => o,
             Err(e) => {
@@ -3285,7 +4657,11 @@ impl Composition {
         // NEXUS §3: "An observation profile shall not issue world-changing requests. An analysis profile shall not
         // route requests to live services." A world whose clock is observed, or a composition under the Observation or
         // Analysis profile, is read and never advanced or written (NX-R01.T2, I-19).
-        let observed = self.world_clock_mode == ClockMode::Observed || matches!(self.profile.kind, ProfileKind::Observation | ProfileKind::Analysis);
+        let observed = self.world_clock_mode == ClockMode::Observed
+            || matches!(
+                self.profile.kind,
+                ProfileKind::Observation | ProfileKind::Analysis
+            );
         if !observed {
             self.prune_released_partitions();
             if let Err(e) = self.flush_partition_revocations(world, target_tick) {
@@ -3306,7 +4682,10 @@ impl Composition {
         let collected: Vec<Intent> = queued
             .into_iter()
             .map(|i| {
-                let trace = IntentTrace { correlation: i.correlation_id().ok().flatten().map(str::to_string), causes: i.causation_refs().unwrap_or_default() };
+                let trace = IntentTrace {
+                    correlation: i.correlation_id().ok().flatten().map(str::to_string),
+                    causes: i.causation_refs().unwrap_or_default(),
+                };
                 if trace.correlation.is_some() || !trace.causes.is_empty() {
                     self.intent_traces.insert(i.operation_id.clone(), trace);
                 }
@@ -3321,7 +4700,10 @@ impl Composition {
         let mut taken_now = 0_usize;
         for intent in &collected {
             if observed {
-                submitted_receipts.push(Receipt::rejected(&intent.operation_id, &Self::observed_world()));
+                submitted_receipts.push(Receipt::rejected(
+                    &intent.operation_id,
+                    &Self::observed_world(),
+                ));
                 made_here.insert(intent.operation_id.clone());
                 continue;
             }
@@ -3332,7 +4714,10 @@ impl Composition {
                 self.deferred_intents.push_back(intent.clone());
                 let mut r = Receipt::new(&intent.operation_id, Status::Reconciling);
                 r.code = Some(ErrorCode::WorkLimitReached);
-                r.message = format!("held: the composition's queues are at max_queue_depth {}", self.coordinator.limits.max_queue_depth);
+                r.message = format!(
+                    "held: the composition's queues are at max_queue_depth {}",
+                    self.coordinator.limits.max_queue_depth
+                );
                 submitted_receipts.push(r);
                 made_here.insert(intent.operation_id.clone());
                 continue;
@@ -3369,10 +4754,19 @@ impl Composition {
             }
             submitted_receipts.push(receipt);
         }
-        let advanced = if observed { world.get_frontier(journal::WORLD) } else { world.advance_to(world_target, budget) };
+        let advanced = if observed {
+            world.get_frontier(journal::WORLD)
+        } else {
+            world.advance_to(world_target, budget)
+        };
         // The id the tick's commit record will take in the coordinator's journal (sequences are assigned in order):
         // the wake spent by this tick's evaluation cites it (NX-R01.T3).
-        let tick_committed_id = format!("{}:{}:{}", self.coordinator.session_id, journal::COORDINATOR, self.coordinator_journal.frontier().cursor + 1);
+        let tick_committed_id = format!(
+            "{}:{}:{}",
+            self.coordinator.session_id,
+            journal::COORDINATOR,
+            self.coordinator_journal.frontier().cursor + 1
+        );
         let world_frontier = match advanced {
             Ok(f) if f.tick < world_target => {
                 // The world stopped short of the authorized tick (its budget): the tick did not happen, and the frontier it
@@ -3401,7 +4795,10 @@ impl Composition {
                 self.abort_tx(&tx_id, agency.as_deref_mut().filter(|_| agency_active));
                 let e = NexusError::new(
                     ErrorCode::InvalidTransition,
-                    format!("the world overshot target tick {world_target} to tick {}", f.tick),
+                    format!(
+                        "the world overshot target tick {world_target} to tick {}",
+                        f.tick
+                    ),
                 )
                 .with_details(Value::map([
                     ("target_tick", target_tick.into()),
@@ -3413,7 +4810,8 @@ impl Composition {
                 return Err(Self::tick_failed(e, cancelled));
             }
             Ok(f) => {
-                self.coordinator.record_tx_decision(&tx_id, TxDecision::Committed);
+                self.coordinator
+                    .record_tx_decision(&tx_id, TxDecision::Committed);
                 let said = Value::map([
                     ("tx_id", tx_id.as_str().into()),
                     ("frontier_revision", f.revision.0.as_str().into()),
@@ -3432,24 +4830,39 @@ impl Composition {
                         }
                     }
                 }
-                self.journal(target_tick, event::TICK_COMMITTED, &tx_id, tick_causes.clone(), said);
+                self.journal(
+                    target_tick,
+                    event::TICK_COMMITTED,
+                    &tx_id,
+                    tick_causes.clone(),
+                    said,
+                );
                 trace.world_frontier = Some(f.clone());
                 // A wake is spent by the evaluation it asked for (NX-02.T2): the agency's, its decisions at B2, which
                 // this commit stands for; the narrative's is spent at B5, by an epoch that succeeds. Each cites the
                 // commit it was spent at.
                 if let Some(reasons) = &agency_wake {
                     let mut causes = vec![tick_committed_id.clone()];
-                    causes.extend(tick_causes.iter().cloned().filter(|c| c != &tick_committed_id));
+                    causes.extend(
+                        tick_causes
+                            .iter()
+                            .cloned()
+                            .filter(|c| c != &tick_committed_id),
+                    );
                     self.spend_wake(ScheduledPart::Agency, reasons, target_tick, &tx_id, causes);
                 }
                 // A receipt that is not terminal is progress, not the outcome (NEXUS §9): a world that resolves
                 // intents inside its tick answers `queued`, and the final receipt is read at the next B4.
                 // A receipt the composition made itself is kept with it: the world cannot answer its status (NX-03.T4).
-                let owe = |pending: &mut Vec<String>, owed: &mut BTreeMap<String, Receipt>, receipts: &[Receipt]| {
+                let owe = |pending: &mut Vec<String>,
+                           owed: &mut BTreeMap<String, Receipt>,
+                           receipts: &[Receipt]| {
                     for r in receipts {
                         // An intent held back by the queue depth (a `Reconciling` hold receipt) was not submitted: its
                         // outcome is not owed until it is (INT-03.T5).
-                        if r.code == Some(ErrorCode::WorkLimitReached) && r.status == Status::Reconciling {
+                        if r.code == Some(ErrorCode::WorkLimitReached)
+                            && r.status == Status::Reconciling
+                        {
                             continue;
                         }
                         if !pending.iter().any(|p| p == &r.operation_id) {
@@ -3468,17 +4881,28 @@ impl Composition {
                     // next step, and every receipt of this tick is owed to the agency, applied once after the commit.
                     if let Err(e) = ag.commit_decisions(&tx_id) {
                         self.owed_commits.push(tx_id.clone());
-                        owe(&mut self.pending_outcomes, &mut self.owed_receipts, &submitted_receipts);
+                        owe(
+                            &mut self.pending_outcomes,
+                            &mut self.owed_receipts,
+                            &submitted_receipts,
+                        );
                         return Err(e);
                     }
                     for (i, r) in submitted_receipts.iter().enumerate() {
                         if let Err(e) = ag.apply_outcome(r) {
                             // The receipts not yet applied, this one included, are owed (NEXUS 20).
-                            owe(&mut self.pending_outcomes, &mut self.owed_receipts, &submitted_receipts[i..]);
+                            owe(
+                                &mut self.pending_outcomes,
+                                &mut self.owed_receipts,
+                                &submitted_receipts[i..],
+                            );
                             return Err(e);
                         }
                         // A receipt that is already terminal is the intent's final one, delivered here.
-                        if r.status.is_terminal() || (r.code == Some(ErrorCode::WorkLimitReached) && r.status == Status::Reconciling) {
+                        if r.status.is_terminal()
+                            || (r.code == Some(ErrorCode::WorkLimitReached)
+                                && r.status == Status::Reconciling)
+                        {
                             if r.status.is_terminal() {
                                 let trace = self.intent_traces.get(&r.operation_id).cloned();
                                 self.journal_receipt_traced(target_tick, r, trace.as_ref());
@@ -3489,7 +4913,11 @@ impl Composition {
                         }
                     }
                 } else {
-                    for r in submitted_receipts.iter().filter(|r| !r.status.is_terminal() && !(r.code == Some(ErrorCode::WorkLimitReached) && r.status == Status::Reconciling)) {
+                    for r in submitted_receipts.iter().filter(|r| {
+                        !r.status.is_terminal()
+                            && !(r.code == Some(ErrorCode::WorkLimitReached)
+                                && r.status == Status::Reconciling)
+                    }) {
                         if !self.pending_outcomes.iter().any(|p| p == &r.operation_id) {
                             self.pending_outcomes.push(r.operation_id.clone());
                         }
@@ -3518,7 +4946,14 @@ impl Composition {
         // its scope is suspended with the cursor where it was, and the other parts complete the tick (NEXUS §20).
         self.coordinator.advance_barrier(Barrier::B4DeliverEvents)?;
         let read = world
-            .read_events(journal::WORLD, self.world_cursor, None, &EventFilter::any(), observer, budget)
+            .read_events(
+                journal::WORLD,
+                self.world_cursor,
+                None,
+                &EventFilter::any(),
+                observer,
+                budget,
+            )
             .and_then(|page| Self::page_continues(self.world_cursor, &page).map(|()| page));
         let (world_events, history_gap) = match read {
             Ok(page) => {
@@ -3526,7 +4961,12 @@ impl Composition {
                 if let Some(ag) = agency.as_deref_mut().filter(|_| agency_active) {
                     // The agency is shown what its observer may read (NEXUS 8, I-06), by the one rule; the cursor still
                     // moves past the rest (I-16).
-                    let shown: Vec<Event> = page.events.iter().filter(|e| crate::provider::event_readable(e, &agency_observer)).cloned().collect();
+                    let shown: Vec<Event> = page
+                        .events
+                        .iter()
+                        .filter(|e| crate::provider::event_readable(e, &agency_observer))
+                        .cloned()
+                        .collect();
                     if !shown.is_empty() {
                         ag.observe_events(&shown)?;
                     }
@@ -3542,13 +4982,18 @@ impl Composition {
                     ("code".to_string(), Value::from(gap.code.as_str())),
                     ("message".to_string(), gap.message.as_str().into()),
                     ("cursor".to_string(), (self.world_cursor as i64).into()),
-                    ("frontier_cursor".to_string(), (frontier.cursor as i64).into()),
+                    (
+                        "frontier_cursor".to_string(),
+                        (frontier.cursor as i64).into(),
+                    ),
                     ("frontier_tick".to_string(), frontier.tick.into()),
                 ]);
                 let resolved = match agency.as_deref_mut() {
                     // No dependent consumer: the cursor follows the world.
                     None => Ok(true),
-                    Some(ag) if agency_active => ag.resynchronize(world, &agency_observer, &frontier).map(|()| true),
+                    Some(ag) if agency_active => ag
+                        .resynchronize(world, &agency_observer, &frontier)
+                        .map(|()| true),
                     // The agency takes no part in this tick: the gap stands for its next run.
                     Some(_) => Ok(false),
                 };
@@ -3564,9 +5009,18 @@ impl Composition {
                 }
                 said.insert("resynchronized".into(), resynchronized.into());
                 let said = Value::Map(said);
-                self.journal(target_tick, event::HISTORY_GAP, &tx_id, Vec::new(), said.clone());
+                self.journal(
+                    target_tick,
+                    event::HISTORY_GAP,
+                    &tx_id,
+                    Vec::new(),
+                    said.clone(),
+                );
                 // An agency that could not rebuild is suspended, its cursor at the gap.
-                if let (Some(code), Some(scope)) = (said.get("error").and_then(Value::as_str), self.agency_scope.clone()) {
+                if let (Some(code), Some(scope)) = (
+                    said.get("error").and_then(Value::as_str),
+                    self.agency_scope.clone(),
+                ) {
                     self.coordinator.suspend_scope(&scope);
                     self.journal_scope(target_tick, &tx_id, &scope, true, code);
                 }
@@ -3611,8 +5065,14 @@ impl Composition {
                     }
                 }
             }
-            let delivered: BTreeSet<&str> = final_receipts.iter().map(|r| r.operation_id.as_str()).collect();
-            self.pending_outcomes = pending.into_iter().filter(|op| !delivered.contains(op.as_str())).collect();
+            let delivered: BTreeSet<&str> = final_receipts
+                .iter()
+                .map(|r| r.operation_id.as_str())
+                .collect();
+            self.pending_outcomes = pending
+                .into_iter()
+                .filter(|op| !delivered.contains(op.as_str()))
+                .collect();
             outcome?;
         }
 
@@ -3620,19 +5080,43 @@ impl Composition {
         // results (NEXUS §12.3: terminal outcomes only after the owner commits them). A suspended or non-due narrative
         // is told nothing: what it is owed waits for its next run (I-23, NX-02).
         let mut delivered: Vec<Value> = Vec::new();
-        if let Some(nar) = narrative.as_deref_mut().filter(|_| narrative_due && !self.narrative_suspended()) {
+        if let Some(nar) = narrative
+            .as_deref_mut()
+            .filter(|_| narrative_due && !self.narrative_suspended())
+        {
             let mut still_open = Vec::new();
             let mut outstanding = std::mem::take(&mut self.outstanding_requests).into_iter();
             let mut outcome: Result<()> = Ok(());
             while let Some(o) = outstanding.next() {
-                let OutstandingRequest { request_id, operation_id, tick, correlation_id, causation_refs, routed_event_id, reconciling } = o;
+                let OutstandingRequest {
+                    request_id,
+                    operation_id,
+                    tick,
+                    correlation_id,
+                    causation_refs,
+                    routed_event_id,
+                    reconciling,
+                } = o;
                 match world.status(&operation_id) {
                     Ok(r) if r.status.is_terminal() => {
-                        let status = if r.status == Status::Completed { "completed" } else { "failed" };
+                        let status = if r.status == Status::Completed {
+                            "completed"
+                        } else {
+                            "failed"
+                        };
                         let mut payload = Value::map([
                             ("request_id", request_id.as_str().into()),
                             ("status", status.into()),
-                            ("result", Value::map([("code", r.code.map(|c| c.as_str().into()).unwrap_or(Value::Null)), ("message", r.message.as_str().into())])),
+                            (
+                                "result",
+                                Value::map([
+                                    (
+                                        "code",
+                                        r.code.map(|c| c.as_str().into()).unwrap_or(Value::Null),
+                                    ),
+                                    ("message", r.message.as_str().into()),
+                                ]),
+                            ),
                         ]);
                         // The result carries the request's correlation and is caused by the committed world events
                         // that answered it (NX-R01.T3; NEXUS §10, §12.3). The coordinator's own routing record is
@@ -3644,27 +5128,56 @@ impl Composition {
                                 m.insert("correlation_id".into(), c.as_str().into());
                             }
                             if !causes.is_empty() {
-                                m.insert("cause_event_ids".into(), Value::List(causes.iter().map(|s| s.as_str().into()).collect()));
+                                m.insert(
+                                    "cause_event_ids".into(),
+                                    Value::List(causes.iter().map(|s| s.as_str().into()).collect()),
+                                );
                             }
                         }
                         let input_op_id = format!("{operation_id}:result");
-                        match nar.submit_narrative_input(&input_op_id, INPUT_RECORD_TASK_RESULT, payload.clone()) {
+                        match nar.submit_narrative_input(
+                            &input_op_id,
+                            INPUT_RECORD_TASK_RESULT,
+                            payload.clone(),
+                        ) {
                             Ok(_) => {
-                                narrative_inputs.push(RecordedNarrativeInput { operation_id: input_op_id, input_type: INPUT_RECORD_TASK_RESULT.into(), payload });
+                                narrative_inputs.push(RecordedNarrativeInput {
+                                    operation_id: input_op_id,
+                                    input_type: INPUT_RECORD_TASK_RESULT.into(),
+                                    payload,
+                                });
                                 self.coordinator.complete_in_flight(&operation_id);
                                 self.intent_traces.remove(&operation_id);
-                                let answered = Value::map([("request_id", request_id.as_str().into()), ("operation_id", operation_id.as_str().into()), ("status", r.status.as_str().into())]);
+                                let answered = Value::map([
+                                    ("request_id", request_id.as_str().into()),
+                                    ("operation_id", operation_id.as_str().into()),
+                                    ("status", r.status.as_str().into()),
+                                ]);
                                 let mut journal_causes = causes.clone();
                                 if let Some(routed) = &routed_event_id {
                                     if !journal_causes.contains(routed) {
                                         journal_causes.insert(0, routed.clone());
                                     }
                                 }
-                                self.journal(target_tick, event::REQUEST_ANSWERED, correlation_id.as_deref().unwrap_or(&operation_id), journal_causes, answered.clone());
+                                self.journal(
+                                    target_tick,
+                                    event::REQUEST_ANSWERED,
+                                    correlation_id.as_deref().unwrap_or(&operation_id),
+                                    journal_causes,
+                                    answered.clone(),
+                                );
                                 delivered.push(answered);
                             }
                             Err(e) => {
-                                still_open.push(OutstandingRequest { request_id, operation_id, tick, correlation_id, causation_refs, routed_event_id, reconciling });
+                                still_open.push(OutstandingRequest {
+                                    request_id,
+                                    operation_id,
+                                    tick,
+                                    correlation_id,
+                                    causation_refs,
+                                    routed_event_id,
+                                    reconciling,
+                                });
                                 still_open.extend(outstanding);
                                 outcome = Err(e);
                                 break;
@@ -3672,7 +5185,18 @@ impl Composition {
                         }
                     }
                     // The world took it and it is not finished: it stays outstanding, and is no longer reconciling.
-                    Ok(_) => still_open.push(OutstandingRequest { reconciling: false, ..OutstandingRequest { request_id, operation_id, tick, correlation_id, causation_refs, routed_event_id, reconciling } }),
+                    Ok(_) => still_open.push(OutstandingRequest {
+                        reconciling: false,
+                        ..OutstandingRequest {
+                            request_id,
+                            operation_id,
+                            tick,
+                            correlation_id,
+                            causation_refs,
+                            routed_event_id,
+                            reconciling,
+                        }
+                    }),
                     // A request whose submit's outcome was unknown, and which the world now says it never took: the
                     // request is over, and the narrative is told so (NEXUS §9; I-13).
                     Err(e) if e.code == ErrorCode::UnknownReference && reconciling => {
@@ -3682,14 +5206,41 @@ impl Composition {
                             ("status", "failed".into()),
                             ("result", Value::map([("code", ErrorCode::ProviderUnavailable.as_str().into()), ("message", "the world did not take the request: its submit failed and the world has no record of it".into())])),
                         ]);
-                        nar.submit_narrative_input(&format!("{operation_id}:result"), INPUT_RECORD_TASK_RESULT, payload.clone())?;
-                        narrative_inputs.push(RecordedNarrativeInput { operation_id: format!("{operation_id}:result"), input_type: INPUT_RECORD_TASK_RESULT.into(), payload });
-                        let entry = Value::map([("request_id", request_id.as_str().into()), ("operation_id", operation_id.as_str().into()), ("outcome", ErrorCode::ProviderUnavailable.as_str().into()), ("status", "failed".into())]);
-                        self.route(target_tick, &mut delivered, entry, correlation_id.as_deref(), &causation_refs);
+                        nar.submit_narrative_input(
+                            &format!("{operation_id}:result"),
+                            INPUT_RECORD_TASK_RESULT,
+                            payload.clone(),
+                        )?;
+                        narrative_inputs.push(RecordedNarrativeInput {
+                            operation_id: format!("{operation_id}:result"),
+                            input_type: INPUT_RECORD_TASK_RESULT.into(),
+                            payload,
+                        });
+                        let entry = Value::map([
+                            ("request_id", request_id.as_str().into()),
+                            ("operation_id", operation_id.as_str().into()),
+                            ("outcome", ErrorCode::ProviderUnavailable.as_str().into()),
+                            ("status", "failed".into()),
+                        ]);
+                        self.route(
+                            target_tick,
+                            &mut delivered,
+                            entry,
+                            correlation_id.as_deref(),
+                            &causation_refs,
+                        );
                     }
                     // The status of one operation cannot be had now: that request stays outstanding (and reconciling, if
                     // it was) and the others are still asked (INT-03.T3; NEXUS §20: continue independent scopes).
-                    Err(_) => still_open.push(OutstandingRequest { request_id, operation_id, tick, correlation_id, causation_refs, routed_event_id, reconciling }),
+                    Err(_) => still_open.push(OutstandingRequest {
+                        request_id,
+                        operation_id,
+                        tick,
+                        correlation_id,
+                        causation_refs,
+                        routed_event_id,
+                        reconciling,
+                    }),
                 }
             }
             self.outstanding_requests = still_open;
@@ -3697,7 +5248,8 @@ impl Composition {
         }
 
         // B5: narrative epoch at committed frontier (never advances world time, I-10)
-        self.coordinator.advance_barrier(Barrier::B5NarrativeEpoch)?;
+        self.coordinator
+            .advance_barrier(Barrier::B5NarrativeEpoch)?;
         let tick_before_narrative = world.get_frontier("world")?.tick;
         let suspended_before_epoch = self.narrative_suspended();
         let narrative_epoch = match narrative.as_deref_mut().filter(|_| narrative_due) {
@@ -3714,7 +5266,13 @@ impl Composition {
                                 causes.push(e.event_id.clone());
                             }
                         }
-                        self.spend_wake(ScheduledPart::Narrative, reasons, target_tick, &tx_id, causes);
+                        self.spend_wake(
+                            ScheduledPart::Narrative,
+                            reasons,
+                            target_tick,
+                            &tx_id,
+                            causes,
+                        );
                     }
                     Some(epoch)
                 }
@@ -3727,28 +5285,45 @@ impl Composition {
         };
         let tick_after_narrative = world.get_frontier("world")?.tick;
         if tick_after_narrative != tick_before_narrative {
-            return Err(NexusError::new(ErrorCode::InvalidTransition, "narrative epoch must not advance world time (I-10)"));
+            return Err(NexusError::new(
+                ErrorCode::InvalidTransition,
+                "narrative epoch must not advance world time (I-10)",
+            ));
         }
         // A gap in the world's event stream suspends the narrative (NEXUS §10, §20: "Suspend dependent scopes when
         // providers fail. Continue independent scopes"; I-15). The narrative keeps being asked at B5, since its next
         // epoch is how it resynchronizes when the world supplies the missing event; an epoch without a gap resumes it.
-        if let (Some(scope), Some(epoch)) = (self.narrative_scope.clone(), narrative_epoch.as_ref()) {
+        if let (Some(scope), Some(epoch)) = (self.narrative_scope.clone(), narrative_epoch.as_ref())
+        {
             if Self::history_gap(epoch) {
                 self.coordinator.suspend_scope(&scope);
-                self.journal_scope(target_tick, &tx_id, &scope, true, ErrorCode::HistoryGap.as_str());
+                self.journal_scope(
+                    target_tick,
+                    &tx_id,
+                    &scope,
+                    true,
+                    ErrorCode::HistoryGap.as_str(),
+                );
             } else if self.coordinator.is_scope_suspended(&scope) {
                 self.coordinator.resume_scope(&scope);
                 self.journal_scope(target_tick, &tx_id, &scope, false, "epoch without a gap");
             }
         }
-        let narrative_suspended = self.narrative_scope.as_deref().map_or(false, |s| self.coordinator.is_scope_suspended(s));
+        let narrative_suspended = self
+            .narrative_scope
+            .as_deref()
+            .map_or(false, |s| self.coordinator.is_scope_suspended(s));
 
         // B6: collect outgoing narrative requests. A suspended or non-due narrative takes no part in the routing.
-        self.coordinator.advance_barrier(Barrier::B6RouteNarrative)?;
+        self.coordinator
+            .advance_barrier(Barrier::B6RouteNarrative)?;
         let narrative_requests = if !narrative_due || narrative_suspended {
             Vec::new()
         } else {
-            narrative.as_deref().map(|n| n.pending_requests()).unwrap_or_default()
+            narrative
+                .as_deref()
+                .map(|n| n.pending_requests())
+                .unwrap_or_default()
         };
         // A request that names an actor is put to the agency (NEXUS §14); an agency whose scope is suspended is
         // not asked, and the request waits for its next run as one the actor deferred does (I-23).
@@ -3757,10 +5332,18 @@ impl Composition {
         let mut routed: Vec<Value> = Vec::new();
         // The action schemas the world registers (NEXUS §6, §12.3): a world that declares some takes a request only
         // under one of them.
-        let registered: Vec<String> = if narrative_requests.is_empty() { Vec::new() } else { world.describe().schemas };
+        let registered: Vec<String> = if narrative_requests.is_empty() {
+            Vec::new()
+        } else {
+            world.describe().schemas
+        };
         for (index, entry) in narrative_requests.iter().enumerate() {
             // A request for another target (the host, a disclosure) is the host's to route.
-            if entry.get("target_adapter").and_then(Value::as_str).is_some_and(|t| t != request_target::WORLD) {
+            if entry
+                .get("target_adapter")
+                .and_then(Value::as_str)
+                .is_some_and(|t| t != request_target::WORLD)
+            {
                 continue;
             }
             // The contract's shape (`PendingRequest`). One that breaks it is not sent: its outcome is defined
@@ -3768,18 +5351,37 @@ impl Composition {
             let r = match PendingRequest::from_value(entry) {
                 Ok(r) => r,
                 Err(e) => {
-                    let request_id = entry.get("request_id").and_then(Value::as_str).unwrap_or_default().to_string();
-                    let operation_id = format!("{}:request:{}", self.coordinator.session_id, request_id);
+                    let request_id = entry
+                        .get("request_id")
+                        .and_then(Value::as_str)
+                        .unwrap_or_default()
+                        .to_string();
+                    let operation_id =
+                        format!("{}:request:{}", self.coordinator.session_id, request_id);
                     if !request_id.is_empty() {
                         let payload = Value::map([
                             ("request_id", request_id.as_str().into()),
                             ("status", "failed".into()),
-                            ("result", Value::map([("code", e.code.as_str().into()), ("message", e.message.as_str().into())])),
+                            (
+                                "result",
+                                Value::map([
+                                    ("code", e.code.as_str().into()),
+                                    ("message", e.message.as_str().into()),
+                                ]),
+                            ),
                         ]);
                         if let Some(nar) = narrative.as_deref_mut() {
                             let input_op_id = format!("{operation_id}:result");
-                            nar.submit_narrative_input(&input_op_id, INPUT_RECORD_TASK_RESULT, payload.clone())?;
-                            narrative_inputs.push(RecordedNarrativeInput { operation_id: input_op_id, input_type: INPUT_RECORD_TASK_RESULT.into(), payload });
+                            nar.submit_narrative_input(
+                                &input_op_id,
+                                INPUT_RECORD_TASK_RESULT,
+                                payload.clone(),
+                            )?;
+                            narrative_inputs.push(RecordedNarrativeInput {
+                                operation_id: input_op_id,
+                                input_type: INPUT_RECORD_TASK_RESULT.into(),
+                                payload,
+                            });
                         }
                     }
                     let entry = Value::map([
@@ -3790,8 +5392,17 @@ impl Composition {
                         ("status", "failed".into()),
                         ("message", e.message.as_str().into()),
                     ]);
-                    let request_correlation = entry.get("request_id").and_then(Value::as_str).map(str::to_string);
-                    self.route(target_tick, &mut routed, entry, request_correlation.as_deref(), &[]);
+                    let request_correlation = entry
+                        .get("request_id")
+                        .and_then(Value::as_str)
+                        .map(str::to_string);
+                    self.route(
+                        target_tick,
+                        &mut routed,
+                        entry,
+                        request_correlation.as_deref(),
+                        &[],
+                    );
                     continue;
                 }
             };
@@ -3816,7 +5427,11 @@ impl Composition {
             // duplicate effects"). A narrative lists a request until it is told how it ended (NEXUS 12.3), so one the
             // world has not finished is still listed at the narrative's next runs; its result is delivered at the B4
             // after the world commits it.
-            if self.outstanding_requests.iter().any(|o| o.request_id == request_id) {
+            if self
+                .outstanding_requests
+                .iter()
+                .any(|o| o.request_id == request_id)
+            {
                 continue;
             }
             let operation_id = format!("{}:request:{}", self.coordinator.session_id, request_id);
@@ -3828,20 +5443,50 @@ impl Composition {
             let unroutable = if observed {
                 Some(Self::observed_world())
             } else if !registered.is_empty() && !registered.iter().any(|s| s == &r.action_type) {
-                Some(NexusError::new(ErrorCode::UnknownReference, format!("the world registers no action schema {:?}", r.action_type)))
+                Some(NexusError::new(
+                    ErrorCode::UnknownReference,
+                    format!("the world registers no action schema {:?}", r.action_type),
+                ))
             } else {
                 None
             };
             if let Some(e) = unroutable {
-                let entry = Self::fail_request(narrative.as_deref_mut(), narrative_inputs, &request_id, &operation_id, &e)?;
-                self.route(target_tick, &mut routed, entry, request_correlation.as_deref(), &request_causes);
+                let entry = Self::fail_request(
+                    narrative.as_deref_mut(),
+                    narrative_inputs,
+                    &request_id,
+                    &operation_id,
+                    &e,
+                )?;
+                self.route(
+                    target_tick,
+                    &mut routed,
+                    entry,
+                    request_correlation.as_deref(),
+                    &request_causes,
+                );
                 continue;
             }
             // NEXUS §11: reject lossy tick_unit mappings for deadlines that require exact time. The request alone is
             // refused, with a defined outcome (`INVALID_SCHEMA`, failed) told to the narrative; the tick goes on.
-            if let Some(Err(e)) = r.deadline_tick.map(|deadline| Self::map_deadline(deadline, self.world_tick_unit)) {
-                let entry = Self::fail_request(narrative.as_deref_mut(), narrative_inputs, &request_id, &operation_id, &e)?;
-                self.route(target_tick, &mut routed, entry, request_correlation.as_deref(), &request_causes);
+            if let Some(Err(e)) = r
+                .deadline_tick
+                .map(|deadline| Self::map_deadline(deadline, self.world_tick_unit))
+            {
+                let entry = Self::fail_request(
+                    narrative.as_deref_mut(),
+                    narrative_inputs,
+                    &request_id,
+                    &operation_id,
+                    &e,
+                )?;
+                self.route(
+                    target_tick,
+                    &mut routed,
+                    entry,
+                    request_correlation.as_deref(),
+                    &request_causes,
+                );
                 continue;
             }
             let graph_id = r.graph_id.clone().unwrap_or_default();
@@ -3852,7 +5497,9 @@ impl Composition {
             // by content, `assign_execution_authority`, `declare_operations`), sends a request straight through to the
             // world, its executor; a request naming no one is an opportunity the world may take up.
             let class = match &actor {
-                Some(a) if !self.executes_directly(&graph_id, a, &r.action_type) => InterventionClass::RequestMotivation,
+                Some(a) if !self.executes_directly(&graph_id, a, &r.action_type) => {
+                    InterventionClass::RequestMotivation
+                }
                 Some(_) => InterventionClass::DirectExecution,
                 None => InterventionClass::EstablishOpportunity,
             };
@@ -3863,8 +5510,20 @@ impl Composition {
                 // registered names or whole-family), this composition's agency is not the actor's decision authority
                 // and must not be asked (no decision point call, no journal write, no non-controller Defer/Refuse).
                 if let Some(e) = actor.as_deref().and_then(|a| self.decision_unauthorised(a)) {
-                    let entry = Self::fail_request(narrative.as_deref_mut(), narrative_inputs, &request_id, &operation_id, &e)?;
-                    self.route(target_tick, &mut routed, entry, request_correlation.as_deref(), &request_causes);
+                    let entry = Self::fail_request(
+                        narrative.as_deref_mut(),
+                        narrative_inputs,
+                        &request_id,
+                        &operation_id,
+                        &e,
+                    )?;
+                    self.route(
+                        target_tick,
+                        &mut routed,
+                        entry,
+                        request_correlation.as_deref(),
+                        &request_causes,
+                    );
                     continue;
                 }
                 let req = NarrativeRequest {
@@ -3884,7 +5543,9 @@ impl Composition {
                 let decision = match agency.as_deref_mut().filter(|_| agency_active) {
                     Some(ag) => ag.narrative_request(&req)?,
                     None if agency_present => InterventionDecision::Defer,
-                    None => InterventionDecision::Refuse { reason: "NO_DECISION_HANDLER".into() },
+                    None => InterventionDecision::Refuse {
+                        reason: "NO_DECISION_HANDLER".into(),
+                    },
                 };
                 let (outcome, status) = match decision {
                     InterventionDecision::Accept => (None, None),
@@ -3894,38 +5555,87 @@ impl Composition {
                         let payload = Value::map([
                             ("request_id", request_id.as_str().into()),
                             ("status", "failed".into()),
-                            ("result", Value::map([("code", reason.as_str().into()), ("message", format!("refused by the actor's decision authority: {reason}").into())])),
+                            (
+                                "result",
+                                Value::map([
+                                    ("code", reason.as_str().into()),
+                                    (
+                                        "message",
+                                        format!(
+                                            "refused by the actor's decision authority: {reason}"
+                                        )
+                                        .into(),
+                                    ),
+                                ]),
+                            ),
                         ]);
                         if let Some(nar) = narrative.as_deref_mut() {
                             let input_op_id = format!("{operation_id}:result");
-                            nar.submit_narrative_input(&input_op_id, INPUT_RECORD_TASK_RESULT, payload.clone())?;
-                            narrative_inputs.push(RecordedNarrativeInput { operation_id: input_op_id, input_type: INPUT_RECORD_TASK_RESULT.into(), payload });
+                            nar.submit_narrative_input(
+                                &input_op_id,
+                                INPUT_RECORD_TASK_RESULT,
+                                payload.clone(),
+                            )?;
+                            narrative_inputs.push(RecordedNarrativeInput {
+                                operation_id: input_op_id,
+                                input_type: INPUT_RECORD_TASK_RESULT.into(),
+                                payload,
+                            });
                         }
                         (Some(format!("refused:{reason}")), Some("failed"))
                     }
                 };
                 if let Some(outcome) = outcome {
-                    let mut entry = Value::map([("request_id", request_id.as_str().into()), ("operation_id", operation_id.as_str().into()), ("outcome", outcome.into())]);
+                    let mut entry = Value::map([
+                        ("request_id", request_id.as_str().into()),
+                        ("operation_id", operation_id.as_str().into()),
+                        ("outcome", outcome.into()),
+                    ]);
                     if let (Some(st), Value::Map(m)) = (status, &mut entry) {
                         m.insert("status".into(), st.into());
                     }
-                    self.route(target_tick, &mut routed, entry, request_correlation.as_deref(), &request_causes);
+                    self.route(
+                        target_tick,
+                        &mut routed,
+                        entry,
+                        request_correlation.as_deref(),
+                        &request_causes,
+                    );
                     continue;
                 }
                 // NEXUS §7, §14, AUTH-005, AUTH-006: an accepted motivation request acts on behalf of the actor's
                 // decision authority and must pass the same execution-authority fence as any B3 agency intent before
                 // querying lease authorization or submitting to the world (refusing when another graph owns execution
                 // of this operation, or another executor holds `family::DECISIONS` without an agency carve-out).
-                if let Some(e) = actor.as_deref().and_then(|a| self.execution_unauthorised(a, &r.action_type)) {
-                    let entry = Self::fail_request(narrative.as_deref_mut(), narrative_inputs, &request_id, &operation_id, &e)?;
-                    self.route(target_tick, &mut routed, entry, request_correlation.as_deref(), &request_causes);
+                if let Some(e) = actor
+                    .as_deref()
+                    .and_then(|a| self.execution_unauthorised(a, &r.action_type))
+                {
+                    let entry = Self::fail_request(
+                        narrative.as_deref_mut(),
+                        narrative_inputs,
+                        &request_id,
+                        &operation_id,
+                        &e,
+                    )?;
+                    self.route(
+                        target_tick,
+                        &mut routed,
+                        entry,
+                        request_correlation.as_deref(),
+                        &request_causes,
+                    );
                     continue;
                 }
                 // Accepted by the actor's decision authority (NEXUS §9, §14; ED-A020; OM-04.T2): obtain the accepting
                 // decision authority's world decision-lease authorization across the actor's registered names so the
                 // world's lease fence validates it at admission and commit (I-14).
-                if let (Some(ag), Some(a)) = (agency.as_deref_mut().filter(|_| agency_active), actor.as_deref()) {
-                    let names: Vec<String> = self.names_of(a).1.into_iter().map(str::to_string).collect();
+                if let (Some(ag), Some(a)) = (
+                    agency.as_deref_mut().filter(|_| agency_active),
+                    actor.as_deref(),
+                ) {
+                    let names: Vec<String> =
+                        self.names_of(a).1.into_iter().map(str::to_string).collect();
                     for name in &names {
                         if let Some(auth) = ag.decision_authorization(name) {
                             motivation_auth = Some(auth);
@@ -3937,17 +5647,33 @@ impl Composition {
             // NEXUS §13, ED-A020: resolve the actor to its registered world entity so the world's decision-lease
             // fence, entity denials/restrictions, and emitted events all see the world entity consistently with the
             // registered execution partition.
-            let world_actor = actor.as_deref().map(|a| self.world_entity_of(a).to_string());
+            let world_actor = actor
+                .as_deref()
+                .map(|a| self.world_entity_of(a).to_string());
             let (issuer_id, execution_epoch) = if class == InterventionClass::DirectExecution {
                 let epoch = if let Some(wa) = world_actor.as_deref() {
-                    if let Some(grant) = self.execution_partitions.get(&(wa.to_string(), r.action_type.clone())) {
+                    if let Some(grant) = self
+                        .execution_partitions
+                        .get(&(wa.to_string(), r.action_type.clone()))
+                    {
                         if grant.holder == graph_id {
                             Some(grant.epoch)
                         } else {
                             None
                         }
-                    } else if !observed && registered.iter().any(|s| s == REGISTER_DECISION_PROVIDER_ACTION) {
-                        self.register_partition(world, wa, &r.action_type, &graph_id, target_tick, "grant")?
+                    } else if !observed
+                        && registered
+                            .iter()
+                            .any(|s| s == REGISTER_DECISION_PROVIDER_ACTION)
+                    {
+                        self.register_partition(
+                            world,
+                            wa,
+                            &r.action_type,
+                            &graph_id,
+                            target_tick,
+                            "grant",
+                        )?
                     } else {
                         None
                     }
@@ -3994,7 +5720,13 @@ impl Composition {
                         ("outcome", "deferred".into()),
                         ("reason", e.code.as_str().into()),
                     ]);
-                    self.route(target_tick, &mut routed, entry, request_correlation.as_deref(), &request_causes);
+                    self.route(
+                        target_tick,
+                        &mut routed,
+                        entry,
+                        request_correlation.as_deref(),
+                        &request_causes,
+                    );
                     Ok(None)
                 }
                 Ok(()) => world.submit(&intent.without_tracing()).map(Some),
@@ -4007,8 +5739,23 @@ impl Composition {
                         self.coordinator.complete_in_flight(&operation_id);
                     }
                     let entry = routed_entry(rec.status.as_str());
-                    let routed_event_id = self.route(target_tick, &mut routed, entry, request_correlation.as_deref(), &request_causes);
-                    self.outstanding_requests.push(OutstandingRequest { routed_event_id, ..OutstandingRequest::new(&request_id, &operation_id, target_tick, request_correlation.clone(), request_causes.clone()) });
+                    let routed_event_id = self.route(
+                        target_tick,
+                        &mut routed,
+                        entry,
+                        request_correlation.as_deref(),
+                        &request_causes,
+                    );
+                    self.outstanding_requests.push(OutstandingRequest {
+                        routed_event_id,
+                        ..OutstandingRequest::new(
+                            &request_id,
+                            &operation_id,
+                            target_tick,
+                            request_correlation.clone(),
+                            request_causes.clone(),
+                        )
+                    });
                 }
                 Err(e) => {
                     // The world did not answer, or answered with an error that says nothing about whether it took the
@@ -4020,23 +5767,53 @@ impl Composition {
                         // The world took it: it is outstanding like any other, and its result returns at a B4.
                         Ok(Some(rec)) => {
                             let entry = routed_entry(rec.status.as_str());
-                            let routed_event_id = self.route(target_tick, &mut routed, entry, request_correlation.as_deref(), &request_causes);
-                            self.outstanding_requests.push(OutstandingRequest { routed_event_id, ..OutstandingRequest::new(&request_id, &operation_id, target_tick, request_correlation.clone(), request_causes.clone()) });
+                            let routed_event_id = self.route(
+                                target_tick,
+                                &mut routed,
+                                entry,
+                                request_correlation.as_deref(),
+                                &request_causes,
+                            );
+                            self.outstanding_requests.push(OutstandingRequest {
+                                routed_event_id,
+                                ..OutstandingRequest::new(
+                                    &request_id,
+                                    &operation_id,
+                                    target_tick,
+                                    request_correlation.clone(),
+                                    request_causes.clone(),
+                                )
+                            });
                         }
                         // The world cannot say (its status is unavailable too): the operation is kept in reconciliation, not
                         // failed and not sent again (I-13). The narrative is told it is being reconciled; its entry says so.
-                        Err(status_err) if Self::is_unknown_outcome(&e) && Self::is_unknown_outcome(&status_err) => {
+                        Err(status_err)
+                            if Self::is_unknown_outcome(&e)
+                                && Self::is_unknown_outcome(&status_err) =>
+                        {
                             let entry = Value::map([
                                 ("request_id", request_id.as_str().into()),
                                 ("operation_id", operation_id.as_str().into()),
                                 ("outcome", "reconciling".into()),
                                 ("reason", e.code.as_str().into()),
                             ]);
-                            let routed_event_id = self.route(target_tick, &mut routed, entry, request_correlation.as_deref(), &request_causes);
+                            let routed_event_id = self.route(
+                                target_tick,
+                                &mut routed,
+                                entry,
+                                request_correlation.as_deref(),
+                                &request_causes,
+                            );
                             self.outstanding_requests.push(OutstandingRequest {
                                 reconciling: true,
                                 routed_event_id,
-                                ..OutstandingRequest::new(&request_id, &operation_id, target_tick, request_correlation.clone(), request_causes.clone())
+                                ..OutstandingRequest::new(
+                                    &request_id,
+                                    &operation_id,
+                                    target_tick,
+                                    request_correlation.clone(),
+                                    request_causes.clone(),
+                                )
                             });
                         }
                         // The world did not take it (it says so), or it says so through a status it can answer: the request
@@ -4047,19 +5824,39 @@ impl Composition {
                             let payload = Value::map([
                                 ("request_id", request_id.as_str().into()),
                                 ("status", "failed".into()),
-                                ("result", Value::map([("code", e.code.as_str().into()), ("message", e.message.as_str().into())])),
+                                (
+                                    "result",
+                                    Value::map([
+                                        ("code", e.code.as_str().into()),
+                                        ("message", e.message.as_str().into()),
+                                    ]),
+                                ),
                             ]);
                             if let Some(nar) = narrative.as_deref_mut() {
                                 let input_op_id = format!("{operation_id}:result");
-                                nar.submit_narrative_input(&input_op_id, INPUT_RECORD_TASK_RESULT, payload.clone())?;
-                                narrative_inputs.push(RecordedNarrativeInput { operation_id: input_op_id, input_type: INPUT_RECORD_TASK_RESULT.into(), payload });
+                                nar.submit_narrative_input(
+                                    &input_op_id,
+                                    INPUT_RECORD_TASK_RESULT,
+                                    payload.clone(),
+                                )?;
+                                narrative_inputs.push(RecordedNarrativeInput {
+                                    operation_id: input_op_id,
+                                    input_type: INPUT_RECORD_TASK_RESULT.into(),
+                                    payload,
+                                });
                             }
                             // The entry says the request is over, as a delivered result's does (`status`).
                             let mut entry = routed_entry(e.code.as_str());
                             if let Value::Map(m) = &mut entry {
                                 m.insert("status".into(), "failed".into());
                             }
-                            self.route(target_tick, &mut routed, entry, request_correlation.as_deref(), &request_causes);
+                            self.route(
+                                target_tick,
+                                &mut routed,
+                                entry,
+                                request_correlation.as_deref(),
+                                &request_causes,
+                            );
                         }
                     }
                 }
@@ -4099,8 +5896,21 @@ fn first_difference(expected: &[String], actual: &[String]) -> Option<String> {
 
 /// A provider's question the record does not answer, as a divergence of that provider (NEXUS 19).
 fn external_divergence(m: ReplayMismatch, tick: Tick, entry: Option<usize>) -> Divergence {
-    let report = DivergenceReport { tick, component: m.actual_call.clone(), expected: m.expected, actual: m.actual, first_differing_event: None, first_differing_receipt: None };
-    Divergence { report, entry, expected_frontier: None, actual_frontier: None, input: Some(m.actual_call) }
+    let report = DivergenceReport {
+        tick,
+        component: m.actual_call.clone(),
+        expected: m.expected,
+        actual: m.actual,
+        first_differing_event: None,
+        first_differing_receipt: None,
+    };
+    Divergence {
+        report,
+        entry,
+        expected_frontier: None,
+        actual_frontier: None,
+        input: Some(m.actual_call),
+    }
 }
 
 /// The name a divergence gives a host's input: its call, and the operation it concerns where its arguments name one.
@@ -4149,7 +5959,10 @@ impl<'r> Replay<'r> {
             Some(RunEntry::Step(s)) => format!("the step to tick {}", s.target_tick),
             None => "the end of the record".to_string(),
         };
-        NexusError::new(ErrorCode::PreconditionFailed, format!("entry {} is {found}, not {wanted}", self.next))
+        NexusError::new(
+            ErrorCode::PreconditionFailed,
+            format!("entry {} is {found}, not {wanted}", self.next),
+        )
     }
 
     /// Gives the next entry, one of the composition's own inputs (a host intent, a hand-over, a presentation), again on
@@ -4175,18 +5988,44 @@ impl<'r> Replay<'r> {
     /// another name, or other arguments), where its result differs (`host`), or where the world's or the agency's state
     /// after it differs from the record's (`world`, `agency`; `agency` is the one the host's input reached, when the
     /// record kept its hash).
-    pub fn host_input<W>(&mut self, comp: &Composition, call: &str, args: &Value, result: Value, world: &W, agency: Option<&dyn DecisionCollector>) -> Result<Option<Divergence>>
+    pub fn host_input<W>(
+        &mut self,
+        comp: &Composition,
+        call: &str,
+        args: &Value,
+        result: Value,
+        world: &W,
+        agency: Option<&dyn DecisionCollector>,
+    ) -> Result<Option<Divergence>>
     where
         W: Provider + Checkpoint + ?Sized,
     {
         let index = self.next;
         let label = input_label(call, args);
-        let diverge = |component: &str, expected: String, actual: String| -> Result<Option<Divergence>> {
-            let report = DivergenceReport { tick: comp.coordinator.tick(), component: component.into(), expected, actual, first_differing_event: None, first_differing_receipt: None };
-            Ok(Some(Divergence { report, entry: Some(index), expected_frontier: None, actual_frontier: Some(world.get_frontier(journal::WORLD)?), input: Some(label.clone()) }))
-        };
+        let diverge =
+            |component: &str, expected: String, actual: String| -> Result<Option<Divergence>> {
+                let report = DivergenceReport {
+                    tick: comp.coordinator.tick(),
+                    component: component.into(),
+                    expected,
+                    actual,
+                    first_differing_event: None,
+                    first_differing_receipt: None,
+                };
+                Ok(Some(Divergence {
+                    report,
+                    entry: Some(index),
+                    expected_frontier: None,
+                    actual_frontier: Some(world.get_frontier(journal::WORLD)?),
+                    input: Some(label.clone()),
+                }))
+            };
         let given = match self.record.entries.get(index) {
-            Some(RunEntry::Input(given)) if given.call == call && !input::is_composition_input(call) => given,
+            Some(RunEntry::Input(given))
+                if given.call == call && !input::is_composition_input(call) =>
+            {
+                given
+            }
             other => {
                 let expected = match other {
                     Some(RunEntry::Input(i)) => i.call.clone(),
@@ -4251,14 +6090,23 @@ impl<'r> Replay<'r> {
         self.next += 1;
         if self.scheduling_from_record {
             comp.apply_scheduling(&step.scheduling)?;
-        } else if let Some(d) = comp.scheduling_divergence(&step.scheduling, step.target_tick, index, &*world)? {
+        } else if let Some(d) =
+            comp.scheduling_divergence(&step.scheduling, step.target_tick, index, &*world)?
+        {
             let not_stepped = NexusError::new(
                 ErrorCode::PreconditionFailed,
                 format!("the step to tick {} is not replayed: the host's scheduling differs from the record's at {}", step.target_tick, d.input.as_deref().unwrap_or("scheduling")),
             );
-            return Ok(ReplayedStep { result: Err(not_stepped), divergence: Some(d) });
+            return Ok(ReplayedStep {
+                result: Err(not_stepped),
+                divergence: Some(d),
+            });
         }
-        self.collector.declared = step.scheduling.get(AGENCY_OBSERVER).map(Observer::from_value).transpose()?;
+        self.collector.declared = step
+            .scheduling
+            .get(AGENCY_OBSERVER)
+            .map(Observer::from_value)
+            .transpose()?;
         let (live_agency, live_narrative) = (agency.is_some(), narrative.is_some());
         let mut trace = StepTrace::default();
         let result = {
@@ -4267,32 +6115,73 @@ impl<'r> Replay<'r> {
                 (true, Some(a)) => Some(&mut **a),
                 (true, None) => Some(&mut self.collector),
             };
-            let nar: Option<&mut dyn NarrativeRunner> = match (step.with_narrative, narrative.as_mut()) {
-                (false, _) => None,
-                (true, Some(n)) => Some(&mut **n),
-                (true, None) => Some(&mut self.narrative),
-            };
-            comp.step_tick_inner(step.caller.as_deref(), world, ag, nar, &step.observer, step.target_tick, step.budget, &mut trace)
+            let nar: Option<&mut dyn NarrativeRunner> =
+                match (step.with_narrative, narrative.as_mut()) {
+                    (false, _) => None,
+                    (true, Some(n)) => Some(&mut **n),
+                    (true, None) => Some(&mut self.narrative),
+                };
+            comp.step_tick_inner(
+                step.caller.as_deref(),
+                world,
+                ag,
+                nar,
+                &step.observer,
+                step.target_tick,
+                step.budget,
+                &mut trace,
+            )
         };
         // A provider asked a question the record does not answer: the replay has left the record there.
         if let Some(m) = answers.and_then(|a| a.last_mismatch()) {
-            return Ok(ReplayedStep { result, divergence: Some(external_divergence(m, step.target_tick, Some(index))) });
+            return Ok(ReplayedStep {
+                result,
+                divergence: Some(external_divergence(m, step.target_tick, Some(index))),
+            });
         }
-        let narrative_mismatch = if live_narrative { None } else { self.narrative.last_mismatch() };
-        let agency_mismatch = if live_agency { None } else { self.collector.last_mismatch() };
+        let narrative_mismatch = if live_narrative {
+            None
+        } else {
+            self.narrative.last_mismatch()
+        };
+        let agency_mismatch = if live_agency {
+            None
+        } else {
+            self.collector.last_mismatch()
+        };
         let agency_hash = agency.as_deref().and_then(|a| a.state_hash());
-        let divergence = comp.compare_step(self.record, index, step, &result, &trace, world, agency_mismatch, narrative_mismatch, agency_hash)?;
+        let divergence = comp.compare_step(
+            self.record,
+            index,
+            step,
+            &result,
+            &trace,
+            world,
+            agency_mismatch,
+            narrative_mismatch,
+            agency_hash,
+        )?;
         Ok(ReplayedStep { result, divergence })
     }
 
     /// Ends the replay: `PreconditionFailed` where entries are left to give again; otherwise the divergence of a
     /// recorded provider answer nobody asked for (the replay decided with fewer questions than the run), or none.
-    pub fn finish(self, comp: &Composition, answers: Option<&ExternalAnswers>) -> Result<Option<Divergence>> {
+    pub fn finish(
+        self,
+        comp: &Composition,
+        answers: Option<&ExternalAnswers>,
+    ) -> Result<Option<Divergence>> {
         if self.next < self.record.entries.len() {
             return Err(self.not_next("the end of the record"));
         }
         if let Some(left) = answers.and_then(|a| a.unasked()) {
-            let m = ReplayMismatch { index: 0, expected_call: left.call.clone(), actual_call: left.call.clone(), expected: left.request_hash.clone(), actual: "<not asked>".into() };
+            let m = ReplayMismatch {
+                index: 0,
+                expected_call: left.call.clone(),
+                actual_call: left.call.clone(),
+                expected: left.request_hash.clone(),
+                actual: "<not asked>".into(),
+            };
             return Ok(Some(external_divergence(m, comp.coordinator.tick(), None)));
         }
         Ok(None)
@@ -4304,8 +6193,15 @@ impl<'r> Replay<'r> {
 /// It answers for no other journal, takes no intent and has no projection.
 impl Provider for Composition {
     fn describe(&self) -> ServiceDescriptor {
-        let mut d = ServiceDescriptor::new(&self.coordinator.session_id, ENGINE_TYPE, env!("CARGO_PKG_VERSION"));
-        d.schemas = event::ALL.iter().map(|(event_type, _)| event_type.to_string()).collect();
+        let mut d = ServiceDescriptor::new(
+            &self.coordinator.session_id,
+            ENGINE_TYPE,
+            env!("CARGO_PKG_VERSION"),
+        );
+        d.schemas = event::ALL
+            .iter()
+            .map(|(event_type, _)| event_type.to_string())
+            .collect();
         d.capabilities.insert(cap::HISTORY_READ.into());
         d
     }
@@ -4314,11 +6210,28 @@ impl Provider for Composition {
         self.own_journal(scope).map(Journal::frontier)
     }
 
-    fn query_at(&self, _frontier: Option<&Frontier>, _query: &Value, _observer: &Observer) -> Result<ProjectionPage> {
-        Err(NexusError::new(ErrorCode::Unsupported, "the coordinator has no projection: its records are its journal"))
+    fn query_at(
+        &self,
+        _frontier: Option<&Frontier>,
+        _query: &Value,
+        _observer: &Observer,
+    ) -> Result<ProjectionPage> {
+        Err(NexusError::new(
+            ErrorCode::Unsupported,
+            "the coordinator has no projection: its records are its journal",
+        ))
     }
 
-    fn read_events(&self, scope: &str, after: Cursor, through: Option<Cursor>, filter: &EventFilter, observer: &Observer, limit: usize) -> Result<EventPage> {
-        self.own_journal(scope)?.read(after, through, filter, observer, limit)
+    fn read_events(
+        &self,
+        scope: &str,
+        after: Cursor,
+        through: Option<Cursor>,
+        filter: &EventFilter,
+        observer: &Observer,
+        limit: usize,
+    ) -> Result<EventPage> {
+        self.own_journal(scope)?
+            .read(after, through, filter, observer, limit)
     }
 }

@@ -124,13 +124,52 @@ impl ServiceDescriptor {
             ("instance_id".into(), self.instance_id.as_str().into()),
             ("engine_type".into(), self.engine_type.as_str().into()),
             ("engine_version".into(), self.engine_version.as_str().into()),
-            ("protocol_min".into(), Value::map([("major", (self.protocol_min.major as i64).into()), ("minor", (self.protocol_min.minor as i64).into())])),
-            ("protocol_max".into(), Value::map([("major", (self.protocol_max.major as i64).into()), ("minor", (self.protocol_max.minor as i64).into())])),
-            ("schemas".into(), Value::List(self.schemas.iter().map(|s| s.as_str().into()).collect())),
-            ("authority_scopes".into(), Value::List(self.authority_scopes.iter().map(|s| s.as_str().into()).collect())),
+            (
+                "protocol_min".into(),
+                Value::map([
+                    ("major", (self.protocol_min.major as i64).into()),
+                    ("minor", (self.protocol_min.minor as i64).into()),
+                ]),
+            ),
+            (
+                "protocol_max".into(),
+                Value::map([
+                    ("major", (self.protocol_max.major as i64).into()),
+                    ("minor", (self.protocol_max.minor as i64).into()),
+                ]),
+            ),
+            (
+                "schemas".into(),
+                Value::List(self.schemas.iter().map(|s| s.as_str().into()).collect()),
+            ),
+            (
+                "authority_scopes".into(),
+                Value::List(
+                    self.authority_scopes
+                        .iter()
+                        .map(|s| s.as_str().into())
+                        .collect(),
+                ),
+            ),
             ("clock_mode".into(), clock.into()),
-            ("capabilities".into(), Value::List(self.capabilities.iter().map(|s| s.as_str().into()).collect())),
-            ("required_capabilities".into(), Value::List(self.required_capabilities.iter().map(|s| s.as_str().into()).collect())),
+            (
+                "capabilities".into(),
+                Value::List(
+                    self.capabilities
+                        .iter()
+                        .map(|s| s.as_str().into())
+                        .collect(),
+                ),
+            ),
+            (
+                "required_capabilities".into(),
+                Value::List(
+                    self.required_capabilities
+                        .iter()
+                        .map(|s| s.as_str().into())
+                        .collect(),
+                ),
+            ),
         ]);
         if let Some(u) = self.tick_unit {
             m.insert("tick_unit".into(), (u as i64).into());
@@ -143,8 +182,10 @@ impl ServiceDescriptor {
             match v.get(k) {
                 None => Ok(PROTOCOL),
                 Some(o) => Ok(ProtocolVersion {
-                    major: u32::try_from(crate::message::req_int(o, "major")?).map_err(|_| NexusError::new(ErrorCode::InvalidSchema, "bad major"))?,
-                    minor: u32::try_from(crate::message::req_int(o, "minor")?).map_err(|_| NexusError::new(ErrorCode::InvalidSchema, "bad minor"))?,
+                    major: u32::try_from(crate::message::req_int(o, "major")?)
+                        .map_err(|_| NexusError::new(ErrorCode::InvalidSchema, "bad major"))?,
+                    minor: u32::try_from(crate::message::req_int(o, "minor")?)
+                        .map_err(|_| NexusError::new(ErrorCode::InvalidSchema, "bad minor"))?,
                 }),
             }
         };
@@ -153,21 +194,45 @@ impl ServiceDescriptor {
                 None => Ok(Vec::new()),
                 Some(Value::List(l)) => l
                     .iter()
-                    .map(|x| x.as_str().map(str::to_string).ok_or_else(|| NexusError::new(ErrorCode::InvalidSchema, format!("{k} must hold strings"))))
+                    .map(|x| {
+                        x.as_str().map(str::to_string).ok_or_else(|| {
+                            NexusError::new(
+                                ErrorCode::InvalidSchema,
+                                format!("{k} must hold strings"),
+                            )
+                        })
+                    })
                     .collect(),
-                _ => Err(NexusError::new(ErrorCode::InvalidSchema, format!("{k} must be a list"))),
+                _ => Err(NexusError::new(
+                    ErrorCode::InvalidSchema,
+                    format!("{k} must be a list"),
+                )),
             }
         };
-        let clock_mode = match v.get("clock_mode").and_then(Value::as_str).unwrap_or("host_driven") {
+        let clock_mode = match v
+            .get("clock_mode")
+            .and_then(Value::as_str)
+            .unwrap_or("host_driven")
+        {
             "host_driven" => ClockMode::HostDriven,
             "own_clock" => ClockMode::OwnClock,
             "observed" => ClockMode::Observed,
-            other => return Err(NexusError::new(ErrorCode::InvalidSchema, format!("unknown clock_mode {other:?}"))),
+            other => {
+                return Err(NexusError::new(
+                    ErrorCode::InvalidSchema,
+                    format!("unknown clock_mode {other:?}"),
+                ))
+            }
         };
         let tick_unit = match v.get("tick_unit") {
             None | Some(Value::Null) => None,
             Some(Value::Int(i)) if *i > 0 => Some(*i as u64),
-            Some(_) => return Err(NexusError::new(ErrorCode::InvalidSchema, "tick_unit must be a positive integer")),
+            Some(_) => {
+                return Err(NexusError::new(
+                    ErrorCode::InvalidSchema,
+                    "tick_unit must be a positive integer",
+                ))
+            }
         };
         Ok(ServiceDescriptor {
             instance_id: crate::message::req_str(v, "instance_id")?,
@@ -201,11 +266,21 @@ pub struct Observer {
 
 impl Observer {
     pub fn unrestricted(id: &str) -> Observer {
-        Observer { id: id.into(), unrestricted: true, policies: BTreeSet::new(), subjects: BTreeSet::new() }
+        Observer {
+            id: id.into(),
+            unrestricted: true,
+            policies: BTreeSet::new(),
+            subjects: BTreeSet::new(),
+        }
     }
 
     pub fn scoped(id: &str, policies: &[&str]) -> Observer {
-        Observer { id: id.into(), unrestricted: false, policies: policies.iter().map(|s| s.to_string()).collect(), subjects: BTreeSet::new() }
+        Observer {
+            id: id.into(),
+            unrestricted: false,
+            policies: policies.iter().map(|s| s.to_string()).collect(),
+            subjects: BTreeSet::new(),
+        }
     }
 
     /// This observer reading for `subjects` too: what one of them witnessed is readable through it.
@@ -226,35 +301,73 @@ impl Observer {
         let mut m = BTreeMap::from([
             ("id".to_string(), Value::from(self.id.as_str())),
             ("unrestricted".to_string(), self.unrestricted.into()),
-            ("policies".to_string(), Value::List(self.policies.iter().map(|s| s.as_str().into()).collect())),
+            (
+                "policies".to_string(),
+                Value::List(self.policies.iter().map(|s| s.as_str().into()).collect()),
+            ),
         ]);
         // An observer that reads for no one else is written as it was before subjects were kept.
         if !self.subjects.is_empty() {
-            m.insert("subjects".into(), Value::List(self.subjects.iter().map(|s| s.as_str().into()).collect()));
+            m.insert(
+                "subjects".into(),
+                Value::List(self.subjects.iter().map(|s| s.as_str().into()).collect()),
+            );
         }
         Value::Map(m)
     }
 
     pub fn from_value(v: &Value) -> Result<Self> {
         let id = crate::message::req_str(v, "id")?;
-        let unrestricted = v.get("unrestricted").and_then(Value::as_bool).unwrap_or(false);
+        let unrestricted = v
+            .get("unrestricted")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
         let policies = match v.get("policies") {
             None => BTreeSet::new(),
             Some(Value::List(l)) => l
                 .iter()
-                .map(|x| x.as_str().map(str::to_string).ok_or_else(|| NexusError::new(ErrorCode::InvalidSchema, "observer policies must hold strings")))
+                .map(|x| {
+                    x.as_str().map(str::to_string).ok_or_else(|| {
+                        NexusError::new(
+                            ErrorCode::InvalidSchema,
+                            "observer policies must hold strings",
+                        )
+                    })
+                })
                 .collect::<Result<BTreeSet<_>>>()?,
-            Some(_) => return Err(NexusError::new(ErrorCode::InvalidSchema, "observer policies must be a list")),
+            Some(_) => {
+                return Err(NexusError::new(
+                    ErrorCode::InvalidSchema,
+                    "observer policies must be a list",
+                ))
+            }
         };
         let subjects = match v.get("subjects") {
             None => BTreeSet::new(),
             Some(Value::List(l)) => l
                 .iter()
-                .map(|x| x.as_str().map(str::to_string).ok_or_else(|| NexusError::new(ErrorCode::InvalidSchema, "observer subjects must hold strings")))
+                .map(|x| {
+                    x.as_str().map(str::to_string).ok_or_else(|| {
+                        NexusError::new(
+                            ErrorCode::InvalidSchema,
+                            "observer subjects must hold strings",
+                        )
+                    })
+                })
                 .collect::<Result<BTreeSet<_>>>()?,
-            Some(_) => return Err(NexusError::new(ErrorCode::InvalidSchema, "observer subjects must be a list")),
+            Some(_) => {
+                return Err(NexusError::new(
+                    ErrorCode::InvalidSchema,
+                    "observer subjects must be a list",
+                ))
+            }
         };
-        Ok(Observer { id, unrestricted, policies, subjects })
+        Ok(Observer {
+            id,
+            unrestricted,
+            policies,
+            subjects,
+        })
     }
 }
 
@@ -263,7 +376,11 @@ impl Observer {
 /// consumer applies (NEXUS §8: scoped reads through the observer token).
 pub fn event_readable(event: &Event, observer: &Observer) -> bool {
     observer.may_read(&event.visibility)
-        || (event.visibility == WITNESSED && event.witnesses().iter().any(|w| w == &observer.id || observer.subjects.contains(w)))
+        || (event.visibility == WITNESSED
+            && event
+                .witnesses()
+                .iter()
+                .any(|w| w == &observer.id || observer.subjects.contains(w)))
 }
 
 /// Which events a read returns (NEXUS §8 `filter`): a tick range, one entity the event is about (its actor or
@@ -286,12 +403,17 @@ impl EventFilter {
 
     /// One event type.
     pub fn of_type(event_type: &str) -> Self {
-        EventFilter { event_type: Some(event_type.into()), ..EventFilter::default() }
+        EventFilter {
+            event_type: Some(event_type.into()),
+            ..EventFilter::default()
+        }
     }
 
     /// Whether `event` passes the filter: each set field must match.
     pub fn matches(&self, event: &Event) -> bool {
-        if self.min_tick.map_or(false, |t| event.tick < t) || self.max_tick.map_or(false, |t| event.tick > t) {
+        if self.min_tick.map_or(false, |t| event.tick < t)
+            || self.max_tick.map_or(false, |t| event.tick > t)
+        {
             return false;
         }
         if let Some(et) = &self.event_type {
@@ -305,7 +427,8 @@ impl EventFilter {
             }
         }
         if let Some(ent) = &self.entity_id {
-            let about = event.actor_id.as_deref() == Some(ent.as_str()) || event.subject_ids.iter().any(|s| s == ent);
+            let about = event.actor_id.as_deref() == Some(ent.as_str())
+                || event.subject_ids.iter().any(|s| s == ent);
             if !about {
                 return false;
             }
@@ -347,7 +470,14 @@ pub struct Journal {
 impl Journal {
     /// The journal `scope` ([`journal`]) of the authority `source`, keeping every event until a retention is set.
     pub fn new(source: &str, scope: &str) -> Self {
-        Journal { source: source.into(), scope: scope.into(), head: 0, tick: 0, events: Default::default(), retention: usize::MAX }
+        Journal {
+            source: source.into(),
+            scope: scope.into(),
+            head: 0,
+            tick: 0,
+            events: Default::default(),
+            retention: usize::MAX,
+        }
     }
 
     /// How many events the journal keeps at most ([`set_retention`](Self::set_retention)).
@@ -358,7 +488,10 @@ impl Journal {
     /// Keeps at most the last `events` events from now on. At least one is kept.
     pub fn set_retention(&mut self, events: usize) -> Result<()> {
         if events == 0 {
-            return Err(NexusError::new(ErrorCode::InvalidSchema, "a journal keeps at least one event"));
+            return Err(NexusError::new(
+                ErrorCode::InvalidSchema,
+                "a journal keeps at least one event",
+            ));
         }
         self.retention = events;
         self.trim();
@@ -395,33 +528,66 @@ impl Journal {
     }
 
     pub fn frontier(&self) -> Frontier {
-        Frontier { revision: crate::id::Revision(format!("{}:{}:{}", self.source, self.scope, self.head)), cursor: self.head, tick: self.tick }
+        Frontier {
+            revision: crate::id::Revision(format!("{}:{}:{}", self.source, self.scope, self.head)),
+            cursor: self.head,
+            tick: self.tick,
+        }
     }
 
     /// A page of the journal, as [`Provider::read_events`] defines it: `StaleCursor` beyond the head, `HistoryGap`
     /// from before what is kept; the range examined is bounded by `through` and `limit`, and `next_cursor` passes what
     /// the filter and the observer leave out (I-16).
-    pub fn read(&self, after: Cursor, through: Option<Cursor>, filter: &EventFilter, observer: &Observer, limit: usize) -> Result<EventPage> {
+    pub fn read(
+        &self,
+        after: Cursor,
+        through: Option<Cursor>,
+        filter: &EventFilter,
+        observer: &Observer,
+        limit: usize,
+    ) -> Result<EventPage> {
         let through = through.unwrap_or(self.head);
         if after > self.head || through > self.head {
-            return Err(NexusError::new(ErrorCode::StaleCursor, format!("cursor beyond the head {} of the {} journal", self.head, self.scope)));
+            return Err(NexusError::new(
+                ErrorCode::StaleCursor,
+                format!(
+                    "cursor beyond the head {} of the {} journal",
+                    self.head, self.scope
+                ),
+            ));
         }
         if after < self.retained_from() && after < through {
             return Err(NexusError::new(
                 ErrorCode::HistoryGap,
-                format!("the {} journal is kept from cursor {}; {after} is before it", self.scope, self.retained_from()),
+                format!(
+                    "the {} journal is kept from cursor {}; {after} is before it",
+                    self.scope,
+                    self.retained_from()
+                ),
             )
-            .with_details(Value::map([("retained_from", (self.retained_from() as i64).into()), ("head", (self.head as i64).into())])));
+            .with_details(Value::map([
+                ("retained_from", (self.retained_from() as i64).into()),
+                ("head", (self.head as i64).into()),
+            ])));
         }
         let mut events = Vec::new();
         let mut next_cursor = after;
-        for e in self.events.iter().filter(|e| e.sequence > after && e.sequence <= through).take(limit) {
+        for e in self
+            .events
+            .iter()
+            .filter(|e| e.sequence > after && e.sequence <= through)
+            .take(limit)
+        {
             next_cursor = e.sequence;
             if event_readable(e, observer) && filter.matches(e) {
                 events.push(e.clone());
             }
         }
-        Ok(EventPage { events, next_cursor, frontier: self.frontier() })
+        Ok(EventPage {
+            events,
+            next_cursor,
+            frontier: self.frontier(),
+        })
     }
 
     /// The journal's state for a checkpoint (NEXUS §18): its head, its tick and the events it keeps.
@@ -429,7 +595,10 @@ impl Journal {
         Value::map([
             ("head", (self.head as i64).into()),
             ("tick", self.tick.into()),
-            ("events", Value::List(self.events.iter().map(Event::to_value).collect())),
+            (
+                "events",
+                Value::List(self.events.iter().map(Event::to_value).collect()),
+            ),
         ])
     }
 
@@ -437,19 +606,36 @@ impl Journal {
     /// Everything is read before anything is changed; events that are not this journal's own consecutive tail are
     /// refused.
     pub fn restore(&mut self, state: &Value) -> Result<()> {
-        let bad = |m: &str| NexusError::new(ErrorCode::InvalidSchema, format!("{} journal checkpoint: {m}", self.scope));
-        let head = u64::try_from(crate::message::req_int(state, "head")?).map_err(|_| bad("head must not be negative"))?;
+        let bad = |m: &str| {
+            NexusError::new(
+                ErrorCode::InvalidSchema,
+                format!("{} journal checkpoint: {m}", self.scope),
+            )
+        };
+        let head = u64::try_from(crate::message::req_int(state, "head")?)
+            .map_err(|_| bad("head must not be negative"))?;
         let tick = crate::message::req_int(state, "tick")?;
-        let list = crate::message::req(state, "events")?.as_list().ok_or_else(|| bad("events must be a list"))?;
-        let events = list.iter().map(Event::from_value).collect::<Result<std::collections::VecDeque<_>>>()?;
+        let list = crate::message::req(state, "events")?
+            .as_list()
+            .ok_or_else(|| bad("events must be a list"))?;
+        let events = list
+            .iter()
+            .map(Event::from_value)
+            .collect::<Result<std::collections::VecDeque<_>>>()?;
         if events.len() as u64 > head {
             return Err(bad("more events than its head"));
         }
         let first = head - events.len() as u64;
         for (i, e) in events.iter().enumerate() {
             let sequence = first + i as u64 + 1;
-            if e.sequence != sequence || e.source != self.source || e.event_id != format!("{}:{}:{sequence}", self.source, self.scope) {
-                return Err(bad(&format!("event {} is not this journal's event {sequence}", e.event_id)));
+            if e.sequence != sequence
+                || e.source != self.source
+                || e.event_id != format!("{}:{}:{sequence}", self.source, self.scope)
+            {
+                return Err(bad(&format!(
+                    "event {} is not this journal's event {sequence}",
+                    e.event_id
+                )));
             }
         }
         self.head = head;
@@ -469,24 +655,45 @@ pub struct ValidationResult {
 
 impl ValidationResult {
     pub fn ok() -> Self {
-        ValidationResult { ok: true, code: None, message: String::new() }
+        ValidationResult {
+            ok: true,
+            code: None,
+            message: String::new(),
+        }
     }
     pub fn fail(e: &NexusError) -> Self {
-        ValidationResult { ok: false, code: Some(e.code), message: e.message.clone() }
+        ValidationResult {
+            ok: false,
+            code: Some(e.code),
+            message: e.message.clone(),
+        }
     }
 }
 
 pub trait Provider {
     fn describe(&self) -> ServiceDescriptor;
     fn get_frontier(&self, scope: &str) -> Result<Frontier>;
-    fn query_at(&self, frontier: Option<&Frontier>, query: &Value, observer: &Observer) -> Result<ProjectionPage>;
+    fn query_at(
+        &self,
+        frontier: Option<&Frontier>,
+        query: &Value,
+        observer: &Observer,
+    ) -> Result<ProjectionPage>;
     /// The events of the journal `scope` ([`journal`]) after `after` through `through` (none: through the current
     /// frontier) that pass `filter` and that `observer` may read (NEXUS §8, §10). `limit` bounds the range of the
     /// journal examined, so `next_cursor` is at most `after + limit`; the page may hold fewer events once
     /// visibility and the filter apply, and `next_cursor` still advances past them (I-16). `StaleCursor` when
     /// `after` or `through` is beyond the journal's head; `UnknownReference` for a journal the provider does not
     /// keep. A read changes nothing.
-    fn read_events(&self, scope: &str, after: Cursor, through: Option<Cursor>, filter: &EventFilter, observer: &Observer, limit: usize) -> Result<EventPage>;
+    fn read_events(
+        &self,
+        scope: &str,
+        after: Cursor,
+        through: Option<Cursor>,
+        filter: &EventFilter,
+        observer: &Observer,
+        limit: usize,
+    ) -> Result<EventPage>;
 
     fn validate(&self, _intent: &Intent) -> Result<ValidationResult> {
         Err(NexusError::new(ErrorCode::Unsupported, "validate"))
@@ -539,7 +746,13 @@ impl ProfileKind {
     }
 
     /// The kinds a registry, a bus and a composition activate.
-    pub const SUPPORTED: [ProfileKind; 5] = [ProfileKind::SingleLibrary, ProfileKind::InProcess, ProfileKind::ExternalWorld, ProfileKind::Observation, ProfileKind::Analysis];
+    pub const SUPPORTED: [ProfileKind; 5] = [
+        ProfileKind::SingleLibrary,
+        ProfileKind::InProcess,
+        ProfileKind::ExternalWorld,
+        ProfileKind::Observation,
+        ProfileKind::Analysis,
+    ];
 
     /// Whether this kind can be activated; `Remote` cannot (D3 (a)).
     pub fn supported(self) -> bool {
@@ -570,8 +783,23 @@ impl Profile {
     /// The profile as data: its kind (by [`ProfileKind::as_str`]), the capabilities and schemas it requires of each
     /// engine type. Read back with [`from_value`](Self::from_value).
     pub fn to_value(&self) -> Value {
-        let sets = |m: &BTreeMap<String, BTreeSet<String>>| Value::Map(m.iter().map(|(k, v)| (k.clone(), Value::List(v.iter().map(|s| s.as_str().into()).collect()))).collect());
-        Value::map([("kind", self.kind.as_str().into()), ("required", sets(&self.required)), ("required_schemas", sets(&self.required_schemas))])
+        let sets = |m: &BTreeMap<String, BTreeSet<String>>| {
+            Value::Map(
+                m.iter()
+                    .map(|(k, v)| {
+                        (
+                            k.clone(),
+                            Value::List(v.iter().map(|s| s.as_str().into()).collect()),
+                        )
+                    })
+                    .collect(),
+            )
+        };
+        Value::map([
+            ("kind", self.kind.as_str().into()),
+            ("required", sets(&self.required)),
+            ("required_schemas", sets(&self.required_schemas)),
+        ])
     }
 
     /// The profile [`to_value`](Self::to_value) wrote; an unknown kind is `InvalidSchema`.
@@ -583,33 +811,76 @@ impl Profile {
             Some("remote") => ProfileKind::Remote,
             Some("observation") => ProfileKind::Observation,
             Some("analysis") => ProfileKind::Analysis,
-            other => return Err(NexusError::new(ErrorCode::InvalidSchema, format!("unknown profile kind {other:?}"))),
+            other => {
+                return Err(NexusError::new(
+                    ErrorCode::InvalidSchema,
+                    format!("unknown profile kind {other:?}"),
+                ))
+            }
         };
         let sets = |key: &str| -> Result<BTreeMap<String, BTreeSet<String>>> {
             let mut out = BTreeMap::new();
-            if let Some(Value::Map(m)) = v.get(key) {
-                for (engine, list) in m {
-                    let list = list.as_list().ok_or_else(|| NexusError::new(ErrorCode::InvalidSchema, format!("{key}.{engine} is a list")))?;
-                    out.insert(engine.clone(), list.iter().filter_map(|x| x.as_str().map(str::to_string)).collect());
+            match v.get(key) {
+                None | Some(Value::Null) => {}
+                Some(Value::Map(m)) => {
+                    for (engine, list) in m {
+                        let list = list.as_list().ok_or_else(|| {
+                            NexusError::new(
+                                ErrorCode::InvalidSchema,
+                                format!("{key}.{engine} must be a list"),
+                            )
+                        })?;
+                        let mut entries = BTreeSet::new();
+                        for x in list {
+                            let s = x.as_str().filter(|s| !s.is_empty()).ok_or_else(|| {
+                                NexusError::new(
+                                    ErrorCode::InvalidSchema,
+                                    format!("{key}.{engine} entries must be non-empty strings"),
+                                )
+                            })?;
+                            entries.insert(s.to_string());
+                        }
+                        out.insert(engine.clone(), entries);
+                    }
+                }
+                Some(_) => {
+                    return Err(NexusError::new(
+                        ErrorCode::InvalidSchema,
+                        format!("{key} must be an object"),
+                    ))
                 }
             }
             Ok(out)
         };
-        Ok(Profile { kind, required: sets("required")?, required_schemas: sets("required_schemas")? })
+        Ok(Profile {
+            kind,
+            required: sets("required")?,
+            required_schemas: sets("required_schemas")?,
+        })
     }
 
     pub fn of(kind: ProfileKind) -> Self {
-        Profile { kind, required: BTreeMap::new(), required_schemas: BTreeMap::new() }
+        Profile {
+            kind,
+            required: BTreeMap::new(),
+            required_schemas: BTreeMap::new(),
+        }
     }
 
     pub fn require(mut self, engine_type: &str, caps: &[&str]) -> Self {
-        self.required.entry(engine_type.into()).or_default().extend(caps.iter().map(|c| c.to_string()));
+        self.required
+            .entry(engine_type.into())
+            .or_default()
+            .extend(caps.iter().map(|c| c.to_string()));
         self
     }
 
     /// Requires that a service of `engine_type` declares each of `schemas` (I-04).
     pub fn require_schemas(mut self, engine_type: &str, schemas: &[&str]) -> Self {
-        self.required_schemas.entry(engine_type.into()).or_default().extend(schemas.iter().map(|s| s.to_string()));
+        self.required_schemas
+            .entry(engine_type.into())
+            .or_default()
+            .extend(schemas.iter().map(|s| s.to_string()));
         self
     }
 }
@@ -654,12 +925,17 @@ impl LeaseManager {
     /// [`LEASE_SCOPE_SEP`] (`InvalidSchema`).
     pub fn scoped_key(scope: &str, partition: &str) -> Result<String> {
         if scope.is_empty() || partition.is_empty() {
-            return Err(NexusError::new(ErrorCode::InvalidSchema, "a scoped lease names both a scope and a partition"));
+            return Err(NexusError::new(
+                ErrorCode::InvalidSchema,
+                "a scoped lease names both a scope and a partition",
+            ));
         }
         if scope.contains(LEASE_SCOPE_SEP) || partition.contains(LEASE_SCOPE_SEP) {
             return Err(NexusError::new(
                 ErrorCode::InvalidSchema,
-                format!("a scoped lease's scope and partition must not contain '{LEASE_SCOPE_SEP}'"),
+                format!(
+                    "a scoped lease's scope and partition must not contain '{LEASE_SCOPE_SEP}'"
+                ),
             ));
         }
         Ok(format!("{scope}{LEASE_SCOPE_SEP}{partition}"))
@@ -680,13 +956,21 @@ impl LeaseManager {
             Some(l) if l.active => {
                 return Err(NexusError::new(
                     ErrorCode::DuplicateConflict,
-                    format!("scope {scope} already leased to {} at epoch {}", l.holder, l.epoch),
+                    format!(
+                        "scope {scope} already leased to {} at epoch {}",
+                        l.holder, l.epoch
+                    ),
                 ));
             }
             Some(l) => l.epoch + 1,
             None => 1,
         };
-        let lease = Lease { scope: scope.into(), holder: holder.into(), epoch: next_epoch, active: true };
+        let lease = Lease {
+            scope: scope.into(),
+            holder: holder.into(),
+            epoch: next_epoch,
+            active: true,
+        };
         self.leases.insert(scope.into(), lease.clone());
         Ok(lease)
     }
@@ -701,9 +985,14 @@ impl LeaseManager {
 
     /// Revokes the active lease for `scope`.
     pub fn revoke(&mut self, scope: &str) -> Result<Lease> {
-        let l = self.leases.get_mut(scope).ok_or_else(|| NexusError::new(ErrorCode::UnknownReference, format!("no lease for {scope}")))?;
+        let l = self.leases.get_mut(scope).ok_or_else(|| {
+            NexusError::new(ErrorCode::UnknownReference, format!("no lease for {scope}"))
+        })?;
         if !l.active {
-            return Err(NexusError::new(ErrorCode::InvalidTransition, format!("lease for {scope} is already revoked")));
+            return Err(NexusError::new(
+                ErrorCode::InvalidTransition,
+                format!("lease for {scope} is already revoked"),
+            ));
         }
         l.active = false;
         Ok(l.clone())
@@ -725,14 +1014,21 @@ impl LeaseManager {
 
     /// Transfers the partition `(scope, partition)` at a barrier: revokes the old lease and grants a higher epoch
     /// (AUTH-006, I-14).
-    pub fn transfer_scoped(&mut self, scope: &str, partition: &str, new_holder: &str) -> Result<Lease> {
+    pub fn transfer_scoped(
+        &mut self,
+        scope: &str,
+        partition: &str,
+        new_holder: &str,
+    ) -> Result<Lease> {
         let key = Self::scoped_key(scope, partition)?;
         self.transfer(&key, new_holder)
     }
 
     /// Validates that `holder` holds the current active lease for `scope` at `epoch` (I-14).
     pub fn validate(&self, scope: &str, holder: &str, epoch: u64) -> Result<()> {
-        let l = self.leases.get(scope).ok_or_else(|| NexusError::new(ErrorCode::NotAuthorised, format!("no lease for {scope}")))?;
+        let l = self.leases.get(scope).ok_or_else(|| {
+            NexusError::new(ErrorCode::NotAuthorised, format!("no lease for {scope}"))
+        })?;
         if !l.active || l.holder != holder || l.epoch != epoch {
             return Err(NexusError::new(
                 ErrorCode::NotAuthorised,
@@ -743,7 +1039,13 @@ impl LeaseManager {
     }
 
     /// Validates that `holder` holds the current active lease for the partition `(scope, partition)` at `epoch` (I-14).
-    pub fn validate_scoped(&self, scope: &str, partition: &str, holder: &str, epoch: u64) -> Result<()> {
+    pub fn validate_scoped(
+        &self,
+        scope: &str,
+        partition: &str,
+        holder: &str,
+        epoch: u64,
+    ) -> Result<()> {
         let key = Self::scoped_key(scope, partition)?;
         self.validate(&key, holder, epoch)
     }
@@ -754,7 +1056,9 @@ impl LeaseManager {
 
     /// The lease for the partition `(scope, partition)`, if any (active or revoked).
     pub fn current_scoped(&self, scope: &str, partition: &str) -> Option<&Lease> {
-        Self::scoped_key(scope, partition).ok().and_then(|k| self.leases.get(&k))
+        Self::scoped_key(scope, partition)
+            .ok()
+            .and_then(|k| self.leases.get(&k))
     }
 
     /// The lease governing `(scope, partition)` at a command fence (ED-A020; NEXUS §7, §9, I-14): an active lease on
@@ -773,16 +1077,27 @@ impl LeaseManager {
     }
 
     /// Validates `(holder, epoch)` against the [`effective`](Self::effective) lease governing `(scope, partition)`.
-    pub fn validate_effective(&self, scope: &str, partition: &str, holder: &str, epoch: u64) -> Result<()> {
+    pub fn validate_effective(
+        &self,
+        scope: &str,
+        partition: &str,
+        holder: &str,
+        epoch: u64,
+    ) -> Result<()> {
         let Some(lease) = self.effective(scope, partition) else {
-            return Err(NexusError::new(ErrorCode::NotAuthorised, format!("no lease for {scope} ({partition})")));
+            return Err(NexusError::new(
+                ErrorCode::NotAuthorised,
+                format!("no lease for {scope} ({partition})"),
+            ));
         };
         self.validate(&lease.scope, holder, epoch)
     }
 
     /// Every partitioned lease belonging to `scope`, in key order.
     pub fn partitions_of<'a>(&'a self, scope: &'a str) -> impl Iterator<Item = &'a Lease> + 'a {
-        self.leases.values().filter(move |l| l.base_scope() == scope && l.partition().is_some())
+        self.leases
+            .values()
+            .filter(move |l| l.base_scope() == scope && l.partition().is_some())
     }
 
     /// Every lease, in scope order, as a checkpoint records them (NEXUS §18: lease epochs).
@@ -811,21 +1126,34 @@ impl Registry {
     /// Registers a service, rejecting overlapping authority and incompatible protocol ranges.
     pub fn register(&mut self, d: ServiceDescriptor) -> Result<()> {
         if self.services.contains_key(&d.instance_id) {
-            return Err(NexusError::new(ErrorCode::DuplicateConflict, format!("instance {} already registered", d.instance_id)));
+            return Err(NexusError::new(
+                ErrorCode::DuplicateConflict,
+                format!("instance {} already registered", d.instance_id),
+            ));
         }
         crate::message::negotiate((PROTOCOL, PROTOCOL), (d.protocol_min, d.protocol_max))?;
         // One clock (NEXUS §7, §11): a second service that drives its own is a second clock.
         if d.clock_mode == ClockMode::OwnClock {
-            if let Some(other) = self.services.values().find(|o| o.clock_mode == ClockMode::OwnClock) {
+            if let Some(other) = self
+                .services
+                .values()
+                .find(|o| o.clock_mode == ClockMode::OwnClock)
+            {
                 return Err(NexusError::new(
                     ErrorCode::DuplicateConflict,
-                    format!("{} drives its own clock and so does {}: a session has one clock", d.instance_id, other.instance_id),
+                    format!(
+                        "{} drives its own clock and so does {}: a session has one clock",
+                        d.instance_id, other.instance_id
+                    ),
                 ));
             }
         }
         for s in &d.authority_scopes {
             if let Some(o) = self.scope_owner.get(s) {
-                return Err(NexusError::new(ErrorCode::DuplicateConflict, format!("scope {s} already owned by {o}")));
+                return Err(NexusError::new(
+                    ErrorCode::DuplicateConflict,
+                    format!("scope {s} already owned by {o}"),
+                ));
             }
         }
         for s in &d.authority_scopes {
@@ -844,7 +1172,10 @@ impl Registry {
     }
 
     pub fn find_with(&self, capability: &str) -> Vec<&ServiceDescriptor> {
-        self.services.values().filter(|d| d.has(capability)).collect()
+        self.services
+            .values()
+            .filter(|d| d.has(capability))
+            .collect()
     }
 
     /// Rejects activation when a required capability is absent, or a required schema is one no service of that
@@ -853,7 +1184,11 @@ impl Registry {
         profile.kind.check_supported()?;
         for (engine, caps) in &profile.required {
             for cap in caps {
-                if !self.services.values().any(|d| &d.engine_type == engine && d.has(cap)) {
+                if !self
+                    .services
+                    .values()
+                    .any(|d| &d.engine_type == engine && d.has(cap))
+                {
                     return Err(NexusError::new(
                         ErrorCode::MissingCapability,
                         format!("profile requires {engine} capability {cap}"),
@@ -863,7 +1198,11 @@ impl Registry {
         }
         for (engine, schemas) in &profile.required_schemas {
             for schema in schemas {
-                if !self.services.values().any(|d| &d.engine_type == engine && d.schemas.iter().any(|s| s == schema)) {
+                if !self
+                    .services
+                    .values()
+                    .any(|d| &d.engine_type == engine && d.schemas.iter().any(|s| s == schema))
+                {
                     return Err(NexusError::new(
                         ErrorCode::IncompatibleVersion,
                         format!("profile requires schema {schema} of {engine}, which no registered {engine} service declares"),
@@ -893,7 +1232,10 @@ impl LocalBus {
     /// ([`activate_profile`](Self::activate_profile)) and enforced on every write: a bus under the unsupported
     /// `Remote` kind refuses `submit` and `cancel` with `Unsupported` (NX-R01.T5).
     pub fn with_profile(kind: ProfileKind) -> Self {
-        LocalBus { profile_kind: kind, ..Self::default() }
+        LocalBus {
+            profile_kind: kind,
+            ..Self::default()
+        }
     }
 
     pub fn profile_kind(&self) -> ProfileKind {
@@ -915,27 +1257,39 @@ impl LocalBus {
     }
 
     pub fn provider(&self, id: &str) -> Result<&dyn Provider> {
-        self.providers
-            .get(id)
-            .map(|b| b.as_ref())
-            .ok_or_else(|| NexusError::new(ErrorCode::UnknownReference, format!("no provider {id}")))
+        self.providers.get(id).map(|b| b.as_ref()).ok_or_else(|| {
+            NexusError::new(ErrorCode::UnknownReference, format!("no provider {id}"))
+        })
     }
 
     pub fn provider_mut(&mut self, id: &str) -> Result<&mut (dyn Provider + 'static)> {
         self.providers
             .get_mut(id)
             .map(|b| b.as_mut())
-            .ok_or_else(|| NexusError::new(ErrorCode::UnknownReference, format!("no provider {id}")))
+            .ok_or_else(|| {
+                NexusError::new(ErrorCode::UnknownReference, format!("no provider {id}"))
+            })
     }
 
     pub fn submit(&mut self, destination: &str, intent: &Intent) -> Result<Receipt> {
         match self.profile_kind {
-            ProfileKind::Remote => return Err(NexusError::new(ErrorCode::Unsupported, "the Remote deployment profile is not built (D3 (a))")),
+            ProfileKind::Remote => {
+                return Err(NexusError::new(
+                    ErrorCode::Unsupported,
+                    "the Remote deployment profile is not built (D3 (a))",
+                ))
+            }
             ProfileKind::Observation => {
-                return Err(NexusError::new(ErrorCode::NotAuthorised, "observation profile cannot issue world-changing requests"));
+                return Err(NexusError::new(
+                    ErrorCode::NotAuthorised,
+                    "observation profile cannot issue world-changing requests",
+                ));
             }
             ProfileKind::Analysis => {
-                return Err(NexusError::new(ErrorCode::NotAuthorised, "analysis profile cannot dispatch to live services"));
+                return Err(NexusError::new(
+                    ErrorCode::NotAuthorised,
+                    "analysis profile cannot dispatch to live services",
+                ));
             }
             _ => {}
         }
@@ -946,21 +1300,49 @@ impl LocalBus {
                 }
             }
         }
-        if !self.registry.get(destination).map_or(false, |d| d.has(cap::ACTION_SUBMIT)) {
-            return Err(NexusError::new(ErrorCode::MissingCapability, format!("{destination} does not advertise action.submit")));
+        if !self
+            .registry
+            .get(destination)
+            .map_or(false, |d| d.has(cap::ACTION_SUBMIT))
+        {
+            return Err(NexusError::new(
+                ErrorCode::MissingCapability,
+                format!("{destination} does not advertise action.submit"),
+            ));
         }
         self.provider_mut(destination)?.submit(intent)
     }
 
-    pub fn cancel(&mut self, destination: &str, operation_id: &str, reason: &str) -> Result<Receipt> {
+    pub fn cancel(
+        &mut self,
+        destination: &str,
+        operation_id: &str,
+        reason: &str,
+    ) -> Result<Receipt> {
         if self.profile_kind == ProfileKind::Remote {
-            return Err(NexusError::new(ErrorCode::Unsupported, "the Remote deployment profile is not built (D3 (a))"));
+            return Err(NexusError::new(
+                ErrorCode::Unsupported,
+                "the Remote deployment profile is not built (D3 (a))",
+            ));
         }
-        if matches!(self.profile_kind, ProfileKind::Observation | ProfileKind::Analysis) {
-            return Err(NexusError::new(ErrorCode::NotAuthorised, "profile forbids live mutation"));
+        if matches!(
+            self.profile_kind,
+            ProfileKind::Observation | ProfileKind::Analysis
+        ) {
+            return Err(NexusError::new(
+                ErrorCode::NotAuthorised,
+                "profile forbids live mutation",
+            ));
         }
-        if !self.registry.get(destination).map_or(false, |d| d.has(cap::ACTION_CANCEL)) {
-            return Err(NexusError::new(ErrorCode::MissingCapability, format!("{destination} does not advertise action.cancel")));
+        if !self
+            .registry
+            .get(destination)
+            .map_or(false, |d| d.has(cap::ACTION_CANCEL))
+        {
+            return Err(NexusError::new(
+                ErrorCode::MissingCapability,
+                format!("{destination} does not advertise action.cancel"),
+            ));
         }
         self.provider_mut(destination)?.cancel(operation_id, reason)
     }
