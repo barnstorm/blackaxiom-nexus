@@ -10,8 +10,8 @@ engine (`tests/alone.rs`).
 ## Build & Test
 
 ```powershell
-cargo test                      # 140 tests: alone 1, bundle 2, clock 13, composition 64, conformance 7, manifest 2,
-                                # ownership 6, protocol 21, quantity 2, record 11, vocabulary 11
+cargo test                      # 149 tests: alone 1, bundle 2, clock 13, composition 69, conformance 10, manifest 2,
+                                # ownership 6, protocol 22, quantity 2, record 11, vocabulary 11
 cargo build --release           # builds rlib + cdylib (include/nexus.h)
 ```
 

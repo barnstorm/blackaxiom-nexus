@@ -299,13 +299,15 @@ reference session through its public surface (host `a4242e8` to `18cfbb5`). OMEN
 authority (omen `29a610d` to `abc2678`); settlement holds the cross-engine tests of both (settlement `accc347` to `8bf24d0`). SCRIBE
 refuses an action name used by two action sections instead of dropping one (scribe `91b8b66`). The reference planner's heuristic was not minimum-cost: ANIMUS's copy now uses the zero heuristic its specification names (ANIMUS 10.2, V-006; animus `b8b5f74`, no expectation moved) and ORACLE's copy is left to the owner under D4 (a) (ORACLE `f430909`, an ignored test). Also on 2026-12-06: the cohort expansion conserves a signed total (animus `b051378`); a threshold as derived facts, a relation by the CSP and an expired proposal by the arbiter are demonstrated with the ORACLE library as it stands (oracle `ccecf79`); a failed expectation of a living run names its evidence (scribe `0075398`).
 
-**BA-CAR-002, NEXUS fix round 1 (2026-12-13, nexus `aa71d0f` to `109e851`).** `nexus::Intent` carries a correlation id and causal
+**BA-CAR-002, NEXUS fix round 1 (2026-12-13, nexus `aa71d0f` to `2ad57d9`).** `nexus::Intent` carries a correlation id and causal
 references (under the reserved `parameters` keys `correlation_id` and `causation_refs`, the envelope's names, so the
 struct's shape and every consumer's literals are unchanged: `Intent::correlation_id`, `causation_refs`,
-`with_correlation`, `with_causation`, `domain_parameters`; left out of `payload_hash`), B6 puts a pending request's
-trace on the world intent and on the `NarrativeRequest` it asks the agency with, the coordinator journal's records cite
-what caused them, task results carry `correlation_id` and `cause_event_ids`, and the traces are checkpointed with a
-legacy migration (NX-R01.T3). A B6 submit whose outcome is unknown is reconciled through `world.status` before it fails
+`with_correlation`, `with_causation`, `domain_parameters`; left out of `payload_hash`). The composition keeps the trace
+and never sends it to the world inside the intent's parameters (a world commits a content action's parameters into its
+events): it records it with the operation at B3 and on the outstanding request at B6, cites it in the coordinator
+journal's records, passes it in the `NarrativeRequest` it asks the agency with, returns it on each task result to the
+narrative (`correlation_id`, `cause_event_ids`: the committed world events alone), and checkpoints it with a legacy
+migration; the world correlates each operation by its operation id (NX-R01.T3). A B6 submit whose outcome is unknown is reconciled through `world.status` before it fails
 or is sent again, and at B4 a status the world cannot answer for one operation leaves it owed while the others are
 delivered (INT-03.T3). `CoordinatorLimits::max_queue_depth` bounds the owed work with backpressure: a B3 intent beyond it
 is held in `Composition::deferred_intents`, in order, and submitted when room is made; the queue and the limits are
