@@ -15,6 +15,32 @@ cargo test                      # 140 tests: alone 1, bundle 2, clock 13, compos
 cargo build --release           # builds rlib + cdylib (include/nexus.h)
 ```
 
+## Deployment profiles
+
+NEXUS §3 names six deployment profiles. Five are supported and one is not; nothing activates the unsupported one
+(`Registry::activate`, `LocalBus::activate_profile` and `Composition::with_profile` answer `Unsupported`).
+
+**Supported deployment profiles** (each runs with optional slots absent or filled by a non-reference provider; a
+profile's required capabilities and schemas are checked at activation, and the profile is enforced at every step):
+
+| `ProfileKind`   | What runs                                                                                       | Time owner                     |
+|------------------|-------------------------------------------------------------------------------------------------|--------------------------------|
+| `SingleLibrary` | One engine and its required providers, driven by the host.                                     | Host                           |
+| `InProcess`     | The selected engines in one process over the composition (the default).                          | Host or designated clock       |
+| `ExternalWorld` | An external world provider (on its own clock where it drives one) with the selected engines.    | External or host clock         |
+| `Observation`   | Read-only: no world-changing request is issued (intents and requests are refused, the world is neither advanced nor written). | Observed clock |
+| `Analysis`      | Isolated: nothing is routed to a live service (no submit, cancel, advance or routing; I-19).     | Analysis clock                 |
+
+A composition is built under a profile with `Composition::with_profile`; the profile is configuration, part of the
+checkpoint's content hash and of the step scheduling a record keeps.
+
+**Unsupported deployment modes** (specified and not built; owner ruling D3 (a) defers transports and remote deployment
+to the backlog):
+
+- `ProfileKind::Remote` (NEXUS §3 "Remote composition": selected engines behind transport adapters, a designated clock
+  service): not built. No transport, framed network transport or remote adapter exists in this crate; the kind is
+  nameable so a host can read it from data and refuse it, and every activation answers `Unsupported`.
+
 ## Modules
 
 - **`id` / `value` / `json` / `error`**: `QualifiedId`, `RecordRef`, `Tick`, `Cursor`, `Frontier`, integer/fixed-point `Value` (distinct absent/`Null`/`Unknown`/`Bool(false)`), strict canonical JSON + SHA-256, and machine-readable `ErrorCode`s with `details`.

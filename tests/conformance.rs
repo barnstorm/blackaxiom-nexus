@@ -2,10 +2,10 @@
 
 use nexus::{
     cap, json, Barrier, ComponentCheckpoint, CoordinatedCheckpoint, Coordinator, CoordinatorLimits,
-    ErrorCode, Frontier, Intent, LocalBus, Profile, ProfileKind, Revision, ServiceDescriptor,
-    TxDecision, Value,
+    Cursor, DecisionCollector, ErrorCode, Frontier, Intent, LocalBus, NarrativeRunner, Observer, Profile, ProfileKind, Provider, Revision,
+    ServiceDescriptor, Tick, TxDecision, Value,
 };
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 /// I-24: Canonical encoding cross-language test vectors.
 #[test]
@@ -501,4 +501,246 @@ fn nx_r01_t1_observer_query_and_checkpoint_conformance_helpers() {
     no_cp_cap.advertise_checkpoint = false;
     assert!(check_checkpoint_contract(&mut no_cp_cap, "world").unwrap_err().contains(cap::CHECKPOINT_EXPORT));
 }
+/// NX-R01.T5: "Unsupported deployment modes are explicitly documented and not advertised." NEXUS §3 lists a remote
+/// composition profile; D3 (a) defers transports and remote deployment to the backlog. The kind is refused with
+/// `Unsupported` everywhere a profile is activated, and the README names the supported and the unsupported modes.
+#[test]
+fn nx_r01_t5_the_remote_profile_is_refused_unsupported_and_the_readme_lists_the_modes() {
+    use nexus::{LocalBus, Profile, ProfileKind, Registry, ServiceDescriptor};
+    // Registry::activate.
+    let mut registry = Registry::new();
+    registry.register(ServiceDescriptor::new("world:1", "edict", "0.1.0")).unwrap();
+    let err = registry.activate(&Profile::of(ProfileKind::Remote)).unwrap_err();
+    assert_eq!(err.code, ErrorCode::Unsupported);
+    assert!(err.message.contains("Remote") && err.message.contains("D3"), "{}", err.message);
+    // LocalBus::with_profile.
+    let err = LocalBus::with_profile(ProfileKind::Remote).activate_profile().unwrap_err();
+    assert_eq!(err.code, ErrorCode::Unsupported);
+    // Composition::with_profile.
+    let mut world = CountingWorld::new("ext:world");
+    let err = nexus::Composition::with_profile("sess:r", &nexus::Slots { clock: "host:clock".into(), world: Some("ext:world".into()), ..Default::default() }, &[&world], Profile::of(ProfileKind::Remote)).err().expect("remote refused");
+    assert_eq!(err.code, ErrorCode::Unsupported);
+    // ProfileKind::Remote is still nameable (a host reads it from data), but nothing activates it.
+    assert_eq!(ProfileKind::Remote, ProfileKind::Remote);
+    // The README lists the supported and the unsupported deployment modes, by name.
+    let readme = include_str!("../README.md");
+    assert!(readme.contains("Supported deployment profiles") && readme.contains("Unsupported deployment modes"), "the README has both sections");
+    for kind in ["SingleLibrary", "InProcess", "ExternalWorld", "Observation", "Analysis"] {
+        assert!(readme.contains(kind), "the README names {kind} as supported");
+    }
+    assert!(readme.contains("Remote") && readme.contains("not built") , "the README names Remote as not built");
+}
+
+/// NX-R01.T2: "Optional slots and non-reference implementations work in the supported deployment profiles." NEXUS §3:
+/// "A profile shall declare required and optional capabilities. Reject activation when a required capability is
+/// absent. ... An observation profile shall not issue world-changing requests. An analysis profile shall not route
+/// requests to live services." I-19: "Analysis cannot dispatch to live services."
+#[test]
+fn nx_r01_t2_profiles_are_activated_and_enforced_on_the_composition_across_optional_slots_and_non_reference_providers() {
+    use nexus::{Composition, Profile, ProfileKind, Slots};
+    let obs = Observer::unrestricted("coord");
+
+    // A required capability absent at activation is refused, naming it (NEXUS §3), before any tick.
+    let world = CountingWorld::new("ext:world");
+    let slots = Slots { clock: "host:clock".into(), world: Some("ext:world".into()), ..Default::default() };
+    let err = Composition::with_profile("sess:p", &slots, &[&world], Profile::of(ProfileKind::InProcess).require("edict", &[cap::BRANCH_CLONE])).err().expect("absent required capability refused");
+    assert_eq!(err.code, ErrorCode::MissingCapability);
+    assert!(err.message.contains("branch.clone"), "{}", err.message);
+
+    // InProcess with optional slots absent (no agency, no narrative): a non-reference world alone runs ticks.
+    let mut world = CountingWorld::new("ext:world");
+    let mut comp = Composition::with_profile("sess:p", &slots, &[&world], Profile::of(ProfileKind::InProcess)).unwrap();
+    assert_eq!(comp.profile().kind, ProfileKind::InProcess);
+    let rep = comp.step_tick(&mut world, None, None, &obs, 1, 100).unwrap();
+    assert_eq!(rep.tick, 1);
+    assert_eq!(world.submits, 0, "nothing to submit with no agency and no narrative");
+
+    // ExternalWorld with a non-reference world whose clock is its own: the composition takes it as the clock.
+    let mut own = CountingWorld::new("ext:own");
+    own.own_clock = true;
+    let slots = Slots { clock: "ext:own".into(), world: Some("ext:own".into()), ..Default::default() };
+    let comp = Composition::with_profile("sess:e", &slots, &[&own], Profile::of(ProfileKind::ExternalWorld)).unwrap();
+    assert_eq!(comp.profile().kind, ProfileKind::ExternalWorld);
+    assert_eq!(comp.coordinator.clock_owner(), Some("ext:own"));
+
+    // Observation: a read-only profile. The composition issues no world-changing request: an agency's intents are
+    // refused NOT_AUTHORISED at B3 without reaching the world, a narrative's request is refused, and the world is
+    // never advanced or written. The observed world moves on its own clock (it is the composition's clock).
+    let mut world = CountingWorld::new("ext:obs");
+    world.own_clock = true;
+    let slots = Slots { clock: "ext:obs".into(), world: Some("ext:obs".into()), agency: Some("agency:1".into()), narrative: Some("narrative:1".into()), ..Default::default() };
+    let mut comp = Composition::with_profile("sess:o", &slots, &[&world], Profile::of(ProfileKind::Observation)).unwrap();
+    assert_eq!(comp.profile().kind, ProfileKind::Observation);
+    let mut agency = OneAgency::default();
+    let mut narrative = Asking::default();
+    // The world is at tick 1 by its own clock when the composition steps to 1.
+    world.tick = 1;
+    let rep = comp.step_tick_as("ext:obs", &mut world, Some(&mut agency), Some(&mut narrative), &obs, 1, 100).unwrap();
+    assert_eq!(world.submits, 0, "no world-changing request reached the world");
+    assert_eq!(world.advances, 0, "an observed world is not advanced");
+    assert_eq!(rep.submitted_receipts.len(), 1);
+    assert_eq!((rep.submitted_receipts[0].status, rep.submitted_receipts[0].code), (nexus::Status::Rejected, Some(ErrorCode::NotAuthorised)));
+    assert_eq!(rep.routed_requests.len(), 1);
+    assert_eq!((rep.routed_requests[0].get("status").and_then(Value::as_str), rep.routed_requests[0].get("message").and_then(Value::as_str)), (Some("failed"), Some("the world's clock is observed: it is read, and takes no intent (NEXUS §3)")));
+
+    // Analysis: an isolated profile that never routes a request to a live service. Every service is read; nothing
+    // is submitted, routed, cancelled or advanced, whatever slots are filled.
+    let mut world = CountingWorld::new("ext:ana");
+    world.own_clock = true;
+    let slots = Slots { clock: "ext:ana".into(), world: Some("ext:ana".into()), agency: Some("agency:1".into()), narrative: Some("narrative:1".into()), ..Default::default() };
+    let mut comp = Composition::with_profile("sess:a", &slots, &[&world], Profile::of(ProfileKind::Analysis)).unwrap();
+    assert_eq!(comp.profile().kind, ProfileKind::Analysis);
+    let mut agency = OneAgency::default();
+    let mut narrative = Asking::default();
+    world.tick = 1;
+    let rep = comp.step_tick_as("ext:ana", &mut world, Some(&mut agency), Some(&mut narrative), &obs, 1, 100).unwrap();
+    assert_eq!((world.submits, world.advances, world.cancels), (0, 0, 0), "nothing live: {:?} {:?}", rep.submitted_receipts, rep.routed_requests);
+    assert_eq!(agency.outcomes.iter().filter(|(_, s)| *s == nexus::Status::Rejected).count(), 1, "the agency is told its intent is refused: {:?}", agency.outcomes);
+    assert!(rep.routed_requests.iter().any(|r| r.get("status").and_then(Value::as_str) == Some("failed")), "{:?}", rep.routed_requests);
+    // The host's own submit through the composition is refused too (it would reach a live service).
+    let err = comp.submit_as("host:1", nexus::ownership::family::FACTS, None, &mut world, &nexus::Intent { operation_id: "host:x".into(), issuer_id: "host:1".into(), actor_ref: None, action_type: "example:x".into(), schema_version: 1, effective_tick: None, expected_revisions: Default::default(), execution_epoch: None, parameters: Value::map([]) }).err().expect("refused");
+    assert_eq!(err.code, ErrorCode::NotAuthorised);
+    assert_eq!(world.submits, 0);
+    // A world that is not the clock in the Analysis profile is not advanced either.
+    let mut world2 = CountingWorld::new("ext:ana2");
+    world2.own_clock = true;
+    let slots = Slots { clock: "ext:ana2".into(), world: Some("ext:ana2".into()), ..Default::default() };
+    let mut comp = Composition::with_profile("sess:a2", &slots, &[&world2], Profile::of(ProfileKind::Analysis)).unwrap();
+    // A host-driven world under Analysis cannot be advanced by the composition: a step to a tick the world has not
+    // reached by itself does not commit (the tick is the observed world's own).
+    assert_eq!(comp.step_tick_as("ext:ana2", &mut world2, None, None, &obs, 1, 100).unwrap_err().code, ErrorCode::WorkLimitReached);
+    assert_eq!(world2.advances, 0, "analysis never advances a live world");
+
+    // SingleLibrary: one engine and its required providers, the host the clock. The world alone, host-driven.
+    let mut world = CountingWorld::new("ext:single");
+    let slots = Slots { clock: "host:clock".into(), world: Some("ext:single".into()), ..Default::default() };
+    let single = || Profile::of(ProfileKind::SingleLibrary).require("counting_world", &[cap::ACTION_SUBMIT]);
+    let mut comp = Composition::with_profile("sess:s", &slots, &[&world], single()).unwrap();
+    assert_eq!(comp.profile().kind, ProfileKind::SingleLibrary);
+    comp.step_tick(&mut world, None, None, &obs, 1, 100).unwrap();
+    assert_eq!(world.advances, 1);
+    // The profile is configuration: it is kept across a checkpoint round trip under the same profile (required
+    // capabilities included), and a checkpoint of another profile is refused: configured otherwise (I-22).
+    let cp = comp.checkpoint();
+    let mut restored = Composition::with_profile("sess:s", &slots, &[&CountingWorld::new("ext:single")], single()).unwrap();
+    restored.restore(&cp).unwrap();
+    assert_eq!(restored.profile().kind, ProfileKind::SingleLibrary);
+    assert_eq!(restored.profile().required.get("counting_world").map(|s| s.contains(cap::ACTION_SUBMIT)), Some(true));
+    let mut bare = Composition::with_profile("sess:s", &slots, &[&CountingWorld::new("ext:single")], Profile::of(ProfileKind::SingleLibrary)).unwrap();
+    assert_eq!(bare.restore(&cp).unwrap_err().code, ErrorCode::IncompatibleVersion, "a profile with other requirements is another configuration");
+    // A checkpoint of another profile is refused: the composition is configured otherwise (I-22).
+    let mut other = Composition::with_profile("sess:s", &slots, &[&CountingWorld::new("ext:single")], Profile::of(ProfileKind::InProcess)).unwrap();
+    assert_eq!(other.restore(&cp).unwrap_err().code, ErrorCode::IncompatibleVersion);
+
+    // The profile is in the step scheduling a record keeps, so a replay under another profile is a divergence.
+    let world = CountingWorld::new("ext:sched");
+    let slots = Slots { clock: "host:clock".into(), world: Some("ext:sched".into()), ..Default::default() };
+    let comp = Composition::with_profile("sess:sch", &slots, &[&world], Profile::of(ProfileKind::InProcess)).unwrap();
+    let scheduling = comp.scheduling();
+    assert_eq!(scheduling.get("profile").and_then(|p| p.get("kind")).and_then(Value::as_str), Some("in_process"), "{scheduling:?}");
+    // The profile round-trips as data (what a record keeps and a replay sets again).
+    assert_eq!(Profile::from_value(scheduling.get("profile").unwrap()).unwrap().kind, ProfileKind::InProcess);
+    let mut remote = scheduling.clone();
+    if let Value::Map(m) = &mut remote {
+        m.insert("profile".into(), Profile::of(ProfileKind::Remote).to_value());
+    }
+    assert!(remote != scheduling, "a record of another profile differs in its scheduling, which a replay reports as the first divergence");
+}
+
+/// A world that counts what it is asked, for the profile tests.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct CountingWorld {
+    id: String,
+    tick: Tick,
+    own_clock: bool,
+    submits: usize,
+    advances: usize,
+    cancels: usize,
+}
+
+impl CountingWorld {
+    fn new(id: &str) -> Self {
+        CountingWorld { id: id.into(), tick: 0, own_clock: false, submits: 0, advances: 0, cancels: 0 }
+    }
+}
+
+impl Provider for CountingWorld {
+    fn describe(&self) -> ServiceDescriptor {
+        let mut d = ServiceDescriptor::new(&self.id, "counting_world", "0.1.0");
+        d.clock_mode = if self.own_clock { nexus::ClockMode::OwnClock } else { nexus::ClockMode::HostDriven };
+        d.authority_scopes = vec![nexus::ownership::family::ENTITIES.into(), nexus::ownership::family::FACTS.into(), nexus::ownership::family::HISTORY.into()];
+        d.capabilities = BTreeSet::from([cap::STATE_QUERY.into(), cap::HISTORY_READ.into(), cap::ACTION_SUBMIT.into(), cap::ACTION_STATUS.into()]);
+        d
+    }
+    fn get_frontier(&self, _scope: &str) -> nexus::Result<Frontier> {
+        Ok(Frontier { revision: Revision("r0".into()), cursor: 0, tick: self.tick })
+    }
+    fn query_at(&self, _frontier: Option<&Frontier>, _query: &Value, _observer: &Observer) -> nexus::Result<nexus::provider::ProjectionPage> {
+        Ok(nexus::provider::ProjectionPage { frontier: self.get_frontier("world")?, items: Vec::new() })
+    }
+    fn read_events(&self, _scope: &str, after: Cursor, _through: Option<Cursor>, _filter: &nexus::EventFilter, _observer: &Observer, _limit: usize) -> nexus::Result<nexus::provider::EventPage> {
+        Ok(nexus::provider::EventPage { events: Vec::new(), next_cursor: after, frontier: self.get_frontier("world")? })
+    }
+    fn submit(&mut self, _intent: &nexus::Intent) -> nexus::Result<nexus::Receipt> {
+        self.submits += 1;
+        Ok(nexus::Receipt::new(&_intent.operation_id, nexus::Status::Queued))
+    }
+    fn cancel(&mut self, _operation_id: &str, _reason: &str) -> nexus::Result<nexus::Receipt> {
+        self.cancels += 1;
+        Ok(nexus::Receipt::new(_operation_id, nexus::Status::Cancelled))
+    }
+}
+
+impl nexus::Advance for CountingWorld {
+    fn advance_to(&mut self, target: Tick, _budget: usize) -> nexus::Result<Frontier> {
+        self.advances += 1;
+        self.tick = target;
+        Ok(self.get_frontier("world").unwrap())
+    }
+}
+
+/// An agency that offers one intent a tick and records what it is told.
+#[derive(Default)]
+struct OneAgency {
+    outcomes: Vec<(String, nexus::Status)>,
+}
+
+impl DecisionCollector for OneAgency {
+    fn collect_decisions(&mut self, tx_id: &str, tick: Tick, _world: &dyn Provider, _observer: &Observer, _budget: usize) -> nexus::Result<Vec<nexus::Intent>> {
+        Ok(vec![nexus::Intent { operation_id: format!("op:{tx_id}"), issuer_id: "agency:1".into(), actor_ref: None, action_type: "example:act".into(), schema_version: 1, effective_tick: Some(tick), expected_revisions: Default::default(), execution_epoch: None, parameters: Value::map([]) }])
+    }
+    fn commit_decisions(&mut self, _tx_id: &str) -> nexus::Result<()> {
+        Ok(())
+    }
+    fn abort_decisions(&mut self, _tx_id: &str) -> nexus::Result<()> {
+        Ok(())
+    }
+    fn observe_events(&mut self, _events: &[nexus::Event]) -> nexus::Result<()> {
+        Ok(())
+    }
+    fn apply_outcome(&mut self, receipt: &nexus::Receipt) -> nexus::Result<()> {
+        self.outcomes.push((receipt.operation_id.clone(), receipt.status));
+        Ok(())
+    }
+}
+
+/// A narrative that asks the world for one action each epoch.
+#[derive(Default)]
+struct Asking {
+    epochs: usize,
+}
+
+impl NarrativeRunner for Asking {
+    fn run_epoch(&mut self, _world: &dyn Provider, _observer: &Observer, _budget: usize) -> nexus::Result<Value> {
+        self.epochs += 1;
+        Ok(Value::map([("epoch", (self.epochs as i64).into())]))
+    }
+    fn pending_requests(&self) -> Vec<Value> {
+        vec![Value::map([("request_id", format!("req:{}", self.epochs).into()), ("target_adapter", "world".into()), ("action_type", "example:narrow".into()), ("parameters", Value::map([]))])]
+    }
+    fn submit_narrative_input(&mut self, operation_id: &str, _input_type: &str, _payload: Value) -> nexus::Result<nexus::Receipt> {
+        Ok(nexus::Receipt::new(operation_id, nexus::Status::Completed))
+    }
+}
+
 

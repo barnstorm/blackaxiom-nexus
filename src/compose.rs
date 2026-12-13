@@ -16,7 +16,7 @@ use crate::id::{Cursor, Frontier, Revision, Tick};
 use crate::json;
 use crate::message::{req, req_int, req_str, str_list, Event, Intent, Receipt, Status};
 use crate::ownership::{family, Authority, OwnershipMap, Slots};
-use crate::provider::{cap, journal, ClockMode, EventFilter, EventPage, Journal, Observer, ProjectionPage, Provider, ServiceDescriptor, INSPECTION};
+use crate::provider::{cap, journal, ClockMode, EventFilter, EventPage, Journal, Observer, Profile, ProfileKind, ProjectionPage, Provider, Registry, ServiceDescriptor, INSPECTION};
 use crate::value::Value;
 use crate::vocabulary::{Symbol, SymbolKind, Vocabulary};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
@@ -421,6 +421,10 @@ pub struct Composition {
     /// routed at B6): its correlation and causes, so the delivered receipt can be correlated and caused by them
     /// (NX-R01.T3). Kept in the checkpoint; an entry leaves when its receipt is delivered.
     intent_traces: BTreeMap<String, IntentTrace>,
+    /// The deployment profile the composition runs under (NEXUS §3; NX-R01.T2): `InProcess` requiring nothing as
+    /// [`new`](Self::new) builds it, else as [`with_profile`](Self::with_profile) activated it. Configuration,
+    /// like the slots: part of the content hash and of the step scheduling.
+    profile: Profile,
     /// The agency's intents the composition holds back at B3 because the queues are at `max_queue_depth` (NEXUS §20:
     /// "Apply backpressure before hard limits. Preserve mandatory receipts and committed outcomes"; §11: "Bound
     /// immediate reaction queues; retain continuation state when the budget is exhausted"; I-20; INT-03.T5): not
@@ -514,8 +518,9 @@ impl Composition {
                 ownership.register(scope, Authority::Write, &desc.instance_id, None)?;
             }
         }
-        // The reference profile and the declared scopes, before anything is registered at run time (AUTH-005).
-        let content_hash = json::hash(&ownership.to_value());
+        // The reference profile and the declared scopes, before anything is registered at run time (AUTH-005), with
+        // the deployment profile (I-22).
+        let content_hash = Self::hashed_content(&ownership, &Profile::default());
         let own_journal = |scope: &str| {
             let mut j = Journal::new(session_id, scope);
             j.set_retention(JOURNAL_RETENTION).expect("the default retention is positive");
@@ -552,7 +557,44 @@ impl Composition {
             partition_revocations: BTreeSet::new(),
             intent_traces: BTreeMap::new(),
             deferred_intents: VecDeque::new(),
+            profile: Profile::default(),
         })
+    }
+
+    /// Builds a composition under a deployment profile (NEXUS §3; NX-R01.T2): the profile's kind and its required
+    /// capabilities and schemas are activated against the filled slots before anything runs (
+    /// [`Registry::activate`](crate::Registry::activate): a required capability or schema no service of that engine
+    /// type declares is refused, `MissingCapability` or `IncompatibleVersion`), and an unsupported kind is refused
+    /// `Unsupported` ([`ProfileKind::Remote`]; NX-R01.T5). The profile is then enforced at every step: under
+    /// `Observation` and `Analysis` the composition issues no world-changing request (an agency's intent is refused
+    /// `NOT_AUTHORISED` at B3 without reaching the world, a narrative's request is refused at B6, the world is
+    /// neither advanced nor written, and [`submit_as`](Self::submit_as) is refused), so analysis never routes a
+    /// request to a live service (I-19); under `SingleLibrary`, `InProcess` and `ExternalWorld` it runs as
+    /// [`new`](Self::new) does. The profile is configuration: it is part of the checkpoint's content hash (a
+    /// checkpoint of another profile is refused, I-22) and of the step scheduling a record keeps (a replay under
+    /// another profile is a divergence, NEXUS §19).
+    pub fn with_profile(session_id: &str, slots: &Slots, providers: &[&dyn Provider], profile: Profile) -> Result<Self> {
+        profile.kind.check_supported()?;
+        let mut registry = Registry::new();
+        for p in providers {
+            registry.register(p.describe())?;
+        }
+        registry.activate(&profile)?;
+        let mut composition = Self::new(session_id, slots, providers)?;
+        composition.profile = profile;
+        composition.content_hash = Self::hashed_content(&composition.ownership, &composition.profile);
+        Ok(composition)
+    }
+
+    /// The deployment profile the composition runs under (NEXUS §3; [`with_profile`](Self::with_profile));
+    /// `InProcess` with nothing required, as [`new`](Self::new) builds it.
+    pub fn profile(&self) -> &Profile {
+        &self.profile
+    }
+
+    /// The content hash of a composition's configuration (I-22): the authority map and the profile.
+    fn hashed_content(ownership: &OwnershipMap, profile: &Profile) -> String {
+        json::hash(&Value::map([("ownership", ownership.to_value()), ("profile", profile.to_value())]))
     }
 
     /// Configures a [`PartSchedule`] for the agency or narrative (NX-02, NEXUS §11).
@@ -1557,6 +1599,10 @@ impl Composition {
     /// Checks that `issuer` holds write authority over `state_family` (AUTH-001) before submitting an intent.
     pub fn submit_as<W: Provider + ?Sized>(&self, issuer: &str, state_family: &str, partition: Option<&str>, world: &mut W, intent: &Intent) -> Result<Receipt> {
         self.ownership.authorise(state_family, Authority::Write, issuer, partition)?;
+        // A read-only profile issues no world-changing request, whoever asks (NEXUS §3; I-19).
+        if matches!(self.profile.kind, ProfileKind::Observation | ProfileKind::Analysis) {
+            return Err(NexusError::new(ErrorCode::NotAuthorised, format!("the {} profile issues no world-changing request (NEXUS §3)", self.profile.kind.as_str())));
+        }
         world.submit(intent)
     }
 
@@ -2251,12 +2297,13 @@ impl Composition {
     /// What decides which part takes part in a step, as it stands (NEXUS §19: "scheduling order"): the clock's
     /// owner, the intervals, the wakes owed, the scopes suspended, the coordinator's limits, the authority map with the
     /// families each operation type writes and the actors' identities (what B3 fences by), and the journals'
-    /// retention. All of it is the host's to set between steps. The record-driven replay ([`replay_with`]
-    /// (Self::replay_with)) sets it again from the record; a host replaying its own record gives it again itself, and
-    /// the replay compares it with the record's ([`Replay::step`]).
-    fn scheduling(&self) -> Value {
+    /// retention, and the deployment profile (NX-R01.T2). All of it is the host's to set between steps. The
+    /// record-driven replay ([`replay_with`](Self::replay_with)) sets it again from the record; a host replaying its
+    /// own record gives it again itself, and the replay compares it with the record's ([`Replay::step`]).
+    pub fn scheduling(&self) -> Value {
         let count = |n: usize| Value::from(n.min(i64::MAX as usize) as i64);
         Value::map([
+            ("profile", self.profile.to_value()),
             ("clock_owner", self.coordinator.clock_owner().map(Value::from).unwrap_or(Value::Null)),
             ("schedules", self.schedules_value()),
             ("wakes", self.wakes_value()),
@@ -2450,6 +2497,12 @@ impl Composition {
             None | Some(Value::Null) => BTreeSet::new(),
             Some(pr) => Self::partition_revocations_from(pr)?,
         };
+        // The deployment profile (NX-R01.T2). A record made before it was kept has none: the default, as it was.
+        let profile = match v.get("profile") {
+            None | Some(Value::Null) => Profile::default(),
+            Some(p) => Profile::from_value(p)?,
+        };
+        profile.kind.check_supported()?;
         // Validate cross-name authority agreement, observer scope, and journal retention before mutating `self`
         // (AUTH-005, I-05, I-06, NX-03.T3).
         Self::check_names_agree(&ownership, &identities)?;
@@ -2493,6 +2546,8 @@ impl Composition {
             Some(o) => self.set_decision_observer(o)?,
             None => self.decision_observer = None,
         }
+        self.profile = profile;
+        self.content_hash = Self::hashed_content(&self.ownership, &self.profile);
         Ok(())
     }
 
@@ -3227,7 +3282,10 @@ impl Composition {
         self.coordinator.advance_barrier(Barrier::B3WorldCommit)?;
         // A world whose clock is observed is followed, not driven (NEXUS §3: the observation profile "shall not issue
         // world-changing requests"): it is asked to take no intent and not to advance; the tick is its own frontier.
-        let observed = self.world_clock_mode == ClockMode::Observed;
+        // NEXUS §3: "An observation profile shall not issue world-changing requests. An analysis profile shall not
+        // route requests to live services." A world whose clock is observed, or a composition under the Observation or
+        // Analysis profile, is read and never advanced or written (NX-R01.T2, I-19).
+        let observed = self.world_clock_mode == ClockMode::Observed || matches!(self.profile.kind, ProfileKind::Observation | ProfileKind::Analysis);
         if !observed {
             self.prune_released_partitions();
             if let Err(e) = self.flush_partition_revocations(world, target_tick) {

@@ -508,15 +508,52 @@ pub trait Provider {
 /// Deployment profile kind (spec 3).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
 pub enum ProfileKind {
+    /// One engine and its required providers; the host is the clock.
     SingleLibrary,
     #[default]
     InProcess,
+    /// An external world provider and the selected behaviour and progression engines.
     ExternalWorld,
+    /// Specified (NEXUS §3: "Selected engines behind transport adapters") and not built: transports and remote
+    /// deployment are deferred by owner ruling D3 (a). The kind is nameable (a host reads it from data) but no
+    /// registry, bus or composition activates it: each answers `Unsupported` (NX-R01.T5: "Unsupported deployment
+    /// modes are explicitly documented and not advertised").
     Remote,
     /// Read-only profile: world-changing requests are rejected.
     Observation,
     /// Isolated analysis profile: live dispatch is forbidden (I-19).
     Analysis,
+}
+
+impl ProfileKind {
+    /// The name of the kind as data and as the README lists it.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            ProfileKind::SingleLibrary => "single_library",
+            ProfileKind::InProcess => "in_process",
+            ProfileKind::ExternalWorld => "external_world",
+            ProfileKind::Remote => "remote",
+            ProfileKind::Observation => "observation",
+            ProfileKind::Analysis => "analysis",
+        }
+    }
+
+    /// The kinds a registry, a bus and a composition activate.
+    pub const SUPPORTED: [ProfileKind; 5] = [ProfileKind::SingleLibrary, ProfileKind::InProcess, ProfileKind::ExternalWorld, ProfileKind::Observation, ProfileKind::Analysis];
+
+    /// Whether this kind can be activated; `Remote` cannot (D3 (a)).
+    pub fn supported(self) -> bool {
+        self != ProfileKind::Remote
+    }
+
+    /// `Unsupported` for `Remote`, naming the ruling; `Ok` for the rest.
+    pub fn check_supported(self) -> Result<()> {
+        if self.supported() {
+            Ok(())
+        } else {
+            Err(NexusError::new(ErrorCode::Unsupported, format!("the Remote deployment profile is specified (NEXUS §3) and not built: transports and remote deployment are deferred by owner ruling D3 (a); the supported profiles are {:?}", ProfileKind::SUPPORTED.iter().map(|k| k.as_str()).collect::<Vec<_>>())))
+        }
+    }
 }
 
 /// A profile declares deployment mode and, per engine type, the capabilities and the schemas it requires.
@@ -530,6 +567,37 @@ pub struct Profile {
 }
 
 impl Profile {
+    /// The profile as data: its kind (by [`ProfileKind::as_str`]), the capabilities and schemas it requires of each
+    /// engine type. Read back with [`from_value`](Self::from_value).
+    pub fn to_value(&self) -> Value {
+        let sets = |m: &BTreeMap<String, BTreeSet<String>>| Value::Map(m.iter().map(|(k, v)| (k.clone(), Value::List(v.iter().map(|s| s.as_str().into()).collect()))).collect());
+        Value::map([("kind", self.kind.as_str().into()), ("required", sets(&self.required)), ("required_schemas", sets(&self.required_schemas))])
+    }
+
+    /// The profile [`to_value`](Self::to_value) wrote; an unknown kind is `InvalidSchema`.
+    pub fn from_value(v: &Value) -> Result<Self> {
+        let kind = match v.get("kind").and_then(Value::as_str) {
+            Some("single_library") => ProfileKind::SingleLibrary,
+            Some("in_process") => ProfileKind::InProcess,
+            Some("external_world") => ProfileKind::ExternalWorld,
+            Some("remote") => ProfileKind::Remote,
+            Some("observation") => ProfileKind::Observation,
+            Some("analysis") => ProfileKind::Analysis,
+            other => return Err(NexusError::new(ErrorCode::InvalidSchema, format!("unknown profile kind {other:?}"))),
+        };
+        let sets = |key: &str| -> Result<BTreeMap<String, BTreeSet<String>>> {
+            let mut out = BTreeMap::new();
+            if let Some(Value::Map(m)) = v.get(key) {
+                for (engine, list) in m {
+                    let list = list.as_list().ok_or_else(|| NexusError::new(ErrorCode::InvalidSchema, format!("{key}.{engine} is a list")))?;
+                    out.insert(engine.clone(), list.iter().filter_map(|x| x.as_str().map(str::to_string)).collect());
+                }
+            }
+            Ok(out)
+        };
+        Ok(Profile { kind, required: sets("required")?, required_schemas: sets("required_schemas")? })
+    }
+
     pub fn of(kind: ProfileKind) -> Self {
         Profile { kind, required: BTreeMap::new(), required_schemas: BTreeMap::new() }
     }
@@ -782,6 +850,7 @@ impl Registry {
     /// Rejects activation when a required capability is absent, or a required schema is one no service of that
     /// engine type declares (`IncompatibleVersion`, I-04); never substitutes a local result.
     pub fn activate(&self, profile: &Profile) -> Result<()> {
+        profile.kind.check_supported()?;
         for (engine, caps) in &profile.required {
             for cap in caps {
                 if !self.services.values().any(|d| &d.engine_type == engine && d.has(cap)) {
@@ -820,12 +889,22 @@ impl LocalBus {
         Self::default()
     }
 
+    /// A bus under `kind`. The kind is checked when the profile is activated
+    /// ([`activate_profile`](Self::activate_profile)) and enforced on every write: a bus under the unsupported
+    /// `Remote` kind refuses `submit` and `cancel` with `Unsupported` (NX-R01.T5).
     pub fn with_profile(kind: ProfileKind) -> Self {
         LocalBus { profile_kind: kind, ..Self::default() }
     }
 
     pub fn profile_kind(&self) -> ProfileKind {
         self.profile_kind
+    }
+
+    /// Activates the bus's profile: `Unsupported` for `Remote`, else the profile's required capabilities and schemas
+    /// against the attached services (NEXUS §3: "Reject activation when a required capability is absent").
+    pub fn activate_profile(&self) -> Result<()> {
+        self.profile_kind.check_supported()?;
+        self.registry.activate(&Profile::of(self.profile_kind))
     }
 
     pub fn attach(&mut self, p: Box<dyn Provider>) -> Result<()> {
@@ -851,6 +930,7 @@ impl LocalBus {
 
     pub fn submit(&mut self, destination: &str, intent: &Intent) -> Result<Receipt> {
         match self.profile_kind {
+            ProfileKind::Remote => return Err(NexusError::new(ErrorCode::Unsupported, "the Remote deployment profile is not built (D3 (a))")),
             ProfileKind::Observation => {
                 return Err(NexusError::new(ErrorCode::NotAuthorised, "observation profile cannot issue world-changing requests"));
             }
@@ -873,6 +953,9 @@ impl LocalBus {
     }
 
     pub fn cancel(&mut self, destination: &str, operation_id: &str, reason: &str) -> Result<Receipt> {
+        if self.profile_kind == ProfileKind::Remote {
+            return Err(NexusError::new(ErrorCode::Unsupported, "the Remote deployment profile is not built (D3 (a))"));
+        }
         if matches!(self.profile_kind, ProfileKind::Observation | ProfileKind::Analysis) {
             return Err(NexusError::new(ErrorCode::NotAuthorised, "profile forbids live mutation"));
         }
