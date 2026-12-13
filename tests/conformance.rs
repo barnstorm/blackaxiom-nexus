@@ -289,3 +289,215 @@ fn i04_activation_rejects_a_required_schema_that_no_service_declares() {
     // Capabilities are still checked beside them.
     assert_eq!(registry.activate(&Profile::of(ProfileKind::InProcess).require("edict", &[cap::STATE_QUERY]).require_schemas("edict", &["core:emit"])).unwrap_err().code, ErrorCode::MissingCapability);
 }
+
+/// NX-R01.T1 / NEXUS §8, §18, I-06, I-17, I-22: reusable conformance helpers for observer-scoped `query_at`
+/// isolation and `Checkpoint` export/restore round-trip and tamper rejection work on any `Provider` / `Checkpoint`
+/// and fail closed on broken or leaky implementations.
+#[test]
+fn nx_r01_t1_observer_query_and_checkpoint_conformance_helpers() {
+    use nexus::conformance::{check_checkpoint_contract, check_checkpoint_restore_after, check_observer_query};
+    use nexus::provider::{EventFilter, EventPage, ProjectionPage};
+    use nexus::{Checkpoint, Cursor, NexusError, Observer, Provider};
+
+    #[derive(Clone)]
+    struct ConfProvider {
+        revision: u64,
+        public_val: i64,
+        secret: String,
+        deny_restricted: bool,
+        leak_secret: bool,
+        accept_stale_frontier: bool,
+        mutate_on_query: bool,
+        accept_tampered_checkpoint: bool,
+        corrupt_on_failed_restore: bool,
+        skip_restore_mutation: bool,
+        advertise_query: bool,
+        advertise_checkpoint: bool,
+    }
+
+    impl ConfProvider {
+        fn good() -> Self {
+            ConfProvider {
+                revision: 1,
+                public_val: 10,
+                secret: "confidential:ledger:99".into(),
+                deny_restricted: false,
+                leak_secret: false,
+                accept_stale_frontier: false,
+                mutate_on_query: false,
+                accept_tampered_checkpoint: false,
+                corrupt_on_failed_restore: false,
+                skip_restore_mutation: false,
+                advertise_query: true,
+                advertise_checkpoint: true,
+            }
+        }
+
+        fn body(&self) -> Value {
+            Value::map([
+                ("revision", (self.revision as i64).into()),
+                ("public_val", self.public_val.into()),
+                ("secret", self.secret.as_str().into()),
+            ])
+        }
+    }
+
+    impl Provider for ConfProvider {
+        fn describe(&self) -> ServiceDescriptor {
+            let mut d = ServiceDescriptor::new("conf:provider:1", "custom", "0.1.0");
+            if self.advertise_query {
+                d.capabilities.insert(cap::STATE_QUERY.into());
+            }
+            if self.advertise_checkpoint {
+                d.capabilities.insert(cap::CHECKPOINT_EXPORT.into());
+                d.capabilities.insert(cap::CHECKPOINT_RESTORE.into());
+            }
+            d
+        }
+
+        fn get_frontier(&self, _scope: &str) -> nexus::Result<Frontier> {
+            Ok(Frontier { revision: Revision(format!("r{}", self.revision)), cursor: self.revision, tick: self.revision as i64 })
+        }
+
+        fn query_at(&self, frontier: Option<&Frontier>, _query: &Value, observer: &Observer) -> nexus::Result<ProjectionPage> {
+            let mut f = self.get_frontier("world")?;
+            if let Some(req_f) = frontier {
+                if *req_f != f && !self.accept_stale_frontier {
+                    return Err(NexusError::new(ErrorCode::StaleCursor, "historical frontier unavailable"));
+                }
+            }
+            if self.mutate_on_query {
+                f.cursor += 1;
+            }
+            let privileged = observer.unrestricted || observer.policies.contains("secret:read");
+            if !privileged && self.deny_restricted {
+                return Err(NexusError::new(ErrorCode::NotAuthorised, "observer lacks secret:read"));
+            }
+            let item = if privileged || self.leak_secret {
+                Value::map([("public_val", self.public_val.into()), ("secret", self.secret.as_str().into())])
+            } else {
+                Value::map([("public_val", self.public_val.into())])
+            };
+            Ok(ProjectionPage { frontier: f, items: vec![item] })
+        }
+
+        fn read_events(&self, _scope: &str, after: Cursor, _through: Option<Cursor>, _filter: &EventFilter, _observer: &Observer, _limit: usize) -> nexus::Result<EventPage> {
+            Ok(EventPage { events: Vec::new(), next_cursor: after, frontier: self.get_frontier("world")? })
+        }
+    }
+
+    impl Checkpoint for ConfProvider {
+        fn state_hash(&self) -> String {
+            json::hash(&self.body())
+        }
+
+        fn export_checkpoint(&self) -> nexus::Result<Value> {
+            let body = self.body();
+            let checksum = json::hash(&body);
+            Ok(Value::map([("body", body), ("checksum", checksum.as_str().into())]))
+        }
+
+        fn restore_checkpoint(&mut self, checkpoint: &Value) -> nexus::Result<()> {
+            let Some(body) = checkpoint.get("body") else {
+                if self.corrupt_on_failed_restore {
+                    self.public_val = -999;
+                }
+                return Err(NexusError::new(ErrorCode::InvalidSchema, "missing body"));
+            };
+            let Some(checksum) = checkpoint.get("checksum").and_then(Value::as_str) else {
+                if self.corrupt_on_failed_restore {
+                    self.public_val = -999;
+                }
+                return Err(NexusError::new(ErrorCode::InvalidSchema, "missing checksum"));
+            };
+            if json::hash(body) != checksum && !self.accept_tampered_checkpoint {
+                if self.corrupt_on_failed_restore {
+                    self.public_val = -999;
+                }
+                return Err(NexusError::new(ErrorCode::InvalidSchema, "checkpoint checksum mismatch"));
+            }
+            let rev = body.get("revision").and_then(Value::as_int).ok_or_else(|| NexusError::new(ErrorCode::InvalidSchema, "revision"))?;
+            let pub_val = body.get("public_val").and_then(Value::as_int).ok_or_else(|| NexusError::new(ErrorCode::InvalidSchema, "public_val"))?;
+            let secret = body.get("secret").and_then(Value::as_str).ok_or_else(|| NexusError::new(ErrorCode::InvalidSchema, "secret"))?;
+            if !self.skip_restore_mutation {
+                self.revision = rev as u64;
+                self.public_val = pub_val;
+                self.secret = secret.to_string();
+            }
+            Ok(())
+        }
+    }
+
+    let query = Value::map([("kind", "facts".into())]);
+    let restricted = Observer::scoped("observer:public", &[]);
+    let privileged = Observer::scoped("observer:privileged", &["secret:read"]);
+    let unrestricted = Observer::unrestricted("observer:admin");
+
+    // Positive: filtered projection isolation passes for both scoped privileged and unrestricted observers.
+    let mut good = ConfProvider::good();
+    check_observer_query(&good, "world", &query, &restricted, &privileged, "confidential:ledger:99").unwrap();
+    check_observer_query(&good, "world", &query, &restricted, &unrestricted, "confidential:ledger:99").unwrap();
+
+    // Positive: NotAuthorised denial isolation also passes.
+    let mut denying = ConfProvider::good();
+    denying.deny_restricted = true;
+    check_observer_query(&denying, "world", &query, &restricted, &privileged, "confidential:ledger:99").unwrap();
+
+    // Negative: leaky provider, stale-frontier acceptance, frontier mismatch, missing capability, or vacuous marker all fail.
+    let mut leaky = ConfProvider::good();
+    leaky.leak_secret = true;
+    assert!(check_observer_query(&leaky, "world", &query, &restricted, &privileged, "confidential:ledger:99").unwrap_err().contains("leaked"));
+
+    let mut stale_ok = ConfProvider::good();
+    stale_ok.accept_stale_frontier = true;
+    assert!(check_observer_query(&stale_ok, "world", &query, &restricted, &privileged, "confidential:ledger:99").unwrap_err().contains("STALE_CURSOR"));
+
+    let mut bad_frontier = ConfProvider::good();
+    bad_frontier.mutate_on_query = true;
+    assert!(check_observer_query(&bad_frontier, "world", &query, &restricted, &privileged, "confidential:ledger:99").is_err());
+
+    let mut no_cap = ConfProvider::good();
+    no_cap.advertise_query = false;
+    assert!(check_observer_query(&no_cap, "world", &query, &restricted, &privileged, "confidential:ledger:99").unwrap_err().contains(cap::STATE_QUERY));
+
+    // Vacuous marker not present even for privileged observer is rejected.
+    assert!(check_observer_query(&good, "world", &query, &restricted, &privileged, "marker:absent").is_err());
+    // Unrestricted passed as restricted observer is rejected.
+    assert!(check_observer_query(&good, "world", &query, &unrestricted, &privileged, "confidential:ledger:99").is_err());
+
+    // Positive: checkpoint round-trip + tamper rejection + rollback after state mutation.
+    check_checkpoint_contract(&mut good, "world").unwrap();
+    check_checkpoint_restore_after(&mut good, "world", |p| {
+        p.revision += 3;
+        p.public_val = 42;
+        p.secret = "changed:secret".into();
+        Ok(())
+    })
+    .unwrap();
+    assert_eq!((good.revision, good.public_val, good.secret.as_str()), (1, 10, "confidential:ledger:99"));
+
+    // Negative: checkpoint accepting tampered checksum/body is caught.
+    let mut accepts_tamper = ConfProvider::good();
+    accepts_tamper.accept_tampered_checkpoint = true;
+    assert!(check_checkpoint_contract(&mut accepts_tamper, "world").unwrap_err().contains("tamper"));
+
+    // Negative: failed restore mutating live state is caught.
+    let mut corrupts = ConfProvider::good();
+    corrupts.corrupt_on_failed_restore = true;
+    assert!(check_checkpoint_contract(&mut corrupts, "world").unwrap_err().contains("mutated"));
+
+    // Negative: restore that fails to recover earlier state after mutation is caught.
+    let mut no_restore = ConfProvider::good();
+    no_restore.skip_restore_mutation = true;
+    assert!(check_checkpoint_restore_after(&mut no_restore, "world", |p| {
+        p.public_val = 77;
+        Ok(())
+    })
+    .is_err());
+
+    // Negative: missing checkpoint capability advertisement is caught.
+    let mut no_cp_cap = ConfProvider::good();
+    no_cp_cap.advertise_checkpoint = false;
+    assert!(check_checkpoint_contract(&mut no_cp_cap, "world").unwrap_err().contains(cap::CHECKPOINT_EXPORT));
+}
+
