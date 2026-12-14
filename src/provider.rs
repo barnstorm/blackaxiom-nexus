@@ -1167,6 +1167,37 @@ impl Registry {
         self.services.get(instance_id)
     }
 
+    /// All registered service descriptors in canonical `instance_id` order.
+    pub fn services(&self) -> impl Iterator<Item = &ServiceDescriptor> {
+        self.services.values()
+    }
+
+    /// Serializes registered service descriptors in canonical `instance_id` order (NEXUS §16, §18; tw 266).
+    pub fn to_value(&self) -> Value {
+        Value::List(
+            self.services
+                .values()
+                .map(ServiceDescriptor::to_value)
+                .collect(),
+        )
+    }
+
+    /// Reconstructs a `Registry` from its serialized descriptor list, re-validating every protocol range,
+    /// clock ownership, and disjoint authority scope atomically (NEXUS §6, §7, §18; tw 266).
+    pub fn from_value(v: &Value) -> Result<Self> {
+        let list = v.as_list().ok_or_else(|| {
+            NexusError::new(
+                ErrorCode::InvalidSchema,
+                "registry must be a list of service descriptors",
+            )
+        })?;
+        let mut reg = Registry::new();
+        for item in list {
+            reg.register(ServiceDescriptor::from_value(item)?)?;
+        }
+        Ok(reg)
+    }
+
     pub fn owner_of(&self, scope: &str) -> Option<&str> {
         self.scope_owner.get(scope).map(String::as_str)
     }
