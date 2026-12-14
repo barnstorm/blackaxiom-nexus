@@ -516,6 +516,9 @@ pub struct Composition {
     /// submitted and not refused, in the order collected, each submitted at the first later B3 with room. Kept in the
     /// checkpoint, so a restored composition holds and drains the same queue.
     deferred_intents: VecDeque<Intent>,
+    /// Optional hard capacity bound on [`deferred_intents`](Self::deferred_intents) (NEXUS §20: backpressure
+    /// before hard limits; INT-03.T5). Defaults to `coordinator.limits.max_queue_depth` when `None`.
+    max_deferred_intents: Option<usize>,
 }
 
 /// The trace an operation carries while its outcome is owed (NX-R01.T3).
@@ -676,6 +679,7 @@ impl Composition {
             partition_revocations: BTreeSet::new(),
             intent_traces: BTreeMap::new(),
             deferred_intents: VecDeque::new(),
+            max_deferred_intents: None,
             profile: Profile::default(),
         })
     }
@@ -2002,6 +2006,20 @@ impl Composition {
         self.deferred_intents.iter().cloned().collect()
     }
 
+    /// The hard capacity bound on [`deferred_intents`](Self::deferred_intents) (NEXUS §20: apply backpressure
+    /// before hard limits; INT-03.T5). Defaults to `self.coordinator.limits.max_queue_depth` unless explicitly
+    /// configured via [`set_max_deferred_intents`](Self::set_max_deferred_intents).
+    pub fn max_deferred_intents(&self) -> usize {
+        self.max_deferred_intents
+            .unwrap_or(self.coordinator.limits.max_queue_depth)
+    }
+
+    /// Sets the hard capacity bound on [`deferred_intents`](Self::deferred_intents) (persisted in checkpoints and
+    /// step scheduling).
+    pub fn set_max_deferred_intents(&mut self, limit: usize) {
+        self.max_deferred_intents = Some(limit);
+    }
+
     /// Where the composition starts reading the world's journal at B4. A composition joining a running world resumes
     /// after the world's frontier (NEXUS §6.3: the stream is resumed strictly after the snapshot's cursor), so its
     /// first tick delivers what that tick commits and not the world's whole past; a host that wants the past perceived
@@ -2331,16 +2349,22 @@ impl Composition {
             // under the same bounds (INT-03.T5). A checkpoint written before they were kept has none: the host's.
             (
                 "limits",
-                Value::map([
-                    (
-                        "max_in_flight",
-                        (self.coordinator.limits.max_in_flight as i64).into(),
-                    ),
-                    (
-                        "max_queue_depth",
-                        (self.coordinator.limits.max_queue_depth as i64).into(),
-                    ),
-                ]),
+                {
+                    let mut lm = BTreeMap::from([
+                        (
+                            "max_in_flight".to_string(),
+                            (self.coordinator.limits.max_in_flight as i64).into(),
+                        ),
+                        (
+                            "max_queue_depth".to_string(),
+                            (self.coordinator.limits.max_queue_depth as i64).into(),
+                        ),
+                    ]);
+                    if let Some(cap) = self.max_deferred_intents {
+                        lm.insert("max_deferred_intents".into(), (cap as i64).into());
+                    }
+                    Value::Map(lm)
+                },
             ),
         ]);
         ComponentCheckpoint {
@@ -2520,8 +2544,8 @@ impl Composition {
             Some(v) => Self::partition_revocations_from(v)?,
         };
         // The limits (INT-03.T5). A checkpoint written before they were kept has none: the composition keeps its own.
-        let (limit_in_flight, limit_depth) = match p.get("limits") {
-            None | Some(Value::Null) => (None, None),
+        let (limit_in_flight, limit_depth, limit_deferred) = match p.get("limits") {
+            None | Some(Value::Null) => (None, None, None),
             Some(l) => {
                 let count = |key: &str| {
                     usize::try_from(req_int(l, key)?).map_err(|_| {
@@ -2531,9 +2555,14 @@ impl Composition {
                         )
                     })
                 };
+                let deferred_cap = match l.get("max_deferred_intents") {
+                    None | Some(Value::Null) => None,
+                    Some(_) => Some(count("max_deferred_intents")?),
+                };
                 (
                     Some(count("max_in_flight")?),
                     Some(count("max_queue_depth")?),
+                    deferred_cap,
                 )
             }
         };
@@ -2694,6 +2723,7 @@ impl Composition {
         if let Some(n) = limit_depth {
             self.coordinator.limits.max_queue_depth = n;
         }
+        self.max_deferred_intents = limit_deferred;
         self.prune_released_partitions();
         Ok(())
     }
@@ -2720,9 +2750,18 @@ impl Composition {
     /// (I-08). What came of each is returned for the error's details: the receipt the world gave (`cancelled`), or
     /// the code it answered, `UNSUPPORTED` where it does not cancel and the intent stays for its next advance; one
     /// the world had already completed is not asked and is `final`.
-    fn cancel_submitted<W: Provider + ?Sized>(world: &mut W, receipts: &[Receipt]) -> Vec<Value> {
+    fn cancel_submitted<W: Provider + ?Sized>(
+        world: &mut W,
+        receipts: &[Receipt],
+        made_here: &BTreeSet<String>,
+    ) -> Vec<Value> {
         receipts
             .iter()
+            .filter(|r| {
+                !made_here.contains(&r.operation_id)
+                    && !(r.status == Status::Reconciling
+                        && r.code == Some(ErrorCode::WorkLimitReached))
+            })
             .map(|r| {
                 let cancel = if r.status.is_terminal() {
                     "final".into()
@@ -3094,16 +3133,22 @@ impl Composition {
             ),
             (
                 "limits",
-                Value::map([
-                    (
-                        "max_in_flight",
-                        count(self.coordinator.limits.max_in_flight),
-                    ),
-                    (
-                        "max_queue_depth",
-                        count(self.coordinator.limits.max_queue_depth),
-                    ),
-                ]),
+                {
+                    let mut lm = BTreeMap::from([
+                        (
+                            "max_in_flight".to_string(),
+                            count(self.coordinator.limits.max_in_flight),
+                        ),
+                        (
+                            "max_queue_depth".to_string(),
+                            count(self.coordinator.limits.max_queue_depth),
+                        ),
+                    ]);
+                    if let Some(cap) = self.max_deferred_intents {
+                        lm.insert("max_deferred_intents".into(), count(cap));
+                    }
+                    Value::Map(lm)
+                },
             ),
             ("ownership", self.ownership.to_value()),
             (
@@ -3401,6 +3446,10 @@ impl Composition {
             usize::try_from(req_int(limits, key)?).map_err(|_| invalid("a limit is not negative"))
         };
         let (max_in_flight, max_queue_depth) = (count("max_in_flight")?, count("max_queue_depth")?);
+        let max_deferred_intents = match limits.get("max_deferred_intents") {
+            None | Some(Value::Null) => None,
+            Some(_) => Some(count("max_deferred_intents")?),
+        };
         let ownership = OwnershipMap::from_value(req(v, "ownership")?)?;
         let retention = usize::try_from(req_int(v, "journal_retention")?)
             .map_err(|_| invalid("journal_retention is positive"))?;
@@ -3463,6 +3512,7 @@ impl Composition {
         }
         self.coordinator.limits.max_in_flight = max_in_flight;
         self.coordinator.limits.max_queue_depth = max_queue_depth;
+        self.max_deferred_intents = max_deferred_intents;
         if let Some(agency_executors) = agency_executors {
             self.agency_executors = agency_executors;
         }
@@ -4677,28 +4727,33 @@ impl Composition {
         // recorded here with the operation, cited by the receipt delivered and the tick's record, and never sent to
         // the world inside the intent's parameters, which are the domain's (a world commits a content action's
         // parameters into its events). The world correlates the operation by its operation id (NEXUS §9).
-        let mut queued: Vec<Intent> = std::mem::take(&mut self.deferred_intents).into();
-        queued.extend(collected.iter().cloned());
-        let collected: Vec<Intent> = queued
-            .into_iter()
-            .map(|i| {
-                let trace = IntentTrace {
-                    correlation: i.correlation_id().ok().flatten().map(str::to_string),
-                    causes: i.causation_refs().unwrap_or_default(),
-                };
-                if trace.correlation.is_some() || !trace.causes.is_empty() {
-                    self.intent_traces.insert(i.operation_id.clone(), trace);
-                }
-                i.without_tracing()
-            })
-            .collect();
+        // Stage the next deferred queue and intent traces locally (INT-03.T1): never mutate `self.deferred_intents`
+        // or `self.intent_traces` until `world.advance_to` commits, so any pre-commit abort leaves previously
+        // deferred intents intact and leaks no aborted provisional B2 intents or traces.
+        let prior_deferred_count = self.deferred_intents.len();
+        let mut queued_raw: Vec<Intent> = self.deferred_intents.iter().cloned().collect();
+        queued_raw.extend(collected.iter().cloned());
+        let mut staged_traces: BTreeMap<String, IntentTrace> = BTreeMap::new();
+        let mut collected: Vec<Intent> = Vec::with_capacity(queued_raw.len());
+        for raw in &queued_raw {
+            let trace = IntentTrace {
+                correlation: raw.correlation_id().ok().flatten().map(str::to_string),
+                causes: raw.causation_refs().unwrap_or_default(),
+            };
+            if trace.correlation.is_some() || !trace.causes.is_empty() {
+                staged_traces.insert(raw.operation_id.clone(), trace);
+            }
+            collected.push(raw.clone().without_tracing());
+        }
+        let mut next_deferred: VecDeque<Intent> = VecDeque::new();
+        let hard_deferred_cap = self.max_deferred_intents();
         let mut submitted_receipts = Vec::with_capacity(collected.len());
         // The operations whose receipt is the composition's own: the world never saw them (NX-03.T4).
         let mut made_here: BTreeSet<String> = BTreeSet::new();
         // The depth this B3 adds: the intents taken so far whose receipt is not final are owed from this tick on.
         let depth_before = self.queue_depth();
         let mut taken_now = 0_usize;
-        for intent in &collected {
+        for (idx, intent) in collected.iter().enumerate() {
             if observed {
                 submitted_receipts.push(Receipt::rejected(
                     &intent.operation_id,
@@ -4707,20 +4762,34 @@ impl Composition {
                 made_here.insert(intent.operation_id.clone());
                 continue;
             }
-            // Backpressure (NEXUS §20; I-20; INT-03.T5): beyond `max_queue_depth` an intent is held over, not
-            // submitted and not refused. It stays in the queue, in order, and is submitted at the first later B3
-            // with room. Nothing is lost.
+            // Backpressure before hard limits (NEXUS §20; I-20; INT-03.T5): beyond `max_queue_depth`, previously
+            // held intents stay held in order (never silently dropped) and new intents are held while below the
+            // hard deferred capacity `max_deferred_intents()`; excess beyond the hard capacity is explicitly
+            // refused with `WorkLimitReached`.
             if depth_before + taken_now >= self.coordinator.limits.max_queue_depth {
-                self.deferred_intents.push_back(intent.clone());
-                let mut r = Receipt::new(&intent.operation_id, Status::Reconciling);
-                r.code = Some(ErrorCode::WorkLimitReached);
-                r.message = format!(
-                    "held: the composition's queues are at max_queue_depth {}",
-                    self.coordinator.limits.max_queue_depth
-                );
-                submitted_receipts.push(r);
-                made_here.insert(intent.operation_id.clone());
-                continue;
+                if idx < prior_deferred_count || next_deferred.len() < hard_deferred_cap {
+                    next_deferred.push_back(queued_raw[idx].clone());
+                    staged_traces.remove(&intent.operation_id);
+                    let mut r = Receipt::new(&intent.operation_id, Status::Reconciling);
+                    r.code = Some(ErrorCode::WorkLimitReached);
+                    r.message = format!(
+                        "held: the composition's queues are at max_queue_depth {}",
+                        self.coordinator.limits.max_queue_depth
+                    );
+                    submitted_receipts.push(r);
+                    made_here.insert(intent.operation_id.clone());
+                    continue;
+                } else {
+                    let e = NexusError::new(
+                        ErrorCode::WorkLimitReached,
+                        format!(
+                            "deferred intent queue at hard capacity {hard_deferred_cap} (NEXUS §20)"
+                        ),
+                    );
+                    submitted_receipts.push(Receipt::rejected(&intent.operation_id, &e));
+                    made_here.insert(intent.operation_id.clone());
+                    continue;
+                }
             }
             // NX-01.T2: an intent that is not the agency's to submit never reaches the world; its receipt is the
             // refusal, given to the agency with the tick's receipts (AUTH-001, AUTH-005; NEXUS 9: "Validate an
@@ -4736,7 +4805,8 @@ impl Composition {
                     Err(e) => {
                         // The world did not take this one: it is not in flight.
                         self.coordinator.complete_in_flight(&intent.operation_id);
-                        let cancelled = Self::cancel_submitted(world, &submitted_receipts);
+                        let cancelled =
+                            Self::cancel_submitted(world, &submitted_receipts, &made_here);
                         self.close_in_flight(&cancelled);
                         self.abort_tx(&tx_id, agency.as_deref_mut().filter(|_| agency_active));
                         return Err(Self::tick_failed(e, cancelled));
@@ -4771,7 +4841,7 @@ impl Composition {
             Ok(f) if f.tick < world_target => {
                 // The world stopped short of the authorized tick (its budget): the tick did not happen, and the frontier it
                 // reached is not this tick's (NEXUS §11: no partially committed tick is a public frontier).
-                let cancelled = Self::cancel_submitted(world, &submitted_receipts);
+                let cancelled = Self::cancel_submitted(world, &submitted_receipts, &made_here);
                 self.close_in_flight(&cancelled);
                 self.abort_tx(&tx_id, agency.as_deref_mut().filter(|_| agency_active));
                 let e = NexusError::new(
@@ -4790,7 +4860,7 @@ impl Composition {
             Ok(f) if f.tick > world_target => {
                 // NEXUS §11: the clock owner authorizes each target logical tick; other services shall not advance
                 // it independently. A world that overshoots the target is rejected with a defined error.
-                let cancelled = Self::cancel_submitted(world, &submitted_receipts);
+                let cancelled = Self::cancel_submitted(world, &submitted_receipts, &made_here);
                 self.close_in_flight(&cancelled);
                 self.abort_tx(&tx_id, agency.as_deref_mut().filter(|_| agency_active));
                 let e = NexusError::new(
@@ -4812,6 +4882,9 @@ impl Composition {
             Ok(f) => {
                 self.coordinator
                     .record_tx_decision(&tx_id, TxDecision::Committed);
+                // Commit staged deferred_intents and intent_traces ONLY now that the world tick committed (INT-03.T1).
+                self.deferred_intents = next_deferred;
+                self.intent_traces.extend(staged_traces);
                 let said = Value::map([
                     ("tx_id", tx_id.as_str().into()),
                     ("frontier_revision", f.revision.0.as_str().into()),
@@ -4926,7 +4999,7 @@ impl Composition {
                 f
             }
             Err(e) => {
-                let cancelled = Self::cancel_submitted(world, &submitted_receipts);
+                let cancelled = Self::cancel_submitted(world, &submitted_receipts, &made_here);
                 self.close_in_flight(&cancelled);
                 self.abort_tx(&tx_id, agency.as_deref_mut().filter(|_| agency_active));
                 return Err(Self::tick_failed(e, cancelled));
@@ -5480,6 +5553,25 @@ impl Composition {
                     &operation_id,
                     &e,
                 )?;
+                self.route(
+                    target_tick,
+                    &mut routed,
+                    entry,
+                    request_correlation.as_deref(),
+                    &request_causes,
+                );
+                continue;
+            }
+            // Backpressure at B6 (NEXUS §20; I-20; INT-03.T5): `queue_depth()` counts both `pending_outcomes` and
+            // `outstanding_requests`. When at or above `max_queue_depth`, hold the narrative request as deferred
+            // without submitting to the world or dropping it; the narrative keeps it open for the next permitted B6.
+            if self.queue_depth() >= self.coordinator.limits.max_queue_depth {
+                let entry = Value::map([
+                    ("request_id", request_id.as_str().into()),
+                    ("operation_id", operation_id.as_str().into()),
+                    ("outcome", "deferred".into()),
+                    ("reason", ErrorCode::WorkLimitReached.as_str().into()),
+                ]);
                 self.route(
                     target_tick,
                     &mut routed,
