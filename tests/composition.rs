@@ -1734,6 +1734,7 @@ fn auth003_auth004_a_narrative_request_naming_an_actor_reaches_the_world_only_wh
 /// moves to the new executor at the granted epoch.
 struct HandoffAgency {
     leases: LeaseManager,
+    #[allow(dead_code)]
     checkpoints: Vec<String>,
     supports: u32,
 }
@@ -22133,4 +22134,590 @@ fn int_03_t5_deferred_intents_hard_bound_and_b6_backpressure_survive_restore() {
         ]
     );
     assert_eq!(nar.results, nar_r.results);
+}
+
+#[test]
+fn int_03_t2_t3_b4_reconciling_unknown_reference_preserves_outstanding_requests_and_b6_duplicate_conflict_refuses_without_reconciling(
+) {
+    // INT-03.T2 & INT-03.T3:
+    // 1. In B4 `Err(UnknownReference) && reconciling`, a `submit_narrative_input` fault must NOT drop the failed
+    //    request or remaining outstanding requests and must NOT clear `in_flight` prematurely; retry delivers each
+    //    outcome once with zero duplicate commits and emits `event::REQUEST_ANSWERED`.
+    // 2. In B6 `world.submit` `Err(DuplicateConflict)` (a definite permanent refusal), NEXUS must NOT call
+    //    `world.status` to reconcile it into an accepted/outstanding request even when `operation_id` already exists
+    //    in the world's receipt store.
+    use nexus::coordinator::event as ev;
+
+    struct ReconcileFaultWorld {
+        tick: Tick,
+        rev: u64,
+        receipts: BTreeMap<String, Receipt>,
+        queued: Vec<(Intent, Tick)>,
+        submits: Vec<String>,
+        status_calls: std::cell::RefCell<Vec<String>>,
+        drop_submit_ops: BTreeSet<String>,
+        fail_status_ops: std::cell::RefCell<BTreeSet<String>>,
+        dup_conflict_ops: BTreeSet<String>,
+    }
+    impl ReconcileFaultWorld {
+        fn new() -> Self {
+            ReconcileFaultWorld {
+                tick: 0,
+                rev: 0,
+                receipts: BTreeMap::new(),
+                queued: Vec::new(),
+                submits: Vec::new(),
+                status_calls: std::cell::RefCell::new(Vec::new()),
+                drop_submit_ops: BTreeSet::new(),
+                fail_status_ops: std::cell::RefCell::new(BTreeSet::new()),
+                dup_conflict_ops: BTreeSet::new(),
+            }
+        }
+    }
+    impl Provider for ReconcileFaultWorld {
+        fn describe(&self) -> ServiceDescriptor {
+            let mut d = ServiceDescriptor::new("ext:world", "mock_world", "0.1.0");
+            d.authority_scopes = vec![family::ENTITIES.into(), family::FACTS.into(), family::HISTORY.into()];
+            d.capabilities = BTreeSet::from([
+                cap::STATE_QUERY.into(),
+                cap::HISTORY_READ.into(),
+                cap::ACTION_SUBMIT.into(),
+                cap::ACTION_STATUS.into(),
+            ]);
+            d
+        }
+        fn get_frontier(&self, _scope: &str) -> Result<Frontier> {
+            Ok(Frontier {
+                revision: Revision(format!("r{}", self.rev)),
+                cursor: 0,
+                tick: self.tick,
+            })
+        }
+        fn query_at(&self, _: Option<&Frontier>, _: &Value, _: &Observer) -> Result<ProjectionPage> {
+            Ok(ProjectionPage {
+                frontier: self.get_frontier("world")?,
+                items: Vec::new(),
+            })
+        }
+        fn read_events(
+            &self,
+            _: &str,
+            after: Cursor,
+            _: Option<Cursor>,
+            _: &nexus::EventFilter,
+            _: &Observer,
+            _: usize,
+        ) -> Result<nexus::provider::EventPage> {
+            Ok(nexus::provider::EventPage {
+                events: Vec::new(),
+                next_cursor: after,
+                frontier: self.get_frontier("world")?,
+            })
+        }
+        fn submit(&mut self, intent: &Intent) -> Result<Receipt> {
+            self.submits.push(intent.operation_id.clone());
+            if self.dup_conflict_ops.contains(&intent.operation_id) {
+                return Err(NexusError::new(
+                    ErrorCode::DuplicateConflict,
+                    "different payload for existing operation_id",
+                ));
+            }
+            if self.drop_submit_ops.contains(&intent.operation_id) {
+                return Err(NexusError::new(
+                    ErrorCode::ProviderUnavailable,
+                    "dropped before world received it",
+                ));
+            }
+            let r = Receipt::new(&intent.operation_id, Status::Queued);
+            self.receipts.insert(intent.operation_id.clone(), r.clone());
+            self.queued.push((intent.clone(), self.tick + 2));
+            Ok(r)
+        }
+        fn status(&self, operation_id: &str) -> Result<Receipt> {
+            self.status_calls.borrow_mut().push(operation_id.into());
+            if self.fail_status_ops.borrow().contains(operation_id) {
+                return Err(NexusError::new(
+                    ErrorCode::ProviderUnavailable,
+                    "status temporarily unavailable",
+                ));
+            }
+            self.receipts.get(operation_id).cloned().ok_or_else(|| {
+                NexusError::new(ErrorCode::UnknownReference, format!("unknown {operation_id}"))
+            })
+        }
+    }
+    impl Advance for ReconcileFaultWorld {
+        fn advance_to(&mut self, target: Tick, _budget: usize) -> Result<Frontier> {
+            self.tick = target;
+            self.rev += 1;
+            let mut still = Vec::new();
+            for (intent, due) in std::mem::take(&mut self.queued) {
+                if self.tick >= due {
+                    self.receipts.insert(
+                        intent.operation_id.clone(),
+                        Receipt::new(&intent.operation_id, Status::Completed),
+                    );
+                } else {
+                    still.push((intent, due));
+                }
+            }
+            self.queued = still;
+            self.get_frontier("world")
+        }
+    }
+
+    struct FaultyResultNar {
+        open: Vec<Value>,
+        fail_result_once: bool,
+        results: Vec<(String, Value)>,
+    }
+    impl NarrativeRunner for FaultyResultNar {
+        fn run_epoch(&mut self, _: &dyn Provider, _: &Observer, _: usize) -> Result<Value> {
+            Ok(Value::Null)
+        }
+        fn pending_requests(&self) -> Vec<Value> {
+            self.open.clone()
+        }
+        fn submit_narrative_input(
+            &mut self,
+            op_id: &str,
+            input_type: &str,
+            payload: Value,
+        ) -> Result<Receipt> {
+            if input_type == nexus::contract::INPUT_RECORD_TASK_RESULT {
+                if self.fail_result_once {
+                    self.fail_result_once = false;
+                    return Err(NexusError::new(
+                        ErrorCode::ProviderUnavailable,
+                        "injected B4 narrative input failure",
+                    ));
+                }
+                if let Some(rid) = payload.get("request_id").and_then(Value::as_str) {
+                    self.open
+                        .retain(|r| r.get("request_id").and_then(Value::as_str) != Some(rid));
+                }
+                self.results.push((op_id.into(), payload));
+            }
+            Ok(Receipt::new(op_id, Status::Completed))
+        }
+    }
+
+    let slots = Slots {
+        clock: "host:clock".into(),
+        world: Some("ext:world".into()),
+        narrative: Some("narrative:1".into()),
+        ..Slots::default()
+    };
+    let obs = Observer::unrestricted("coord");
+
+    // Part 1: B4 UnknownReference && reconciling fault preserves BOTH requests and in_flight.
+    let mut world = ReconcileFaultWorld::new();
+    world
+        .drop_submit_ops
+        .insert("sess:recb4:request:req:lost".into());
+    world
+        .fail_status_ops
+        .borrow_mut()
+        .insert("sess:recb4:request:req:lost".into());
+    let mut comp = Composition::new("sess:recb4", &slots, &[&world]).unwrap();
+    let req = |id: &str, corr: &str| {
+        Value::map([
+            ("request_id", id.into()),
+            ("target_adapter", "world".into()),
+            ("action_type", "example:act".into()),
+            ("correlation_id", corr.into()),
+            ("parameters", Value::Map(BTreeMap::new())),
+        ])
+    };
+    let mut nar = FaultyResultNar {
+        open: vec![req("req:lost", "corr:lost"), req("req:keep", "corr:keep")],
+        fail_result_once: false,
+        results: Vec::new(),
+    };
+    // Tick 1: req:lost enters reconciling=true; req:keep is queued (completes at tick 3).
+    comp.step_tick(&mut world, None, Some(&mut nar), &obs, 1, 100)
+        .unwrap();
+    assert_eq!(
+        comp.checkpoint()
+            .get("payload")
+            .and_then(|p| p.get("outstanding_requests"))
+            .and_then(Value::as_list)
+            .unwrap()
+            .len(),
+        2
+    );
+
+    // Tick 2: world status is now available -> returns UnknownReference for req:lost; B4 narrative input fails ONCE!
+    world.fail_status_ops.borrow_mut().clear();
+    nar.fail_result_once = true;
+    let err = comp
+        .step_tick(&mut world, None, Some(&mut nar), &obs, 2, 100)
+        .expect_err("B4 submit_narrative_input fault must fail tick 2");
+    assert_eq!(err.code, ErrorCode::ProviderUnavailable);
+    let out_after_fault: Vec<String> = comp
+        .checkpoint()
+        .get("payload")
+        .and_then(|p| p.get("outstanding_requests"))
+        .and_then(Value::as_list)
+        .unwrap()
+        .iter()
+        .filter_map(|o| o.get("request_id").and_then(Value::as_str).map(str::to_string))
+        .collect();
+    assert_eq!(
+        out_after_fault,
+        vec!["req:lost".to_string(), "req:keep".to_string()],
+        "B4 reconciling fault must preserve BOTH req:lost and req:keep in outstanding_requests"
+    );
+    let in_flight_len = |c: &Composition| {
+        c.coordinator
+            .to_value()
+            .get("in_flight")
+            .and_then(Value::as_list)
+            .map_or(0, |l| l.len())
+    };
+    assert_eq!(
+        in_flight_len(&comp),
+        2,
+        "in_flight must NOT be cleared before submit_narrative_input succeeds"
+    );
+
+    // Tick 3: retry succeeds; req:lost fails cleanly with correlation_id + REQUEST_ANSWERED, req:keep completes ONCE.
+    comp.step_tick(&mut world, None, Some(&mut nar), &obs, 3, 100)
+        .unwrap();
+    assert_eq!(
+        world
+            .submits
+            .iter()
+            .filter(|op| *op == "sess:recb4:request:req:keep")
+            .count(),
+        1,
+        "req:keep must never be re-submitted (zero duplicate commits)"
+    );
+    assert_eq!(
+        world
+            .submits
+            .iter()
+            .filter(|op| *op == "sess:recb4:request:req:lost")
+            .count(),
+        1,
+        "req:lost must never be re-submitted"
+    );
+    assert_eq!(nar.results.len(), 2, "{:?}", nar.results);
+    let lost_res = nar
+        .results
+        .iter()
+        .find(|(_, p)| p.get("request_id").and_then(Value::as_str) == Some("req:lost"))
+        .expect("req:lost result delivered");
+    assert_eq!(
+        lost_res.1.get("correlation_id").and_then(Value::as_str),
+        Some("corr:lost"),
+        "B4 reconciling UnknownReference failure must preserve correlation_id"
+    );
+    let coord_events = comp
+        .read_events(
+            nexus::journal::COORDINATOR,
+            0,
+            None,
+            &nexus::EventFilter::any(),
+            &obs,
+            1000,
+        )
+        .unwrap()
+        .events;
+    assert!(
+        coord_events.iter().any(|e| {
+            e.event_type == ev::REQUEST_ANSWERED
+                && e.payload.get("request_id").and_then(Value::as_str) == Some("req:lost")
+                && e.correlation_id.as_deref() == Some("corr:lost")
+        }),
+        "B4 reconciling failure must emit REQUEST_ANSWERED (not REQUEST_ROUTED): {coord_events:?}"
+    );
+    assert_eq!(in_flight_len(&comp), 0);
+
+    // Part 2: B6 DuplicateConflict refusal on a pre-existing operation id must NOT call world.status or treat it as accepted.
+    let mut world2 = ReconcileFaultWorld::new();
+    let existing_op = "sess:dupconf:request:req:conflict";
+    world2.receipts.insert(
+        existing_op.into(),
+        Receipt::new(existing_op, Status::Completed),
+    );
+    world2.dup_conflict_ops.insert(existing_op.into());
+    let mut comp2 = Composition::new("sess:dupconf", &slots, &[&world2]).unwrap();
+    let mut nar2 = FaultyResultNar {
+        open: vec![req("req:conflict", "corr:conflict")],
+        fail_result_once: false,
+        results: Vec::new(),
+    };
+    let rep = comp2
+        .step_tick(&mut world2, None, Some(&mut nar2), &obs, 1, 100)
+        .unwrap();
+    assert!(
+        world2.status_calls.borrow().is_empty(),
+        "definite refusal DuplicateConflict must NOT consult world.status: {:?}",
+        world2.status_calls.borrow()
+    );
+    assert_eq!(
+        comp2
+            .checkpoint()
+            .get("payload")
+            .and_then(|p| p.get("outstanding_requests"))
+            .and_then(Value::as_list)
+            .unwrap()
+            .len(),
+        0,
+        "DuplicateConflict must NOT be added to outstanding_requests"
+    );
+    assert_eq!(in_flight_len(&comp2), 0);
+    let routed = rep
+        .routed_requests
+        .iter()
+        .find(|r| r.get("request_id").and_then(Value::as_str) == Some("req:conflict"))
+        .expect("routed entry present");
+    assert_eq!(
+        (
+            routed.get("outcome").and_then(Value::as_str),
+            routed.get("status").and_then(Value::as_str)
+        ),
+        (Some("DUPLICATE_CONFLICT"), Some("failed"))
+    );
+    assert_eq!(nar2.results.len(), 1);
+    assert_eq!(
+        (
+            nar2.results[0].1.get("status").and_then(Value::as_str),
+            nar2.results[0]
+                .1
+                .get("result")
+                .and_then(|r| r.get("code"))
+                .and_then(Value::as_str),
+            nar2.results[0]
+                .1
+                .get("correlation_id")
+                .and_then(Value::as_str),
+        ),
+        (Some("failed"), Some("DUPLICATE_CONFLICT"), Some("corr:conflict"))
+    );
+}
+
+#[test]
+fn nx_r01_t3_failed_refused_and_reconciled_narrative_results_preserve_correlation_and_b3_rejects_malformed_intent_tracing(
+) {
+    // NX-R01.T3:
+    // 1. Every failed/refused INPUT_RECORD_TASK_RESULT path (`fail_request` for unregistered schema, lossy deadline,
+    //    `decision_unauthorised`, `execution_unauthorised`; B6 `InterventionDecision::Refuse`; B6 permanent
+    //    `world.submit` error) threads `correlation_id` and non-coordinator `cause_event_ids` into the task result.
+    // 2. B3 validates B2 agency intent `correlation_id` and `causation_refs` fail-closed (`InvalidSchema`), aborting
+    //    provisional agency decisions without mutating the world or deferred_intents.
+    struct RefusingAgency {
+        accept_ids: BTreeSet<String>,
+        malformed_intent: Option<Intent>,
+        aborted: Vec<String>,
+    }
+    impl DecisionCollector for RefusingAgency {
+        fn collect_decisions(
+            &mut self,
+            _: &str,
+            _: Tick,
+            _: &dyn Provider,
+            _: &Observer,
+            _: usize,
+        ) -> Result<Vec<Intent>> {
+            Ok(self.malformed_intent.clone().into_iter().collect())
+        }
+        fn commit_decisions(&mut self, _: &str) -> Result<()> {
+            Ok(())
+        }
+        fn abort_decisions(&mut self, tx_id: &str) -> Result<()> {
+            self.aborted.push(tx_id.into());
+            Ok(())
+        }
+        fn observe_events(&mut self, _: &[Event]) -> Result<()> {
+            Ok(())
+        }
+        fn apply_outcome(&mut self, _: &Receipt) -> Result<()> {
+            Ok(())
+        }
+        fn narrative_request(&mut self, req: &NarrativeRequest) -> Result<InterventionDecision> {
+            if self.accept_ids.contains(&req.request_id) {
+                Ok(InterventionDecision::Accept)
+            } else {
+                Ok(InterventionDecision::Refuse {
+                    reason: "ACTOR_DECLINED".into(),
+                })
+            }
+        }
+    }
+    struct ResultCaptureNar {
+        open: Vec<Value>,
+        results: Vec<Value>,
+    }
+    impl NarrativeRunner for ResultCaptureNar {
+        fn run_epoch(&mut self, _: &dyn Provider, _: &Observer, _: usize) -> Result<Value> {
+            Ok(Value::Null)
+        }
+        fn pending_requests(&self) -> Vec<Value> {
+            self.open.clone()
+        }
+        fn submit_narrative_input(
+            &mut self,
+            op_id: &str,
+            input_type: &str,
+            payload: Value,
+        ) -> Result<Receipt> {
+            if input_type == nexus::contract::INPUT_RECORD_TASK_RESULT {
+                self.results.push(payload);
+            }
+            Ok(Receipt::new(op_id, Status::Completed))
+        }
+    }
+
+    let obs = Observer::unrestricted("coord");
+    let slots = full_slots();
+    let mut world = ExternalWorld::new("ext:world");
+    world.schemas = vec![
+        "example:allowed".into(),
+        "example:exec_fenced".into(),
+        "example:perm_fail".into(),
+    ];
+    let mut comp = Composition::new("sess:trfail", &slots, &[&world]).unwrap();
+    // Verify lossy deadline_tick (`fail_request`) with a tick_unit=2 world preserves correlation_id and cause_event_ids.
+    {
+        struct UnitTwoWorld(ExternalWorld);
+        impl Provider for UnitTwoWorld {
+            fn describe(&self) -> ServiceDescriptor {
+                let mut d = self.0.describe();
+                d.tick_unit = Some(2);
+                d
+            }
+            fn get_frontier(&self, s: &str) -> Result<Frontier> { self.0.get_frontier(s) }
+            fn query_at(&self, f: Option<&Frontier>, q: &Value, o: &Observer) -> Result<ProjectionPage> { self.0.query_at(f, q, o) }
+            fn read_events(&self, s: &str, a: Cursor, t: Option<Cursor>, f: &nexus::EventFilter, o: &Observer, l: usize) -> Result<nexus::provider::EventPage> { self.0.read_events(s, a, t, f, o, l) }
+            fn submit(&mut self, i: &Intent) -> Result<Receipt> { self.0.submit(i) }
+            fn status(&self, op: &str) -> Result<Receipt> { self.0.status(op) }
+        }
+        impl Advance for UnitTwoWorld {
+            fn advance_to(&mut self, t: Tick, b: usize) -> Result<Frontier> { self.0.advance_to(t, b) }
+        }
+        let mut w2 = UnitTwoWorld(ExternalWorld::new("ext:world"));
+        let mut c2 = Composition::new("sess:trdl", &slots, &[&w2]).unwrap();
+        let mut nar2 = ResultCaptureNar {
+            open: vec![Value::map([
+                ("request_id", "req:lossy".into()),
+                ("target_adapter", "world".into()),
+                ("action_type", "example:act".into()),
+                ("deadline_tick", 5.into()),
+                ("correlation_id", "corr:lossy".into()),
+                ("causation_refs", Value::List(vec!["ext:world:world:9".into()])),
+                ("parameters", Value::Map(BTreeMap::new())),
+            ])],
+            results: Vec::new(),
+        };
+        c2.step_tick(&mut w2, None, Some(&mut nar2), &obs, 2, 100).unwrap();
+        assert_eq!(nar2.results.len(), 1);
+        assert_eq!(nar2.results[0].get("correlation_id").and_then(Value::as_str), Some("corr:lossy"));
+        assert_eq!(nar2.results[0].get("cause_event_ids"), Some(&Value::List(vec!["ext:world:world:9".into()])));
+    }
+    // Register a foreign decision controller on actor:foreign (decision_unauthorised via fail_request),
+    // and assign execution of example:exec_fenced on actor:1 to graph:other (execution_unauthorised via fail_request).
+    comp.register_decision_controller("actor:foreign", "foreign:decider")
+        .unwrap();
+    comp.register_decision_controller("actor:1", "agency:1")
+        .unwrap();
+    comp.assign_execution_authority("example:exec_fenced", Some("actor:1"), "graph:other")
+        .unwrap();
+
+    // Inject permanent PreconditionFailed on example:perm_fail by failing submit #1 (only example:perm_fail reaches submit).
+    world.fail_submit_at = Some(1);
+
+    let mk = |id: &str, action: &str, actor: Option<&str>, corr: &str, cause: &str| {
+        let mut m = BTreeMap::from([
+            ("request_id".to_string(), Value::from(id)),
+            ("target_adapter".into(), "world".into()),
+            ("action_type".into(), action.into()),
+            ("graph_id".into(), "graph:story".into()),
+            ("correlation_id".into(), corr.into()),
+            ("causation_refs".into(), Value::List(vec![cause.into()])),
+            ("parameters".into(), Value::Map(BTreeMap::new())),
+        ]);
+        if let Some(a) = actor {
+            m.insert("actor_id".into(), a.into());
+        }
+        Value::Map(m)
+    };
+    let mut nar = ResultCaptureNar {
+        open: vec![
+            mk("req:unreg", "example:unknown_schema", None, "corr:unreg", "ext:world:world:1"),
+            mk("req:dec_unauth", "example:allowed", Some("actor:foreign"), "corr:dec_unauth", "ext:world:world:2"),
+            mk("req:refused", "example:allowed", Some("actor:1"), "corr:refused", "ext:world:world:3"),
+            mk("req:exec_unauth", "example:exec_fenced", Some("actor:1"), "corr:exec_unauth", "ext:world:world:4"),
+            mk("req:perm_err", "example:perm_fail", None, "corr:perm_err", "ext:world:world:5"),
+        ],
+        results: Vec::new(),
+    };
+    let mut ag = RefusingAgency {
+        accept_ids: BTreeSet::from(["req:exec_unauth".to_string()]),
+        malformed_intent: None,
+        aborted: Vec::new(),
+    };
+
+    comp.step_tick(&mut world, Some(&mut ag), Some(&mut nar), &obs, 1, 100)
+        .unwrap();
+    for (rid, corr, cause) in [
+        ("req:unreg", "corr:unreg", "ext:world:world:1"),
+        ("req:dec_unauth", "corr:dec_unauth", "ext:world:world:2"),
+        ("req:refused", "corr:refused", "ext:world:world:3"),
+        ("req:exec_unauth", "corr:exec_unauth", "ext:world:world:4"),
+        ("req:perm_err", "corr:perm_err", "ext:world:world:5"),
+    ] {
+        let res = nar
+            .results
+            .iter()
+            .find(|p| p.get("request_id").and_then(Value::as_str) == Some(rid))
+            .unwrap_or_else(|| panic!("missing task result for {rid}: {:?}", nar.results));
+        assert_eq!(res.get("status").and_then(Value::as_str), Some("failed"), "{rid}: {res:?}");
+        assert_eq!(
+            res.get("correlation_id").and_then(Value::as_str),
+            Some(corr),
+            "{rid}: failed/refused task result must preserve correlation_id: {res:?}"
+        );
+        assert_eq!(
+            res.get("cause_event_ids"),
+            Some(&Value::List(vec![cause.into()])),
+            "{rid}: failed/refused task result must preserve request cause_event_ids without coordinator ids: {res:?}"
+        );
+    }
+
+    // Part 2: B3 rejects malformed correlation_id / causation_refs on B2 agency intents fail-closed with InvalidSchema.
+    let bad_params = [
+        ("non-string correlation_id", Value::map([("correlation_id", 99.into())])),
+        ("empty correlation_id", Value::map([("correlation_id", "".into())])),
+        ("non-list causation_refs", Value::map([("causation_refs", "not-a-list".into())])),
+        ("empty element in causation_refs", Value::map([("causation_refs", Value::List(vec!["".into()]))])),
+        ("non-string element in causation_refs", Value::map([("causation_refs", Value::List(vec![42.into()]))])),
+    ];
+    for (idx, (label, params)) in bad_params.into_iter().enumerate() {
+        let mut w = ExternalWorld::new("ext:world");
+        let mut c = Composition::new(&format!("sess:badtr:{idx}"), &slots, &[&w]).unwrap();
+        let mut bad_ag = RefusingAgency {
+            accept_ids: BTreeSet::new(),
+            malformed_intent: Some(Intent {
+                operation_id: format!("op:bad:{idx}"),
+                issuer_id: "agency:1".into(),
+                actor_ref: None,
+                action_type: "example:act".into(),
+                schema_version: 1,
+                effective_tick: Some(1),
+                expected_revisions: BTreeMap::new(),
+                execution_epoch: None,
+                parameters: params,
+            }),
+            aborted: Vec::new(),
+        };
+        let err = c
+            .step_tick(&mut w, Some(&mut bad_ag), None, &obs, 1, 100)
+            .expect_err(&format!("{label}: must fail closed with InvalidSchema"));
+        assert_eq!(err.code, ErrorCode::InvalidSchema, "{label}: {err:?}");
+        assert!(w.submitted.is_empty(), "{label}: world must receive zero submits");
+        assert_eq!(w.tick, 0, "{label}: world must not advance");
+        assert_eq!(bad_ag.aborted.len(), 1, "{label}: provisional agency decisions must be aborted");
+    }
 }

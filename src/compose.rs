@@ -860,15 +860,6 @@ impl Composition {
         }
     }
 
-    /// Records a final receipt delivered to the agency. Its causes are the events the owner's receipt names.
-    fn journal_receipt(&mut self, tick: Tick, r: &Receipt, intent: Option<&Intent>) {
-        let trace = intent.map(|i| IntentTrace {
-            correlation: i.correlation_id().ok().flatten().map(str::to_string),
-            causes: i.causation_refs().unwrap_or_default(),
-        });
-        self.journal_receipt_traced(tick, r, trace.as_ref());
-    }
-
     /// Records a final receipt delivered to the agency, correlated with the operation or the correlation its intent
     /// carried, and caused by the world's committed events and by whatever caused the intent (NX-R01.T3).
     fn journal_receipt_traced(&mut self, tick: Tick, r: &Receipt, trace: Option<&IntentTrace>) {
@@ -2820,8 +2811,10 @@ impl Composition {
         request_id: &str,
         operation_id: &str,
         e: &NexusError,
+        correlation_id: Option<&str>,
+        cause_event_ids: &[String],
     ) -> Result<Value> {
-        let payload = Value::map([
+        let mut payload = Value::map([
             ("request_id", request_id.into()),
             ("status", "failed".into()),
             (
@@ -2832,6 +2825,17 @@ impl Composition {
                 ]),
             ),
         ]);
+        if let Value::Map(m) = &mut payload {
+            if let Some(c) = correlation_id.filter(|s| !s.is_empty()) {
+                m.insert("correlation_id".into(), c.into());
+            }
+            if !cause_event_ids.is_empty() {
+                m.insert(
+                    "cause_event_ids".into(),
+                    Value::List(cause_event_ids.iter().map(|s| s.as_str().into()).collect()),
+                );
+            }
+        }
         if let Some(nar) = narrative {
             let input_op_id = format!("{operation_id}:result");
             nar.submit_narrative_input(&input_op_id, INPUT_RECORD_TASK_RESULT, payload.clone())?;
@@ -4736,9 +4740,23 @@ impl Composition {
         let mut staged_traces: BTreeMap<String, IntentTrace> = BTreeMap::new();
         let mut collected: Vec<Intent> = Vec::with_capacity(queued_raw.len());
         for raw in &queued_raw {
+            let correlation = match raw.correlation_id() {
+                Ok(c) => c.map(str::to_string),
+                Err(e) => {
+                    self.abort_tx(&tx_id, agency.as_deref_mut().filter(|_| agency_active));
+                    return Err(e);
+                }
+            };
+            let causes = match raw.causation_refs() {
+                Ok(c) => c,
+                Err(e) => {
+                    self.abort_tx(&tx_id, agency.as_deref_mut().filter(|_| agency_active));
+                    return Err(e);
+                }
+            };
             let trace = IntentTrace {
-                correlation: raw.correlation_id().ok().flatten().map(str::to_string),
-                causes: raw.causation_refs().unwrap_or_default(),
+                correlation,
+                causes,
             };
             if trace.correlation.is_some() || !trace.causes.is_empty() {
                 staged_traces.insert(raw.operation_id.clone(), trace);
@@ -5271,37 +5289,69 @@ impl Composition {
                         }
                     }),
                     // A request whose submit's outcome was unknown, and which the world now says it never took: the
-                    // request is over, and the narrative is told so (NEXUS §9; I-13).
+                    // request is over, and the narrative is told so (NEXUS §9; I-13; INT-03.T2; INT-03.T3; NX-R01.T3).
                     Err(e) if e.code == ErrorCode::UnknownReference && reconciling => {
-                        self.coordinator.complete_in_flight(&operation_id);
-                        let payload = Value::map([
+                        let mut payload = Value::map([
                             ("request_id", request_id.as_str().into()),
                             ("status", "failed".into()),
                             ("result", Value::map([("code", ErrorCode::ProviderUnavailable.as_str().into()), ("message", "the world did not take the request: its submit failed and the world has no record of it".into())])),
                         ]);
-                        nar.submit_narrative_input(
-                            &format!("{operation_id}:result"),
+                        if let (Some(c), Value::Map(m)) = (&correlation_id, &mut payload) {
+                            m.insert("correlation_id".into(), c.as_str().into());
+                        }
+                        let input_op_id = format!("{operation_id}:result");
+                        match nar.submit_narrative_input(
+                            &input_op_id,
                             INPUT_RECORD_TASK_RESULT,
                             payload.clone(),
-                        )?;
-                        narrative_inputs.push(RecordedNarrativeInput {
-                            operation_id: format!("{operation_id}:result"),
-                            input_type: INPUT_RECORD_TASK_RESULT.into(),
-                            payload,
-                        });
-                        let entry = Value::map([
-                            ("request_id", request_id.as_str().into()),
-                            ("operation_id", operation_id.as_str().into()),
-                            ("outcome", ErrorCode::ProviderUnavailable.as_str().into()),
-                            ("status", "failed".into()),
-                        ]);
-                        self.route(
-                            target_tick,
-                            &mut delivered,
-                            entry,
-                            correlation_id.as_deref(),
-                            &causation_refs,
-                        );
+                        ) {
+                            Ok(_) => {
+                                narrative_inputs.push(RecordedNarrativeInput {
+                                    operation_id: input_op_id,
+                                    input_type: INPUT_RECORD_TASK_RESULT.into(),
+                                    payload,
+                                });
+                                self.coordinator.complete_in_flight(&operation_id);
+                                self.intent_traces.remove(&operation_id);
+                                let answered = Value::map([
+                                    ("request_id", request_id.as_str().into()),
+                                    ("operation_id", operation_id.as_str().into()),
+                                    ("outcome", ErrorCode::ProviderUnavailable.as_str().into()),
+                                    ("status", "failed".into()),
+                                ]);
+                                let mut journal_causes = Vec::new();
+                                if let Some(routed) = &routed_event_id {
+                                    journal_causes.push(routed.clone());
+                                }
+                                for c in &causation_refs {
+                                    if !journal_causes.contains(c) {
+                                        journal_causes.push(c.clone());
+                                    }
+                                }
+                                self.journal(
+                                    target_tick,
+                                    event::REQUEST_ANSWERED,
+                                    correlation_id.as_deref().unwrap_or(&operation_id),
+                                    journal_causes,
+                                    answered.clone(),
+                                );
+                                delivered.push(answered);
+                            }
+                            Err(err) => {
+                                still_open.push(OutstandingRequest {
+                                    request_id,
+                                    operation_id,
+                                    tick,
+                                    correlation_id,
+                                    causation_refs,
+                                    routed_event_id,
+                                    reconciling,
+                                });
+                                still_open.extend(outstanding);
+                                outcome = Err(err);
+                                break;
+                            }
+                        }
                     }
                     // The status of one operation cannot be had now: that request stays outstanding (and reconciling, if
                     // it was) and the others are still asked (INT-03.T3; NEXUS §20: continue independent scopes).
@@ -5431,8 +5481,13 @@ impl Composition {
                         .to_string();
                     let operation_id =
                         format!("{}:request:{}", self.coordinator.session_id, request_id);
+                    let request_correlation = entry
+                        .get("correlation_id")
+                        .and_then(Value::as_str)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_string);
                     if !request_id.is_empty() {
-                        let payload = Value::map([
+                        let mut payload = Value::map([
                             ("request_id", request_id.as_str().into()),
                             ("status", "failed".into()),
                             (
@@ -5443,6 +5498,9 @@ impl Composition {
                                 ]),
                             ),
                         ]);
+                        if let (Some(c), Value::Map(m)) = (&request_correlation, &mut payload) {
+                            m.insert("correlation_id".into(), c.as_str().into());
+                        }
                         if let Some(nar) = narrative.as_deref_mut() {
                             let input_op_id = format!("{operation_id}:result");
                             nar.submit_narrative_input(
@@ -5457,7 +5515,7 @@ impl Composition {
                             });
                         }
                     }
-                    let entry = Value::map([
+                    let routed_entry_val = Value::map([
                         ("request_id", request_id.as_str().into()),
                         ("operation_id", operation_id.as_str().into()),
                         ("index", (index as i64).into()),
@@ -5465,17 +5523,10 @@ impl Composition {
                         ("status", "failed".into()),
                         ("message", e.message.as_str().into()),
                     ]);
-                    let request_correlation = entry
-                        .get("request_id")
-                        .and_then(Value::as_str)
-                        .map(str::to_string);
-                    self.route(
-                        target_tick,
-                        &mut routed,
-                        entry,
-                        request_correlation.as_deref(),
-                        &[],
-                    );
+                    let corr = request_correlation
+                        .as_deref()
+                        .or_else(|| (!request_id.is_empty()).then_some(request_id.as_str()));
+                    self.route(target_tick, &mut routed, routed_entry_val, corr, &[]);
                     continue;
                 }
             };
@@ -5530,6 +5581,8 @@ impl Composition {
                     &request_id,
                     &operation_id,
                     &e,
+                    request_correlation.as_deref(),
+                    &r.causation_refs,
                 )?;
                 self.route(
                     target_tick,
@@ -5552,6 +5605,8 @@ impl Composition {
                     &request_id,
                     &operation_id,
                     &e,
+                    request_correlation.as_deref(),
+                    &r.causation_refs,
                 )?;
                 self.route(
                     target_tick,
@@ -5608,6 +5663,8 @@ impl Composition {
                         &request_id,
                         &operation_id,
                         &e,
+                        request_correlation.as_deref(),
+                        &r.causation_refs,
                     )?;
                     self.route(
                         target_tick,
@@ -5643,8 +5700,8 @@ impl Composition {
                     InterventionDecision::Accept => (None, None),
                     InterventionDecision::Defer => (Some("deferred".to_string()), None),
                     InterventionDecision::Refuse { reason } => {
-                        // The narrative is told its request failed, and why, as a task result (NEXUS §12.3).
-                        let payload = Value::map([
+                        // The narrative is told its request failed, and why, as a task result (NEXUS §12.3; NX-R01.T3).
+                        let mut payload = Value::map([
                             ("request_id", request_id.as_str().into()),
                             ("status", "failed".into()),
                             (
@@ -5661,6 +5718,19 @@ impl Composition {
                                 ]),
                             ),
                         ]);
+                        if let Value::Map(m) = &mut payload {
+                            if let Some(c) = request_correlation.as_deref().filter(|s| !s.is_empty()) {
+                                m.insert("correlation_id".into(), c.into());
+                            }
+                            if !r.causation_refs.is_empty() {
+                                m.insert(
+                                    "cause_event_ids".into(),
+                                    Value::List(
+                                        r.causation_refs.iter().map(|s| s.as_str().into()).collect(),
+                                    ),
+                                );
+                            }
+                        }
                         if let Some(nar) = narrative.as_deref_mut() {
                             let input_op_id = format!("{operation_id}:result");
                             nar.submit_narrative_input(
@@ -5709,6 +5779,8 @@ impl Composition {
                         &request_id,
                         &operation_id,
                         &e,
+                        request_correlation.as_deref(),
+                        &r.causation_refs,
                     )?;
                     self.route(
                         target_tick,
@@ -5854,8 +5926,14 @@ impl Composition {
                     // operation (a timeout, `PROVIDER_UNAVAILABLE`: NEXUS §9 "Before retrying an operation with an
                     // unknown result, query its status. If the receiver cannot establish status or deduplicate, retain the
                     // operation in reconciliation. Do not issue another irreversible operation."; I-13). A refusal that
-                    // names the operation as not taken (`Rejected`, `DuplicateConflict`, a validation error) is final.
-                    match Self::reconcile_unknown_outcome(world, &operation_id) {
+                    // names the operation as not taken (`Rejected`, `DuplicateConflict`, a validation error) is final
+                    // and MUST NOT consult `world.status` (INT-03.T3).
+                    let reconciled = if Self::is_unknown_outcome(&e) {
+                        Self::reconcile_unknown_outcome(world, &operation_id)
+                    } else {
+                        Ok(None)
+                    };
+                    match reconciled {
                         // The world took it: it is outstanding like any other, and its result returns at a B4.
                         Ok(Some(rec)) => {
                             let entry = routed_entry(rec.status.as_str());
@@ -5913,7 +5991,7 @@ impl Composition {
                         // outstanding for a status the world will never have.
                         _ => {
                             self.coordinator.complete_in_flight(&operation_id);
-                            let payload = Value::map([
+                            let mut payload = Value::map([
                                 ("request_id", request_id.as_str().into()),
                                 ("status", "failed".into()),
                                 (
@@ -5924,6 +6002,19 @@ impl Composition {
                                     ]),
                                 ),
                             ]);
+                            if let Value::Map(m) = &mut payload {
+                                if let Some(c) = request_correlation.as_deref().filter(|s| !s.is_empty()) {
+                                    m.insert("correlation_id".into(), c.into());
+                                }
+                                if !r.causation_refs.is_empty() {
+                                    m.insert(
+                                        "cause_event_ids".into(),
+                                        Value::List(
+                                            r.causation_refs.iter().map(|s| s.as_str().into()).collect(),
+                                        ),
+                                    );
+                                }
+                            }
                             if let Some(nar) = narrative.as_deref_mut() {
                                 let input_op_id = format!("{operation_id}:result");
                                 nar.submit_narrative_input(
