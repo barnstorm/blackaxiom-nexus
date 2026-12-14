@@ -18,15 +18,30 @@ pub mod record;
 pub mod value;
 pub mod vocabulary;
 
+pub use compose::{
+    Composition, PartSchedule, Presentation, Replay, ReplayedStep, ScheduledPart, TickReport,
+};
 pub use content::{bundle_hash, ContentManifest, ContentRegistry, BUNDLE_FORMAT};
-pub use coordinator::{Barrier, ComponentCheckpoint, CoordinatedCheckpoint, Coordinator, CoordinatorLimits, TxDecision};
+pub use contract::{
+    ActivityHandoff, Advance, Checkpoint, DecisionCollector, HandoffRequest, InterventionClass,
+    InterventionDecision, NarrativeRequest, NarrativeRequestStatus, NarrativeRunner, PendingRequest,
+    Reservation,
+    ReservationProvider, Transfer, TransferLeg,
+};
+pub use coordinator::{
+    Barrier, ComponentCheckpoint, CoordinatedCheckpoint, Coordinator, CoordinatorLimits, TxDecision,
+};
 pub use error::{ErrorCode, NexusError, Result};
 pub use id::{Cursor, Frontier, QualifiedId, RecordRef, Revision, Tick};
+pub use message::{
+    Envelope, Event, Intent, ProtocolVersion, Receipt, Status, INTENT_CAUSATION_KEY,
+    INTENT_CORRELATION_KEY, PROTOCOL,
+};
 pub use ownership::{Authority, Grant, OwnershipMap, Slots};
-pub use message::{Envelope, Event, Intent, ProtocolVersion, Receipt, Status, INTENT_CAUSATION_KEY, INTENT_CORRELATION_KEY, PROTOCOL};
-pub use provider::{cap, journal, ClockMode, EventFilter, Journal, Lease, LeaseManager, LocalBus, Observer, Profile, ProfileKind, Provider, Registry, ServiceDescriptor};
-pub use compose::{Composition, PartSchedule, Presentation, Replay, ReplayedStep, ScheduledPart, TickReport};
-pub use contract::{ActivityHandoff, Advance, Checkpoint, DecisionCollector, HandoffRequest, InterventionClass, InterventionDecision, NarrativeRequest, NarrativeRunner, PendingRequest, Reservation, ReservationProvider, Transfer, TransferLeg};
+pub use provider::{
+    cap, journal, ClockMode, EventFilter, Journal, Lease, LeaseManager, LocalBus, Observer,
+    Profile, ProfileKind, Provider, Registry, ServiceDescriptor,
+};
 pub use query::{
     topology, Balance, BalanceQuery, Fact, SharedQuery, TopologyConditions, TopologyLink,
     TopologyLocation, TopologyOpportunity, TopologyProximity, TopologyQuery, TopologyRoute,

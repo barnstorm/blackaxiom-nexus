@@ -4,12 +4,14 @@
 //! BlackAxiom engine or by external/host code implementing `Provider` and the optional contract traits.
 
 use crate::contract::{
-    lease_epoch, INPUT_RECORD_TASK_RESULT, REGISTER_DECISION_PROVIDER_ACTION,
+    lease_epoch, INPUT_RECORD_REQUEST_ACK, INPUT_RECORD_REQUEST_DISPATCHED,
+    INPUT_RECORD_TASK_RESULT, NARRATIVE_CANCEL_REASON, REGISTER_DECISION_PROVIDER_ACTION,
     REVOKE_DECISION_PROVIDER_ACTION, WITHDRAW_REASON,
 };
 use crate::contract::{
     request_target, ActivityHandoff, Advance, Checkpoint, DecisionCollector, HandoffRequest,
-    InterventionClass, InterventionDecision, NarrativeRequest, NarrativeRunner, PendingRequest,
+    InterventionClass, InterventionDecision, NarrativeRequest, NarrativeRequestStatus,
+    NarrativeRunner, PendingRequest,
 };
 use crate::coordinator::{
     event, Barrier, ComponentCheckpoint, Coordinator, CoordinatorLimits, TxDecision, ENGINE_TYPE,
@@ -138,6 +140,15 @@ pub(crate) struct OutstandingRequest {
     pub routed_event_id: Option<String>,
     /// An operation whose submit failed and whose outcome at the world is unknown (NEXUS §9; I-13).
     pub reconciling: bool,
+    /// Outbox lifecycle state (OMEN §16.2; OM-R02.T4): `Dispatched`, `Acknowledged`, or `CancelRequested`.
+    pub status: NarrativeRequestStatus,
+    /// Whether `INPUT_RECORD_REQUEST_DISPATCHED` has been delivered to the narrative.
+    pub dispatch_reported: bool,
+    /// Whether `Provider::cancel` has already been dispatched for a `CancelRequested` entry.
+    pub cancel_dispatched: bool,
+    /// Whether the narrative included a canonical `"status"` field on this request in `pending_requests()` (like
+    /// OMEN), enabling withdrawal-triggered cancellation propagation when OMEN filters out `CancelRequested`.
+    pub tracks_status: bool,
 }
 
 impl OutstandingRequest {
@@ -156,6 +167,10 @@ impl OutstandingRequest {
             causation_refs,
             routed_event_id: None,
             reconciling: false,
+            status: NarrativeRequestStatus::Dispatched,
+            dispatch_reported: false,
+            cancel_dispatched: false,
+            tracks_status: false,
         }
     }
 
@@ -167,6 +182,7 @@ impl OutstandingRequest {
                 self.operation_id.as_str().into(),
             ),
             ("tick".to_string(), self.tick.into()),
+            ("status".to_string(), self.status.as_str().into()),
         ]);
         if let Some(c) = &self.correlation_id {
             m.insert("correlation_id".into(), c.as_str().into());
@@ -188,10 +204,19 @@ impl OutstandingRequest {
         if self.reconciling {
             m.insert("reconciling".into(), true.into());
         }
+        if !self.dispatch_reported {
+            m.insert("dispatch_reported".into(), false.into());
+        }
+        if self.cancel_dispatched {
+            m.insert("cancel_dispatched".into(), true.into());
+        }
+        if self.tracks_status {
+            m.insert("tracks_status".into(), true.into());
+        }
         Value::Map(m)
     }
 
-    /// Reads an entry; a checkpoint written before the trace was kept (none of the four keys) restores with none.
+    /// Reads an entry; a checkpoint written before the trace or lifecycle fields were kept restores cleanly.
     fn from_value(v: &Value) -> Result<Self> {
         let bad = |what: &str| {
             NexusError::new(
@@ -203,6 +228,11 @@ impl OutstandingRequest {
             None | Some(Value::Null) => Ok(None),
             Some(Value::Str(s)) if !s.is_empty() => Ok(Some(s.clone())),
             Some(_) => Err(bad(&format!("{key} is text, or absent"))),
+        };
+        let optional_bool = |key: &str, default: bool| match v.get(key) {
+            None | Some(Value::Null) => Ok(default),
+            Some(Value::Bool(b)) => Ok(*b),
+            Some(_) => Err(bad(&format!("{key} is true or false, or absent"))),
         };
         let causation_refs = match v.get("causation_refs") {
             None | Some(Value::Null) => Vec::new(),
@@ -217,10 +247,12 @@ impl OutstandingRequest {
                 .collect::<Result<Vec<_>>>()?,
             Some(_) => return Err(bad("causation_refs is a list of text, or absent")),
         };
-        let reconciling = match v.get("reconciling") {
-            None | Some(Value::Null) => false,
-            Some(Value::Bool(b)) => *b,
-            Some(_) => return Err(bad("reconciling is true or false, or absent")),
+        let status = match v.get("status") {
+            None | Some(Value::Null) => NarrativeRequestStatus::Dispatched,
+            Some(Value::Str(s)) => NarrativeRequestStatus::parse(s)
+                .filter(|st| !st.is_terminal())
+                .ok_or_else(|| bad(&format!("has invalid non-terminal status {s:?}")))?,
+            Some(_) => return Err(bad("status is text, or absent")),
         };
         Ok(OutstandingRequest {
             request_id: req_str(v, "request_id")?,
@@ -229,7 +261,11 @@ impl OutstandingRequest {
             correlation_id: optional_text("correlation_id")?,
             causation_refs,
             routed_event_id: optional_text("routed_event_id")?,
-            reconciling,
+            reconciling: optional_bool("reconciling", false)?,
+            status,
+            dispatch_reported: optional_bool("dispatch_reported", true)?,
+            cancel_dispatched: optional_bool("cancel_dispatched", false)?,
+            tracks_status: optional_bool("tracks_status", false)?,
         })
     }
 }
@@ -519,6 +555,10 @@ pub struct Composition {
     /// Optional hard capacity bound on [`deferred_intents`](Self::deferred_intents) (NEXUS §20: backpressure
     /// before hard limits; INT-03.T5). Defaults to `coordinator.limits.max_queue_depth` when `None`.
     max_deferred_intents: Option<usize>,
+    /// Terminal narrative request dispositions (`Completed`, `Failed`, `Cancelled`, `Expired`; NEXUS §11, §14;
+    /// OMEN §16.2; OM-R02.T4). Persisted across checkpoint/restore so late results or replayed pending requests
+    /// after a cancellation or terminal outcome are refused without repeating effects.
+    terminal_requests: BTreeMap<String, NarrativeRequestStatus>,
 }
 
 /// The trace an operation carries while its outcome is owed (NX-R01.T3).
@@ -680,6 +720,7 @@ impl Composition {
             intent_traces: BTreeMap::new(),
             deferred_intents: VecDeque::new(),
             max_deferred_intents: None,
+            terminal_requests: BTreeMap::new(),
             profile: Profile::default(),
         })
     }
@@ -2011,6 +2052,721 @@ impl Composition {
         self.max_deferred_intents = Some(limit);
     }
 
+    /// The current lifecycle state of narrative request `request_id` in this composition's outbox (NEXUS §11, §14;
+    /// OMEN §16.2; OM-R02.T4): returns the live state (`Dispatched`, `Acknowledged`, `CancelRequested`) if
+    /// outstanding, or the terminal disposition (`Completed`, `Failed`, `Cancelled`, `Expired`) if finalized.
+    pub fn narrative_request_status(&self, request_id: &str) -> Option<NarrativeRequestStatus> {
+        if let Some(o) = self
+            .outstanding_requests
+            .iter()
+            .find(|o| o.request_id == request_id)
+        {
+            return Some(o.status);
+        }
+        self.terminal_requests.get(request_id).copied()
+    }
+
+    /// Sends a non-terminal lifecycle transition (`INPUT_RECORD_REQUEST_DISPATCHED` or `INPUT_RECORD_REQUEST_ACK`)
+    /// to the narrative. Treats `ErrorCode::Unsupported` as optional so non-OMEN `NarrativeRunner` implementations
+    /// that do not implement dispatch/ack inputs continue to operate unchanged (Rule 1).
+    fn notify_narrative_lifecycle(
+        nar: &mut dyn NarrativeRunner,
+        narrative_inputs: &mut Vec<RecordedNarrativeInput>,
+        request_id: &str,
+        operation_id: &str,
+        suffix: &str,
+        input_type: &str,
+        correlation_id: Option<&str>,
+    ) -> Result<()> {
+        let mut payload = Value::map([
+            ("request_id", request_id.into()),
+            ("operation_id", operation_id.into()),
+        ]);
+        if let (Some(c), Value::Map(m)) = (correlation_id.filter(|s| !s.is_empty()), &mut payload) {
+            m.insert("correlation_id".into(), c.into());
+        }
+        let input_op_id = format!("{operation_id}:{suffix}");
+        match nar.submit_narrative_input(&input_op_id, input_type, payload.clone()) {
+            Ok(_) => {
+                narrative_inputs.push(RecordedNarrativeInput {
+                    operation_id: input_op_id,
+                    input_type: input_type.into(),
+                    payload,
+                });
+                Ok(())
+            }
+            Err(e) if e.code == ErrorCode::Unsupported => Ok(()),
+            Err(e) => Err(e),
+        }
+    }
+
+    /// Explicitly cancels a narrative request at a barrier (NEXUS §8 `action.cancel`, §14; OMEN §16.2; OM-R02.T4).
+    ///
+    /// Transitions an outstanding request to [`NarrativeRequestStatus::CancelRequested`], dispatches
+    /// `Provider::cancel` to `world`, delivers `"cancelled"` to `narrative` once confirmed, and records terminal
+    /// [`NarrativeRequestStatus::Cancelled`] so any late result is refused without repeating effects. Refused with
+    /// `NotAuthorised` under `Observation`/`Analysis` profiles and `InvalidTransition` if a tick is in progress or
+    /// the request already reached a terminal disposition.
+    pub fn cancel_narrative_request<W: Provider + ?Sized>(
+        &mut self,
+        world: &mut W,
+        narrative: Option<&mut dyn NarrativeRunner>,
+        request_id: &str,
+        reason: &str,
+    ) -> Result<Value> {
+        if matches!(
+            self.profile.kind,
+            ProfileKind::Observation | ProfileKind::Analysis
+        ) || self.world_clock_mode == ClockMode::Observed
+        {
+            return Err(NexusError::new(
+                ErrorCode::NotAuthorised,
+                format!(
+                    "the {} profile forbids live request cancellation (NEXUS §3, I-19)",
+                    self.profile.kind.as_str()
+                ),
+            ));
+        }
+        if self.coordinator.tick_in_progress() {
+            return Err(NexusError::new(
+                ErrorCode::InvalidTransition,
+                "narrative request cancellation happens between ticks",
+            ));
+        }
+        if let Some(term) = self.terminal_requests.get(request_id) {
+            return Err(NexusError::new(
+                ErrorCode::InvalidTransition,
+                format!(
+                    "request {request_id} is already in terminal state {}",
+                    term.as_str()
+                ),
+            ));
+        }
+        let reason = if reason.is_empty() {
+            NARRATIVE_CANCEL_REASON
+        } else {
+            reason
+        };
+        let tick = self.coordinator.tick();
+        if let Some(pos) = self
+            .outstanding_requests
+            .iter()
+            .position(|o| o.request_id == request_id)
+        {
+            let op_id = self.outstanding_requests[pos].operation_id.clone();
+            let corr = self.outstanding_requests[pos].correlation_id.clone();
+            let routed_ev = self.outstanding_requests[pos].routed_event_id.clone();
+            self.outstanding_requests[pos].status = NarrativeRequestStatus::CancelRequested;
+            match world.cancel(&op_id, reason) {
+                Ok(r) if r.status == Status::Cancelled => {
+                    let mut payload = Value::map([
+                        ("request_id", request_id.into()),
+                        ("status", "cancelled".into()),
+                        (
+                            "result",
+                            Value::map([("code", Value::Null), ("message", r.message.as_str().into())]),
+                        ),
+                    ]);
+                    if let (Some(c), Value::Map(m)) = (&corr, &mut payload) {
+                        m.insert("correlation_id".into(), c.as_str().into());
+                    }
+                    if let Some(nar) = narrative {
+                        let input_op_id = format!("{op_id}:result");
+                        nar.submit_narrative_input(&input_op_id, INPUT_RECORD_TASK_RESULT, payload)?;
+                    }
+                    self.outstanding_requests.remove(pos);
+                    self.coordinator.complete_in_flight(&op_id);
+                    self.intent_traces.remove(&op_id);
+                    self.terminal_requests
+                        .insert(request_id.into(), NarrativeRequestStatus::Cancelled);
+                    let answered = Value::map([
+                        ("request_id", request_id.into()),
+                        ("operation_id", op_id.as_str().into()),
+                        ("status", "cancelled".into()),
+                    ]);
+                    let mut causes = r.event_refs;
+                    if let Some(ev) = routed_ev {
+                        if !causes.contains(&ev) {
+                            causes.insert(0, ev);
+                        }
+                    }
+                    self.journal(
+                        tick,
+                        event::REQUEST_ANSWERED,
+                        corr.as_deref().unwrap_or(&op_id),
+                        causes,
+                        answered.clone(),
+                    );
+                    Ok(answered)
+                }
+                Ok(r) => {
+                    self.outstanding_requests[pos].cancel_dispatched = true;
+                    Ok(Value::map([
+                        ("request_id", request_id.into()),
+                        ("operation_id", op_id.as_str().into()),
+                        ("status", NarrativeRequestStatus::CancelRequested.as_str().into()),
+                        ("world_status", r.status.as_str().into()),
+                    ]))
+                }
+                Err(e) if Self::is_unknown_outcome(&e) => Err(e),
+                Err(e) => {
+                    self.outstanding_requests[pos].cancel_dispatched = true;
+                    match world.status(&op_id) {
+                        Ok(r) if r.status.is_terminal() => {
+                            let late = r.status != Status::Cancelled;
+                            let mut payload = Value::map([
+                                ("request_id", request_id.into()),
+                                ("status", "cancelled".into()),
+                                ("late_result", late.into()),
+                                ("world_status", r.status.as_str().into()),
+                                (
+                                    "result",
+                                    Value::map([
+                                        (
+                                            "code",
+                                            if late {
+                                                ErrorCode::InvalidTransition.as_str().into()
+                                            } else {
+                                                Value::Null
+                                            },
+                                        ),
+                                        (
+                                            "message",
+                                            if late {
+                                                "late world result after cancellation refused without repeating effects"
+                                                    .into()
+                                            } else {
+                                                r.message.as_str().into()
+                                            },
+                                        ),
+                                    ]),
+                                ),
+                            ]);
+                            if let (Some(c), Value::Map(m)) = (&corr, &mut payload) {
+                                m.insert("correlation_id".into(), c.as_str().into());
+                            }
+                            if let Some(nar) = narrative {
+                                let input_op_id = format!("{op_id}:result");
+                                nar.submit_narrative_input(
+                                    &input_op_id,
+                                    INPUT_RECORD_TASK_RESULT,
+                                    payload,
+                                )?;
+                            }
+                            self.outstanding_requests.remove(pos);
+                            self.coordinator.complete_in_flight(&op_id);
+                            self.intent_traces.remove(&op_id);
+                            self.terminal_requests
+                                .insert(request_id.into(), NarrativeRequestStatus::Cancelled);
+                            let mut answered = Value::map([
+                                ("request_id", request_id.into()),
+                                ("operation_id", op_id.as_str().into()),
+                                ("status", "cancelled".into()),
+                            ]);
+                            if late {
+                                if let Value::Map(m) = &mut answered {
+                                    m.insert("late_result_refused".into(), true.into());
+                                }
+                            }
+                            self.journal(
+                                tick,
+                                event::REQUEST_ANSWERED,
+                                corr.as_deref().unwrap_or(&op_id),
+                                r.event_refs,
+                                answered.clone(),
+                            );
+                            Ok(answered)
+                        }
+                        Err(se) if se.code == ErrorCode::UnknownReference => {
+                            if let Some(nar) = narrative {
+                                let input_op_id = format!("{op_id}:result");
+                                nar.submit_narrative_input(
+                                    &input_op_id,
+                                    INPUT_RECORD_TASK_RESULT,
+                                    Value::map([
+                                        ("request_id", request_id.into()),
+                                        ("status", "cancelled".into()),
+                                        (
+                                            "result",
+                                            Value::map([
+                                                ("code", Value::Null),
+                                                ("message", "cancelled; unknown at world".into()),
+                                            ]),
+                                        ),
+                                    ]),
+                                )?;
+                            }
+                            self.outstanding_requests.remove(pos);
+                            self.coordinator.complete_in_flight(&op_id);
+                            self.intent_traces.remove(&op_id);
+                            self.terminal_requests
+                                .insert(request_id.into(), NarrativeRequestStatus::Cancelled);
+                            Ok(Value::map([
+                                ("request_id", request_id.into()),
+                                ("operation_id", op_id.as_str().into()),
+                                ("status", "cancelled".into()),
+                            ]))
+                        }
+                        _ => Ok(Value::map([
+                            ("request_id", request_id.into()),
+                            ("operation_id", op_id.as_str().into()),
+                            ("status", NarrativeRequestStatus::CancelRequested.as_str().into()),
+                            ("cancel_code", e.code.as_str().into()),
+                        ])),
+                    }
+                }
+            }
+        } else {
+            let op_id = format!("{}:request:{request_id}", self.coordinator.session_id);
+            if let Some(nar) = narrative {
+                let input_op_id = format!("{op_id}:result");
+                nar.submit_narrative_input(
+                    &input_op_id,
+                    INPUT_RECORD_TASK_RESULT,
+                    Value::map([
+                        ("request_id", request_id.into()),
+                        ("status", "cancelled".into()),
+                        (
+                            "result",
+                            Value::map([("code", Value::Null), ("message", reason.into())]),
+                        ),
+                    ]),
+                )?;
+            }
+            self.terminal_requests
+                .insert(request_id.into(), NarrativeRequestStatus::Cancelled);
+            Ok(Value::map([
+                ("request_id", request_id.into()),
+                ("operation_id", op_id.as_str().into()),
+                ("status", "cancelled".into()),
+            ]))
+        }
+    }
+
+    /// Records a terminal result for narrative request `request_id` directly through the outbox lifecycle guard
+    /// (NEXUS §14; OMEN §16.2; OM-R02.T4). Refuses with [`ErrorCode::InvalidTransition`] if `request_id` has
+    /// already reached a terminal disposition (including `Cancelled`) or if `status` is not terminal, without
+    /// invoking `narrative` or repeating effects.
+    pub fn record_narrative_result(
+        &mut self,
+        narrative: Option<&mut dyn NarrativeRunner>,
+        request_id: &str,
+        status: NarrativeRequestStatus,
+        result: Value,
+    ) -> Result<Value> {
+        if !status.is_terminal() {
+            return Err(NexusError::new(
+                ErrorCode::InvalidSchema,
+                format!("narrative result status {} is not terminal", status.as_str()),
+            ));
+        }
+        if let Some(existing) = self.terminal_requests.get(request_id) {
+            return Err(NexusError::new(
+                ErrorCode::InvalidTransition,
+                format!(
+                    "late result {} for request {request_id} refused: already in terminal state {}",
+                    status.as_str(),
+                    existing.as_str()
+                ),
+            ));
+        }
+        let pos = self
+            .outstanding_requests
+            .iter()
+            .position(|o| o.request_id == request_id);
+        let (op_id, corr, was_cancel_req) = match pos {
+            Some(i) => (
+                self.outstanding_requests[i].operation_id.clone(),
+                self.outstanding_requests[i].correlation_id.clone(),
+                self.outstanding_requests[i].status == NarrativeRequestStatus::CancelRequested,
+            ),
+            None => (
+                format!("{}:request:{request_id}", self.coordinator.session_id),
+                None,
+                false,
+            ),
+        };
+        if was_cancel_req && status != NarrativeRequestStatus::Cancelled {
+            return Err(NexusError::new(
+                ErrorCode::InvalidTransition,
+                format!(
+                    "late result {} for cancelled request {request_id} refused without repeating effects",
+                    status.as_str()
+                ),
+            ));
+        }
+        let mut payload = Value::map([
+            ("request_id", request_id.into()),
+            ("status", status.as_str().into()),
+            ("result", result),
+        ]);
+        if let (Some(c), Value::Map(m)) = (&corr, &mut payload) {
+            m.insert("correlation_id".into(), c.as_str().into());
+        }
+        if let Some(nar) = narrative {
+            let input_op_id = format!("{op_id}:result");
+            nar.submit_narrative_input(&input_op_id, INPUT_RECORD_TASK_RESULT, payload)?;
+        }
+        if let Some(i) = pos {
+            self.outstanding_requests.remove(i);
+        }
+        self.coordinator.complete_in_flight(&op_id);
+        self.intent_traces.remove(&op_id);
+        self.terminal_requests.insert(request_id.into(), status);
+        Ok(Value::map([
+            ("request_id", request_id.into()),
+            ("operation_id", op_id.as_str().into()),
+            ("status", status.as_str().into()),
+        ]))
+    }
+
+    /// Reconciles restored outbox entries (both `self.outstanding_requests` and `narrative.pending_requests()`
+    /// targeting `"world"`) against `world.status` / `world.cancel` before enabling live dispatch (NEXUS §18;
+    /// OMEN §27.3 step 6; OM-R02.T4).
+    ///
+    /// Already-committed world receipts are delivered directly to `narrative` without re-submitting; already-queued
+    /// world operations are adopted into `outstanding_requests` without duplicate submission; `CancelRequested`
+    /// entries dispatch `Provider::cancel` and refuse late completions; already-terminal requests refuse
+    /// re-dispatch.
+    pub fn reconcile_narrative_outbox<W: Provider + ?Sized>(
+        &mut self,
+        world: &mut W,
+        narrative: &mut dyn NarrativeRunner,
+    ) -> Result<Vec<Value>> {
+        if self.coordinator.tick_in_progress() {
+            return Err(NexusError::new(
+                ErrorCode::InvalidTransition,
+                "reconcile_narrative_outbox must run between ticks",
+            ));
+        }
+        let tick = self.coordinator.tick();
+        let observed = self.world_clock_mode == ClockMode::Observed
+            || matches!(
+                self.profile.kind,
+                ProfileKind::Observation | ProfileKind::Analysis
+            );
+        let mut reconciled = Vec::new();
+        let mut dummy_inputs = Vec::new();
+
+        // 1. Reconcile existing outstanding_requests.
+        let mut still_open = Vec::new();
+        let mut open = std::mem::take(&mut self.outstanding_requests).into_iter();
+        let mut first_err: Option<NexusError> = None;
+        while let Some(mut o) = open.next() {
+            if o.status == NarrativeRequestStatus::CancelRequested
+                && !o.cancel_dispatched
+                && !observed
+            {
+                match world.cancel(&o.operation_id, NARRATIVE_CANCEL_REASON) {
+                    Ok(r) if r.status == Status::Cancelled => {
+                        let input_op_id = format!("{}:result", o.operation_id);
+                        let mut payload = Value::map([
+                            ("request_id", o.request_id.as_str().into()),
+                            ("status", "cancelled".into()),
+                            (
+                                "result",
+                                Value::map([("code", Value::Null), ("message", r.message.as_str().into())]),
+                            ),
+                        ]);
+                        if let (Some(c), Value::Map(m)) = (&o.correlation_id, &mut payload) {
+                            m.insert("correlation_id".into(), c.as_str().into());
+                        }
+                        if let Err(err) =
+                            narrative.submit_narrative_input(&input_op_id, INPUT_RECORD_TASK_RESULT, payload)
+                        {
+                            o.cancel_dispatched = true;
+                            still_open.push(o);
+                            still_open.extend(open);
+                            first_err = Some(err);
+                            break;
+                        }
+                        self.coordinator.complete_in_flight(&o.operation_id);
+                        self.intent_traces.remove(&o.operation_id);
+                        self.terminal_requests
+                            .insert(o.request_id.clone(), NarrativeRequestStatus::Cancelled);
+                        let rec_val = Value::map([
+                            ("request_id", o.request_id.as_str().into()),
+                            ("operation_id", o.operation_id.as_str().into()),
+                            ("status", "cancelled".into()),
+                        ]);
+                        self.journal(
+                            tick,
+                            event::REQUEST_ANSWERED,
+                            o.correlation_id.as_deref().unwrap_or(&o.operation_id),
+                            r.event_refs,
+                            rec_val.clone(),
+                        );
+                        reconciled.push(rec_val);
+                        continue;
+                    }
+                    Err(e) if Self::is_unknown_outcome(&e) => {
+                        still_open.push(o);
+                        still_open.extend(open);
+                        first_err = Some(e);
+                        break;
+                    }
+                    _ => o.cancel_dispatched = true,
+                }
+            }
+            match world.status(&o.operation_id) {
+                Ok(r) if r.status.is_terminal() => {
+                    let late = o.status == NarrativeRequestStatus::CancelRequested
+                        && r.status != Status::Cancelled;
+                    let final_status = if late {
+                        NarrativeRequestStatus::Cancelled
+                    } else {
+                        NarrativeRequestStatus::from_receipt_status(r.status)
+                    };
+                    let input_op_id = format!("{}:result", o.operation_id);
+                    let mut payload = Value::map([
+                        ("request_id", o.request_id.as_str().into()),
+                        ("status", final_status.as_str().into()),
+                        (
+                            "result",
+                            Value::map([
+                                (
+                                    "code",
+                                    if late {
+                                        ErrorCode::InvalidTransition.as_str().into()
+                                    } else {
+                                        r.code.map(|c| c.as_str().into()).unwrap_or(Value::Null)
+                                    },
+                                ),
+                                (
+                                    "message",
+                                    if late {
+                                        "late world result after cancellation refused without repeating effects"
+                                            .into()
+                                    } else {
+                                        r.message.as_str().into()
+                                    },
+                                ),
+                            ]),
+                        ),
+                    ]);
+                    if let (Some(c), Value::Map(m)) = (&o.correlation_id, &mut payload) {
+                        m.insert("correlation_id".into(), c.as_str().into());
+                    }
+                    if let Err(err) =
+                        narrative.submit_narrative_input(&input_op_id, INPUT_RECORD_TASK_RESULT, payload)
+                    {
+                        still_open.push(o);
+                        still_open.extend(open);
+                        first_err = Some(err);
+                        break;
+                    }
+                    self.coordinator.complete_in_flight(&o.operation_id);
+                    self.intent_traces.remove(&o.operation_id);
+                    self.terminal_requests
+                        .insert(o.request_id.clone(), final_status);
+                    let rec_val = Value::map([
+                        ("request_id", o.request_id.as_str().into()),
+                        ("operation_id", o.operation_id.as_str().into()),
+                        ("status", final_status.as_str().into()),
+                    ]);
+                    self.journal(
+                        tick,
+                        event::REQUEST_ANSWERED,
+                        o.correlation_id.as_deref().unwrap_or(&o.operation_id),
+                        r.event_refs,
+                        rec_val.clone(),
+                    );
+                    reconciled.push(rec_val);
+                }
+                Ok(_) => {
+                    o.reconciling = false;
+                    if o.status == NarrativeRequestStatus::Dispatched {
+                        let _ = Self::notify_narrative_lifecycle(
+                            narrative,
+                            &mut dummy_inputs,
+                            &o.request_id,
+                            &o.operation_id,
+                            "ack",
+                            INPUT_RECORD_REQUEST_ACK,
+                            o.correlation_id.as_deref(),
+                        );
+                        o.status = NarrativeRequestStatus::Acknowledged;
+                    }
+                    still_open.push(o);
+                }
+                Err(e) if e.code == ErrorCode::UnknownReference => {
+                    still_open.push(o);
+                }
+                Err(e) => {
+                    still_open.push(o);
+                    still_open.extend(open);
+                    first_err = Some(e);
+                    break;
+                }
+            }
+        }
+        self.outstanding_requests = still_open;
+        if let Some(err) = first_err {
+            return Err(err);
+        }
+
+        // 2. Reconcile restored narrative outbox entries not present in `outstanding_requests` (OMEN §27.3 step 6).
+        for entry in narrative.pending_requests() {
+            if entry
+                .get("target_adapter")
+                .and_then(Value::as_str)
+                .is_some_and(|t| t != request_target::WORLD)
+            {
+                continue;
+            }
+            let Ok(r) = PendingRequest::from_value(&entry) else {
+                continue;
+            };
+            if self
+                .outstanding_requests
+                .iter()
+                .any(|o| o.request_id == r.request_id)
+            {
+                continue;
+            }
+            let op_id = format!("{}:request:{}", self.coordinator.session_id, r.request_id);
+            let entry_status = entry
+                .get("status")
+                .and_then(Value::as_str)
+                .and_then(NarrativeRequestStatus::parse);
+            if let Some(&term) = self.terminal_requests.get(&r.request_id) {
+                reconciled.push(Value::map([
+                    ("request_id", r.request_id.as_str().into()),
+                    ("operation_id", op_id.as_str().into()),
+                    ("status", term.as_str().into()),
+                    ("action", "refused_terminal".into()),
+                ]));
+                continue;
+            }
+            match world.status(&op_id) {
+                Ok(rec) if rec.status.is_terminal() => {
+                    let late = entry_status == Some(NarrativeRequestStatus::CancelRequested)
+                        && rec.status != Status::Cancelled;
+                    let final_status = if late {
+                        NarrativeRequestStatus::Cancelled
+                    } else {
+                        NarrativeRequestStatus::from_receipt_status(rec.status)
+                    };
+                    let mut payload = Value::map([
+                        ("request_id", r.request_id.as_str().into()),
+                        ("status", final_status.as_str().into()),
+                        (
+                            "result",
+                            Value::map([
+                                (
+                                    "code",
+                                    if late {
+                                        ErrorCode::InvalidTransition.as_str().into()
+                                    } else {
+                                        rec.code.map(|c| c.as_str().into()).unwrap_or(Value::Null)
+                                    },
+                                ),
+                                (
+                                    "message",
+                                    if late {
+                                        "late world result after cancellation refused without repeating effects"
+                                            .into()
+                                    } else {
+                                        rec.message.as_str().into()
+                                    },
+                                ),
+                            ]),
+                        ),
+                    ]);
+                    if let Value::Map(m) = &mut payload {
+                        if let Some(c) = &r.correlation_id {
+                            m.insert("correlation_id".into(), c.as_str().into());
+                        }
+                        if !rec.event_refs.is_empty() {
+                            m.insert(
+                                "cause_event_ids".into(),
+                                Value::List(rec.event_refs.iter().map(|s| s.as_str().into()).collect()),
+                            );
+                        }
+                    }
+                    let input_op_id = format!("{op_id}:result");
+                    narrative.submit_narrative_input(&input_op_id, INPUT_RECORD_TASK_RESULT, payload)?;
+                    self.coordinator.complete_in_flight(&op_id);
+                    self.terminal_requests
+                        .insert(r.request_id.clone(), final_status);
+                    let rec_val = Value::map([
+                        ("request_id", r.request_id.as_str().into()),
+                        ("operation_id", op_id.as_str().into()),
+                        ("status", final_status.as_str().into()),
+                    ]);
+                    self.journal(
+                        tick,
+                        event::REQUEST_ANSWERED,
+                        r.correlation_id.as_deref().unwrap_or(&op_id),
+                        rec.event_refs,
+                        rec_val.clone(),
+                    );
+                    reconciled.push(rec_val);
+                }
+                Ok(_) => {
+                    let _ = self.coordinator.track_in_flight(&op_id);
+                    let mut o = OutstandingRequest::new(
+                        &r.request_id,
+                        &op_id,
+                        tick,
+                        r.correlation_id.clone(),
+                        r.causation_refs.clone(),
+                    );
+                    o.status = if entry_status == Some(NarrativeRequestStatus::CancelRequested) {
+                        NarrativeRequestStatus::CancelRequested
+                    } else {
+                        NarrativeRequestStatus::Acknowledged
+                    };
+                    o.dispatch_reported = true;
+                    o.tracks_status = entry_status.is_some();
+                    self.outstanding_requests.push(o);
+                    reconciled.push(Value::map([
+                        ("request_id", r.request_id.as_str().into()),
+                        ("operation_id", op_id.as_str().into()),
+                        (
+                            "status",
+                            self.outstanding_requests
+                                .last()
+                                .unwrap()
+                                .status
+                                .as_str()
+                                .into(),
+                        ),
+                    ]));
+                }
+                Err(e) if e.code == ErrorCode::UnknownReference => {
+                    if entry_status == Some(NarrativeRequestStatus::CancelRequested) {
+                        let input_op_id = format!("{op_id}:result");
+                        narrative.submit_narrative_input(
+                            &input_op_id,
+                            INPUT_RECORD_TASK_RESULT,
+                            Value::map([
+                                ("request_id", r.request_id.as_str().into()),
+                                ("status", "cancelled".into()),
+                                (
+                                    "result",
+                                    Value::map([
+                                        ("code", Value::Null),
+                                        ("message", "cancelled; unknown at world".into()),
+                                    ]),
+                                ),
+                            ]),
+                        )?;
+                        self.terminal_requests
+                            .insert(r.request_id.clone(), NarrativeRequestStatus::Cancelled);
+                        reconciled.push(Value::map([
+                            ("request_id", r.request_id.as_str().into()),
+                            ("operation_id", op_id.as_str().into()),
+                            ("status", "cancelled".into()),
+                        ]));
+                    }
+                }
+                Err(e) => return Err(e),
+            }
+        }
+        Ok(reconciled)
+    }
+
     /// Where the composition starts reading the world's journal at B4. A composition joining a running world resumes
     /// after the world's frontier (NEXUS §6.3: the stream is resumed strictly after the snapshot's cursor), so its
     /// first tick delivers what that tick commits and not the world's whole past; a host that wants the past perceived
@@ -2336,6 +3092,15 @@ impl Composition {
                 "deferred_intents",
                 Value::List(self.deferred_intents.iter().map(Intent::to_value).collect()),
             ),
+            (
+                "terminal_requests",
+                Value::Map(
+                    self.terminal_requests
+                        .iter()
+                        .map(|(id, st)| (id.clone(), st.as_str().into()))
+                        .collect(),
+                ),
+            ),
             // The limits the queues are bounded by (NEXUS §20), so a restored composition holds and drains its queues
             // under the same bounds (INT-03.T5). A checkpoint written before they were kept has none: the host's.
             (
@@ -2572,6 +3337,38 @@ impl Composition {
                 ))
             }
         };
+        // Terminal narrative request dispositions (OM-R02.T4). Legacy checkpoints without this key restore empty.
+        let mut terminal_requests = BTreeMap::new();
+        match p.get("terminal_requests") {
+            None | Some(Value::Null) => {}
+            Some(Value::Map(m)) => {
+                for (rid, st_val) in m {
+                    if rid.is_empty() {
+                        return Err(NexusError::new(
+                            ErrorCode::InvalidSchema,
+                            "terminal_requests key must not be empty",
+                        ));
+                    }
+                    let st = st_val
+                        .as_str()
+                        .and_then(NarrativeRequestStatus::parse)
+                        .filter(|s| s.is_terminal())
+                        .ok_or_else(|| {
+                            NexusError::new(
+                                ErrorCode::InvalidSchema,
+                                format!("terminal_requests.{rid} must be a terminal request status"),
+                            )
+                        })?;
+                    terminal_requests.insert(rid.clone(), st);
+                }
+            }
+            Some(_) => {
+                return Err(NexusError::new(
+                    ErrorCode::InvalidSchema,
+                    "terminal_requests must be an object",
+                ))
+            }
+        }
         // The traces of the operations whose receipts are owed (NX-R01.T3). A checkpoint written before they were kept
         // has none: the receipts are then correlated by their operation id, as before.
         let mut intent_traces = BTreeMap::new();
@@ -2715,6 +3512,7 @@ impl Composition {
             self.coordinator.limits.max_queue_depth = n;
         }
         self.max_deferred_intents = limit_deferred;
+        self.terminal_requests = terminal_requests;
         self.prune_released_partitions();
         Ok(())
     }
@@ -5168,8 +5966,9 @@ impl Composition {
         }
 
         // B4 (continued): outcomes of narrative requests the world has finished go back to the narrative as task
-        // results (NEXUS §12.3: terminal outcomes only after the owner commits them). A suspended or non-due narrative
-        // is told nothing: what it is owed waits for its next run (I-23, NX-02).
+        // results (NEXUS §12.3: terminal outcomes only after the owner commits them; OM-R02.T4: full lifecycle
+        // states, cancellation propagation, and late-result refusal). A suspended or non-due narrative is told
+        // nothing: what it is owed waits for its next run (I-23, NX-02).
         let mut delivered: Vec<Value> = Vec::new();
         if let Some(nar) = narrative
             .as_deref_mut()
@@ -5178,44 +5977,152 @@ impl Composition {
             let mut still_open = Vec::new();
             let mut outstanding = std::mem::take(&mut self.outstanding_requests).into_iter();
             let mut outcome: Result<()> = Ok(());
-            while let Some(o) = outstanding.next() {
-                let OutstandingRequest {
-                    request_id,
-                    operation_id,
-                    tick,
-                    correlation_id,
-                    causation_refs,
-                    routed_event_id,
-                    reconciling,
-                } = o;
-                match world.status(&operation_id) {
+            while let Some(mut o) = outstanding.next() {
+                // If cancellation was requested and not yet sent to the world, dispatch Provider::cancel now.
+                if o.status == NarrativeRequestStatus::CancelRequested
+                    && !o.cancel_dispatched
+                    && !observed
+                {
+                    match world.cancel(&o.operation_id, NARRATIVE_CANCEL_REASON) {
+                        Ok(r) if r.status == Status::Cancelled => {
+                            let mut payload = Value::map([
+                                ("request_id", o.request_id.as_str().into()),
+                                ("status", "cancelled".into()),
+                                (
+                                    "result",
+                                    Value::map([
+                                        ("code", Value::Null),
+                                        ("message", r.message.as_str().into()),
+                                    ]),
+                                ),
+                            ]);
+                            if let (Some(c), Value::Map(m)) = (&o.correlation_id, &mut payload) {
+                                m.insert("correlation_id".into(), c.as_str().into());
+                            }
+                            if !r.event_refs.is_empty() {
+                                if let Value::Map(m) = &mut payload {
+                                    m.insert(
+                                        "cause_event_ids".into(),
+                                        Value::List(
+                                            r.event_refs.iter().map(|s| s.as_str().into()).collect(),
+                                        ),
+                                    );
+                                }
+                            }
+                            let input_op_id = format!("{}:result", o.operation_id);
+                            match nar.submit_narrative_input(
+                                &input_op_id,
+                                INPUT_RECORD_TASK_RESULT,
+                                payload.clone(),
+                            ) {
+                                Ok(_) => {
+                                    narrative_inputs.push(RecordedNarrativeInput {
+                                        operation_id: input_op_id,
+                                        input_type: INPUT_RECORD_TASK_RESULT.into(),
+                                        payload,
+                                    });
+                                    self.coordinator.complete_in_flight(&o.operation_id);
+                                    self.intent_traces.remove(&o.operation_id);
+                                    self.terminal_requests.insert(
+                                        o.request_id.clone(),
+                                        NarrativeRequestStatus::Cancelled,
+                                    );
+                                    let answered = Value::map([
+                                        ("request_id", o.request_id.as_str().into()),
+                                        ("operation_id", o.operation_id.as_str().into()),
+                                        ("status", "cancelled".into()),
+                                    ]);
+                                    let mut journal_causes = r.event_refs.clone();
+                                    if let Some(routed_ev) = &o.routed_event_id {
+                                        if !journal_causes.contains(routed_ev) {
+                                            journal_causes.insert(0, routed_ev.clone());
+                                        }
+                                    }
+                                    self.journal(
+                                        target_tick,
+                                        event::REQUEST_ANSWERED,
+                                        o.correlation_id.as_deref().unwrap_or(&o.operation_id),
+                                        journal_causes,
+                                        answered.clone(),
+                                    );
+                                    delivered.push(answered);
+                                    continue;
+                                }
+                                Err(err) => {
+                                    o.cancel_dispatched = true;
+                                    still_open.push(o);
+                                    still_open.extend(outstanding);
+                                    outcome = Err(err);
+                                    break;
+                                }
+                            }
+                        }
+                        Ok(_) => {
+                            o.cancel_dispatched = true;
+                        }
+                        Err(e) if Self::is_unknown_outcome(&e) => {
+                            // Transient cancel failure: keep CancelRequested with cancel_dispatched = false to retry.
+                            still_open.push(o);
+                            continue;
+                        }
+                        Err(_) => {
+                            // World cannot cancel (Unsupported) or op is already terminal / unknown: fall through to world.status.
+                            o.cancel_dispatched = true;
+                        }
+                    }
+                }
+                match world.status(&o.operation_id) {
                     Ok(r) if r.status.is_terminal() => {
-                        let status = if r.status == Status::Completed {
-                            "completed"
+                        let late_after_cancel =
+                            o.status == NarrativeRequestStatus::CancelRequested
+                                && r.status != Status::Cancelled;
+                        let final_status = if late_after_cancel {
+                            NarrativeRequestStatus::Cancelled
                         } else {
-                            "failed"
+                            NarrativeRequestStatus::from_receipt_status(r.status)
                         };
-                        let mut payload = Value::map([
-                            ("request_id", request_id.as_str().into()),
-                            ("status", status.into()),
-                            (
-                                "result",
-                                Value::map([
-                                    (
-                                        "code",
-                                        r.code.map(|c| c.as_str().into()).unwrap_or(Value::Null),
-                                    ),
-                                    ("message", r.message.as_str().into()),
-                                ]),
-                            ),
-                        ]);
+                        let mut payload = if late_after_cancel {
+                            Value::map([
+                                ("request_id", o.request_id.as_str().into()),
+                                ("status", "cancelled".into()),
+                                ("late_result", true.into()),
+                                ("world_status", r.status.as_str().into()),
+                                (
+                                    "result",
+                                    Value::map([
+                                        ("code", ErrorCode::InvalidTransition.as_str().into()),
+                                        (
+                                            "message",
+                                            "late world result after cancellation refused without repeating effects"
+                                                .into(),
+                                        ),
+                                        ("world_status", r.status.as_str().into()),
+                                    ]),
+                                ),
+                            ])
+                        } else {
+                            Value::map([
+                                ("request_id", o.request_id.as_str().into()),
+                                ("status", final_status.as_str().into()),
+                                (
+                                    "result",
+                                    Value::map([
+                                        (
+                                            "code",
+                                            r.code.map(|c| c.as_str().into()).unwrap_or(Value::Null),
+                                        ),
+                                        ("message", r.message.as_str().into()),
+                                    ]),
+                                ),
+                            ])
+                        };
                         // The result carries the request's correlation and is caused by the committed world events
                         // that answered it (NX-R01.T3; NEXUS §10, §12.3). The coordinator's own routing record is
                         // cited by the coordinator's journal alone (`REQUEST_ANSWERED`), never handed to the
                         // narrative: a part's state must not depend on the coordinator's journal length.
                         let causes = r.event_refs.clone();
                         if let Value::Map(m) = &mut payload {
-                            if let Some(c) = &correlation_id {
+                            if let Some(c) = &o.correlation_id {
                                 m.insert("correlation_id".into(), c.as_str().into());
                             }
                             if !causes.is_empty() {
@@ -5225,7 +6132,7 @@ impl Composition {
                                 );
                             }
                         }
-                        let input_op_id = format!("{operation_id}:result");
+                        let input_op_id = format!("{}:result", o.operation_id);
                         match nar.submit_narrative_input(
                             &input_op_id,
                             INPUT_RECORD_TASK_RESULT,
@@ -5237,69 +6144,139 @@ impl Composition {
                                     input_type: INPUT_RECORD_TASK_RESULT.into(),
                                     payload,
                                 });
-                                self.coordinator.complete_in_flight(&operation_id);
-                                self.intent_traces.remove(&operation_id);
-                                let answered = Value::map([
-                                    ("request_id", request_id.as_str().into()),
-                                    ("operation_id", operation_id.as_str().into()),
-                                    ("status", r.status.as_str().into()),
+                                self.coordinator.complete_in_flight(&o.operation_id);
+                                self.intent_traces.remove(&o.operation_id);
+                                self.terminal_requests
+                                    .insert(o.request_id.clone(), final_status);
+                                let mut answered = Value::map([
+                                    ("request_id", o.request_id.as_str().into()),
+                                    ("operation_id", o.operation_id.as_str().into()),
+                                    (
+                                        "status",
+                                        if late_after_cancel {
+                                            "cancelled".into()
+                                        } else {
+                                            r.status.as_str().into()
+                                        },
+                                    ),
                                 ]);
+                                if late_after_cancel {
+                                    if let Value::Map(m) = &mut answered {
+                                        m.insert("late_result_refused".into(), true.into());
+                                    }
+                                }
                                 let mut journal_causes = causes.clone();
-                                if let Some(routed) = &routed_event_id {
-                                    if !journal_causes.contains(routed) {
-                                        journal_causes.insert(0, routed.clone());
+                                if let Some(routed_ev) = &o.routed_event_id {
+                                    if !journal_causes.contains(routed_ev) {
+                                        journal_causes.insert(0, routed_ev.clone());
                                     }
                                 }
                                 self.journal(
                                     target_tick,
                                     event::REQUEST_ANSWERED,
-                                    correlation_id.as_deref().unwrap_or(&operation_id),
+                                    o.correlation_id.as_deref().unwrap_or(&o.operation_id),
                                     journal_causes,
                                     answered.clone(),
                                 );
                                 delivered.push(answered);
                             }
                             Err(e) => {
-                                still_open.push(OutstandingRequest {
-                                    request_id,
-                                    operation_id,
-                                    tick,
-                                    correlation_id,
-                                    causation_refs,
-                                    routed_event_id,
-                                    reconciling,
-                                });
+                                still_open.push(o);
                                 still_open.extend(outstanding);
                                 outcome = Err(e);
                                 break;
                             }
                         }
                     }
-                    // The world took it and it is not finished: it stays outstanding, and is no longer reconciling.
-                    Ok(_) => still_open.push(OutstandingRequest {
-                        reconciling: false,
-                        ..OutstandingRequest {
-                            request_id,
-                            operation_id,
-                            tick,
-                            correlation_id,
-                            causation_refs,
-                            routed_event_id,
-                            reconciling,
+                    // The world took it and it is not finished: it stays outstanding, leaves reconciling, retries
+                    // dispatch reporting if needed, and transitions Dispatched -> Acknowledged (OM-R02.T4).
+                    Ok(_) => {
+                        o.reconciling = false;
+                        if !o.dispatch_reported {
+                            match Self::notify_narrative_lifecycle(
+                                nar,
+                                narrative_inputs,
+                                &o.request_id,
+                                &o.operation_id,
+                                "dispatched",
+                                INPUT_RECORD_REQUEST_DISPATCHED,
+                                o.correlation_id.as_deref(),
+                            ) {
+                                Ok(()) => o.dispatch_reported = true,
+                                Err(e) => {
+                                    still_open.push(o);
+                                    still_open.extend(outstanding);
+                                    outcome = Err(e);
+                                    break;
+                                }
+                            }
                         }
-                    }),
-                    // A request whose submit's outcome was unknown, and which the world now says it never took: the
-                    // request is over, and the narrative is told so (NEXUS §9; I-13; INT-03.T2; INT-03.T3; NX-R01.T3).
-                    Err(e) if e.code == ErrorCode::UnknownReference && reconciling => {
+                        if o.status == NarrativeRequestStatus::Dispatched {
+                            match Self::notify_narrative_lifecycle(
+                                nar,
+                                narrative_inputs,
+                                &o.request_id,
+                                &o.operation_id,
+                                "ack",
+                                INPUT_RECORD_REQUEST_ACK,
+                                o.correlation_id.as_deref(),
+                            ) {
+                                Ok(()) => o.status = NarrativeRequestStatus::Acknowledged,
+                                Err(e) => {
+                                    still_open.push(o);
+                                    still_open.extend(outstanding);
+                                    outcome = Err(e);
+                                    break;
+                                }
+                            }
+                        }
+                        still_open.push(o);
+                    }
+                    // A request whose submit's outcome was unknown (or cancelled before world received it), and
+                    // which the world now says it never took: the request is over, and the narrative is told so
+                    // (NEXUS §9; I-13; INT-03.T2; INT-03.T3; NX-R01.T3; OM-R02.T4).
+                    Err(e)
+                        if e.code == ErrorCode::UnknownReference
+                            && (o.reconciling
+                                || o.status == NarrativeRequestStatus::CancelRequested) =>
+                    {
+                        let is_cancel = o.status == NarrativeRequestStatus::CancelRequested;
+                        let final_status = if is_cancel {
+                            NarrativeRequestStatus::Cancelled
+                        } else {
+                            NarrativeRequestStatus::Failed
+                        };
                         let mut payload = Value::map([
-                            ("request_id", request_id.as_str().into()),
-                            ("status", "failed".into()),
-                            ("result", Value::map([("code", ErrorCode::ProviderUnavailable.as_str().into()), ("message", "the world did not take the request: its submit failed and the world has no record of it".into())])),
+                            ("request_id", o.request_id.as_str().into()),
+                            ("status", final_status.as_str().into()),
+                            (
+                                "result",
+                                Value::map([
+                                    (
+                                        "code",
+                                        if is_cancel {
+                                            Value::Null
+                                        } else {
+                                            ErrorCode::ProviderUnavailable.as_str().into()
+                                        },
+                                    ),
+                                    (
+                                        "message",
+                                        if is_cancel {
+                                            "request cancelled: world had no active record of it"
+                                                .into()
+                                        } else {
+                                            "the world did not take the request: its submit failed and the world has no record of it"
+                                                .into()
+                                        },
+                                    ),
+                                ]),
+                            ),
                         ]);
-                        if let (Some(c), Value::Map(m)) = (&correlation_id, &mut payload) {
+                        if let (Some(c), Value::Map(m)) = (&o.correlation_id, &mut payload) {
                             m.insert("correlation_id".into(), c.as_str().into());
                         }
-                        let input_op_id = format!("{operation_id}:result");
+                        let input_op_id = format!("{}:result", o.operation_id);
                         match nar.submit_narrative_input(
                             &input_op_id,
                             INPUT_RECORD_TASK_RESULT,
@@ -5311,19 +6288,28 @@ impl Composition {
                                     input_type: INPUT_RECORD_TASK_RESULT.into(),
                                     payload,
                                 });
-                                self.coordinator.complete_in_flight(&operation_id);
-                                self.intent_traces.remove(&operation_id);
+                                self.coordinator.complete_in_flight(&o.operation_id);
+                                self.intent_traces.remove(&o.operation_id);
+                                self.terminal_requests
+                                    .insert(o.request_id.clone(), final_status);
                                 let answered = Value::map([
-                                    ("request_id", request_id.as_str().into()),
-                                    ("operation_id", operation_id.as_str().into()),
-                                    ("outcome", ErrorCode::ProviderUnavailable.as_str().into()),
-                                    ("status", "failed".into()),
+                                    ("request_id", o.request_id.as_str().into()),
+                                    ("operation_id", o.operation_id.as_str().into()),
+                                    (
+                                        "outcome",
+                                        if is_cancel {
+                                            "cancelled".into()
+                                        } else {
+                                            ErrorCode::ProviderUnavailable.as_str().into()
+                                        },
+                                    ),
+                                    ("status", final_status.as_str().into()),
                                 ]);
                                 let mut journal_causes = Vec::new();
-                                if let Some(routed) = &routed_event_id {
-                                    journal_causes.push(routed.clone());
+                                if let Some(routed_ev) = &o.routed_event_id {
+                                    journal_causes.push(routed_ev.clone());
                                 }
-                                for c in &causation_refs {
+                                for c in &o.causation_refs {
                                     if !journal_causes.contains(c) {
                                         journal_causes.push(c.clone());
                                     }
@@ -5331,22 +6317,14 @@ impl Composition {
                                 self.journal(
                                     target_tick,
                                     event::REQUEST_ANSWERED,
-                                    correlation_id.as_deref().unwrap_or(&operation_id),
+                                    o.correlation_id.as_deref().unwrap_or(&o.operation_id),
                                     journal_causes,
                                     answered.clone(),
                                 );
                                 delivered.push(answered);
                             }
                             Err(err) => {
-                                still_open.push(OutstandingRequest {
-                                    request_id,
-                                    operation_id,
-                                    tick,
-                                    correlation_id,
-                                    causation_refs,
-                                    routed_event_id,
-                                    reconciling,
-                                });
+                                still_open.push(o);
                                 still_open.extend(outstanding);
                                 outcome = Err(err);
                                 break;
@@ -5355,15 +6333,7 @@ impl Composition {
                     }
                     // The status of one operation cannot be had now: that request stays outstanding (and reconciling, if
                     // it was) and the others are still asked (INT-03.T3; NEXUS §20: continue independent scopes).
-                    Err(_) => still_open.push(OutstandingRequest {
-                        request_id,
-                        operation_id,
-                        tick,
-                        correlation_id,
-                        causation_refs,
-                        routed_event_id,
-                        reconciling,
-                    }),
+                    Err(_) => still_open.push(o),
                 }
             }
             self.outstanding_requests = still_open;
@@ -5453,6 +6423,147 @@ impl Composition {
         // Requests for the world go to the world through the contract, as intents under the registered action
         // schema (NEXUS §12.3, §14): the narrative never changes world state itself.
         let mut routed: Vec<Value> = Vec::new();
+        // B6 cancellation propagation (NEXUS §8 `action.cancel`, §14; OMEN §16.2; OM-R02.T4):
+        // Detect any already-dispatched request that the narrative invalidated or cancelled — either explicitly
+        // listed with `"status": "cancel_requested"` or omitted by a lifecycle-tracking narrative (OMEN filters
+        // `CancelRequested` out of `pending_requests()`). Dispatch `Provider::cancel` to the world; on transient
+        // cancel failure keep `CancelRequested` across checkpoint/restore for retry.
+        if narrative.is_some() && narrative_due && !narrative_suspended && !self.outstanding_requests.is_empty() {
+            let mut listed_world_ids: BTreeSet<String> = BTreeSet::new();
+            let mut explicit_cancels: BTreeSet<String> = BTreeSet::new();
+            for entry in &narrative_requests {
+                if entry
+                    .get("target_adapter")
+                    .and_then(Value::as_str)
+                    .is_some_and(|t| t != request_target::WORLD)
+                {
+                    continue;
+                }
+                if let Some(rid) = entry.get("request_id").and_then(Value::as_str).filter(|s| !s.is_empty()) {
+                    listed_world_ids.insert(rid.to_string());
+                    if entry.get("status").and_then(Value::as_str)
+                        == Some(NarrativeRequestStatus::CancelRequested.as_str())
+                    {
+                        explicit_cancels.insert(rid.to_string());
+                    }
+                }
+            }
+            let mut remaining = Vec::new();
+            let mut open = std::mem::take(&mut self.outstanding_requests).into_iter();
+            let mut cancel_err: Option<NexusError> = None;
+            while let Some(mut o) = open.next() {
+                let wants_cancel = o.status == NarrativeRequestStatus::CancelRequested
+                    || explicit_cancels.contains(&o.request_id)
+                    || (o.tracks_status && !listed_world_ids.contains(&o.request_id));
+                if !wants_cancel {
+                    remaining.push(o);
+                    continue;
+                }
+                o.status = NarrativeRequestStatus::CancelRequested;
+                if observed || o.cancel_dispatched {
+                    remaining.push(o);
+                    continue;
+                }
+                match world.cancel(&o.operation_id, NARRATIVE_CANCEL_REASON) {
+                    Ok(r) if r.status == Status::Cancelled => {
+                        let mut payload = Value::map([
+                            ("request_id", o.request_id.as_str().into()),
+                            ("status", "cancelled".into()),
+                            (
+                                "result",
+                                Value::map([
+                                    ("code", Value::Null),
+                                    ("message", r.message.as_str().into()),
+                                ]),
+                            ),
+                        ]);
+                        if let (Some(c), Value::Map(m)) = (&o.correlation_id, &mut payload) {
+                            m.insert("correlation_id".into(), c.as_str().into());
+                        }
+                        if !r.event_refs.is_empty() {
+                            if let Value::Map(m) = &mut payload {
+                                m.insert(
+                                    "cause_event_ids".into(),
+                                    Value::List(
+                                        r.event_refs.iter().map(|s| s.as_str().into()).collect(),
+                                    ),
+                                );
+                            }
+                        }
+                        let input_op_id = format!("{}:result", o.operation_id);
+                        let delivered_res = if let Some(nar) = narrative.as_deref_mut() {
+                            nar.submit_narrative_input(
+                                &input_op_id,
+                                INPUT_RECORD_TASK_RESULT,
+                                payload.clone(),
+                            )
+                            .map(|_| {
+                                narrative_inputs.push(RecordedNarrativeInput {
+                                    operation_id: input_op_id,
+                                    input_type: INPUT_RECORD_TASK_RESULT.into(),
+                                    payload,
+                                });
+                            })
+                        } else {
+                            Ok(())
+                        };
+                        match delivered_res {
+                            Ok(()) => {
+                                self.coordinator.complete_in_flight(&o.operation_id);
+                                self.intent_traces.remove(&o.operation_id);
+                                self.terminal_requests.insert(
+                                    o.request_id.clone(),
+                                    NarrativeRequestStatus::Cancelled,
+                                );
+                                let answered = Value::map([
+                                    ("request_id", o.request_id.as_str().into()),
+                                    ("operation_id", o.operation_id.as_str().into()),
+                                    ("outcome", "cancelled".into()),
+                                    ("status", "cancelled".into()),
+                                ]);
+                                let mut journal_causes = r.event_refs.clone();
+                                if let Some(routed_ev) = &o.routed_event_id {
+                                    if !journal_causes.contains(routed_ev) {
+                                        journal_causes.insert(0, routed_ev.clone());
+                                    }
+                                }
+                                self.journal(
+                                    target_tick,
+                                    event::REQUEST_ANSWERED,
+                                    o.correlation_id.as_deref().unwrap_or(&o.operation_id),
+                                    journal_causes,
+                                    answered.clone(),
+                                );
+                                routed.push(answered);
+                            }
+                            Err(err) => {
+                                o.cancel_dispatched = true;
+                                remaining.push(o);
+                                remaining.extend(open);
+                                cancel_err = Some(err);
+                                break;
+                            }
+                        }
+                    }
+                    Ok(_) => {
+                        o.cancel_dispatched = true;
+                        remaining.push(o);
+                    }
+                    Err(e) if Self::is_unknown_outcome(&e) => {
+                        // Transient cancel failure: keep CancelRequested with cancel_dispatched = false to retry.
+                        remaining.push(o);
+                    }
+                    Err(_) => {
+                        o.cancel_dispatched = true;
+                        remaining.push(o);
+                    }
+                }
+            }
+            self.outstanding_requests = remaining;
+            if let Some(err) = cancel_err {
+                return Err(err);
+            }
+        }
         // The action schemas the world registers (NEXUS §6, §12.3): a world that declares some takes a request only
         // under one of them.
         let registered: Vec<String> = if narrative_requests.is_empty() {
@@ -5530,6 +6641,69 @@ impl Composition {
                     continue;
                 }
             };
+            // Read optional lifecycle status (OMEN §16.2; OM-R02.T4): if present, it must name one of the canonical
+            // `NarrativeRequestStatus` values.
+            let entry_status = match entry.get("status") {
+                None | Some(Value::Null) => None,
+                Some(Value::Str(s)) => match NarrativeRequestStatus::parse(s) {
+                    Some(st) => Some(st),
+                    None => {
+                        let operation_id =
+                            format!("{}:request:{}", self.coordinator.session_id, r.request_id);
+                        let e = NexusError::new(
+                            ErrorCode::InvalidSchema,
+                            format!("unknown narrative request status {s:?}"),
+                        );
+                        let entry = Self::fail_request(
+                            narrative.as_deref_mut(),
+                            narrative_inputs,
+                            &r.request_id,
+                            &operation_id,
+                            &e,
+                            r.correlation_id.as_deref(),
+                            &r.causation_refs,
+                        )?;
+                        self.terminal_requests
+                            .insert(r.request_id.clone(), NarrativeRequestStatus::Failed);
+                        self.route(
+                            target_tick,
+                            &mut routed,
+                            entry,
+                            r.correlation_id.as_deref(),
+                            &r.causation_refs,
+                        );
+                        continue;
+                    }
+                },
+                Some(_) => {
+                    let operation_id =
+                        format!("{}:request:{}", self.coordinator.session_id, r.request_id);
+                    let e = NexusError::new(
+                        ErrorCode::InvalidSchema,
+                        "a pending request's status must be a string, or absent",
+                    );
+                    let entry = Self::fail_request(
+                        narrative.as_deref_mut(),
+                        narrative_inputs,
+                        &r.request_id,
+                        &operation_id,
+                        &e,
+                        r.correlation_id.as_deref(),
+                        &r.causation_refs,
+                    )?;
+                    self.terminal_requests
+                        .insert(r.request_id.clone(), NarrativeRequestStatus::Failed);
+                    self.route(
+                        target_tick,
+                        &mut routed,
+                        entry,
+                        r.correlation_id.as_deref(),
+                        &r.causation_refs,
+                    );
+                    continue;
+                }
+            };
+            let tracks_status = entry_status.is_some();
             let request_id = r.request_id.clone();
             // The request's trace (NX-R01.T3; NEXUS §10, §14, §20): its correlation, and as causes the events it named
             // plus those of the tick it is routed in (the world events this step delivered at B4).
@@ -5547,6 +6721,28 @@ impl Composition {
                     request_causes.push(c.clone());
                 }
             }
+            let operation_id = format!("{}:request:{}", self.coordinator.session_id, request_id);
+            // Refuse re-dispatching a cancelled request (always) or any terminal request for a lifecycle-tracking
+            // narrative (`tracks_status`, e.g. OMEN; OM-R02.T4): zero repeated world effects. Transport-failure
+            // retries without lifecycle status remain permitted per OMEN §16.2.
+            if let Some(&term) = self.terminal_requests.get(&request_id) {
+                if term == NarrativeRequestStatus::Cancelled || tracks_status {
+                    let entry = Value::map([
+                        ("request_id", request_id.as_str().into()),
+                        ("operation_id", operation_id.as_str().into()),
+                        ("outcome", ErrorCode::InvalidTransition.as_str().into()),
+                        ("status", term.as_str().into()),
+                    ]);
+                    self.route(
+                        target_tick,
+                        &mut routed,
+                        entry,
+                        request_correlation.as_deref(),
+                        &request_causes,
+                    );
+                    continue;
+                }
+            }
             // A request already sent and outstanding at the world is not sent again (I-12: "Duplicate messages cannot
             // duplicate effects"). A narrative lists a request until it is told how it ended (NEXUS 12.3), so one the
             // world has not finished is still listed at the narrative's next runs; its result is delivered at the B4
@@ -5558,7 +6754,170 @@ impl Composition {
             {
                 continue;
             }
-            let operation_id = format!("{}:request:{}", self.coordinator.session_id, request_id);
+            // A request explicitly marked `cancel_requested` that was never in `outstanding_requests`: reconcile
+            // against `world.status` if needed, or finalize `Cancelled` without submitting to the world (OM-R02.T4).
+            if entry_status == Some(NarrativeRequestStatus::CancelRequested) {
+                if !observed {
+                    match world.status(&operation_id) {
+                        Ok(rec) if !rec.status.is_terminal() => {
+                            let _ = self.coordinator.track_in_flight(&operation_id);
+                            let mut o = OutstandingRequest::new(
+                                &request_id,
+                                &operation_id,
+                                target_tick,
+                                request_correlation.clone(),
+                                request_causes.clone(),
+                            );
+                            o.status = NarrativeRequestStatus::CancelRequested;
+                            o.dispatch_reported = true;
+                            o.tracks_status = true;
+                            match world.cancel(&operation_id, NARRATIVE_CANCEL_REASON) {
+                                Ok(cr) if cr.status == Status::Cancelled => {
+                                    self.coordinator.complete_in_flight(&operation_id);
+                                    let mut payload = Value::map([
+                                        ("request_id", request_id.as_str().into()),
+                                        ("status", "cancelled".into()),
+                                        ("result", Value::map([("code", Value::Null), ("message", cr.message.as_str().into())])),
+                                    ]);
+                                    if let (Some(c), Value::Map(m)) = (&request_correlation, &mut payload) {
+                                        m.insert("correlation_id".into(), c.as_str().into());
+                                    }
+                                    if let Some(nar) = narrative.as_deref_mut() {
+                                        let input_op_id = format!("{operation_id}:result");
+                                        nar.submit_narrative_input(&input_op_id, INPUT_RECORD_TASK_RESULT, payload.clone())?;
+                                        narrative_inputs.push(RecordedNarrativeInput { operation_id: input_op_id, input_type: INPUT_RECORD_TASK_RESULT.into(), payload });
+                                    }
+                                    self.terminal_requests.insert(request_id.clone(), NarrativeRequestStatus::Cancelled);
+                                    let entry = Value::map([("request_id", request_id.as_str().into()), ("operation_id", operation_id.as_str().into()), ("outcome", "cancelled".into()), ("status", "cancelled".into())]);
+                                    self.route(target_tick, &mut routed, entry, request_correlation.as_deref(), &request_causes);
+                                }
+                                Ok(_) => {
+                                    o.cancel_dispatched = true;
+                                    self.outstanding_requests.push(o);
+                                }
+                                Err(e) if Self::is_unknown_outcome(&e) => {
+                                    self.outstanding_requests.push(o);
+                                }
+                                Err(_) => {
+                                    o.cancel_dispatched = true;
+                                    self.outstanding_requests.push(o);
+                                }
+                            }
+                            continue;
+                        }
+                        Ok(_) | Err(_) => {}
+                    }
+                }
+                let mut payload = Value::map([
+                    ("request_id", request_id.as_str().into()),
+                    ("status", "cancelled".into()),
+                    ("result", Value::map([("code", Value::Null), ("message", "cancelled before world execution".into())])),
+                ]);
+                if let (Some(c), Value::Map(m)) = (&request_correlation, &mut payload) {
+                    m.insert("correlation_id".into(), c.as_str().into());
+                }
+                if let Some(nar) = narrative.as_deref_mut() {
+                    let input_op_id = format!("{operation_id}:result");
+                    nar.submit_narrative_input(&input_op_id, INPUT_RECORD_TASK_RESULT, payload.clone())?;
+                    narrative_inputs.push(RecordedNarrativeInput { operation_id: input_op_id, input_type: INPUT_RECORD_TASK_RESULT.into(), payload });
+                }
+                self.terminal_requests.insert(request_id.clone(), NarrativeRequestStatus::Cancelled);
+                let entry = Value::map([("request_id", request_id.as_str().into()), ("operation_id", operation_id.as_str().into()), ("outcome", "cancelled".into()), ("status", "cancelled".into())]);
+                self.route(target_tick, &mut routed, entry, request_correlation.as_deref(), &request_causes);
+                continue;
+            }
+            // Post-restore or already-dispatched reconciliation (OMEN §27.3 step 6; OM-R02.T4): check the world's
+            // receipt store before dispatching so a crash after `world.submit` never duplicates an operation.
+            if matches!(
+                entry_status,
+                Some(NarrativeRequestStatus::Dispatched | NarrativeRequestStatus::Acknowledged)
+            ) {
+                match world.status(&operation_id) {
+                    Ok(rec) if rec.status.is_terminal() => {
+                        let final_status = NarrativeRequestStatus::from_receipt_status(rec.status);
+                        let mut payload = Value::map([
+                            ("request_id", request_id.as_str().into()),
+                            ("status", final_status.as_str().into()),
+                            (
+                                "result",
+                                Value::map([
+                                    ("code", rec.code.map(|c| c.as_str().into()).unwrap_or(Value::Null)),
+                                    ("message", rec.message.as_str().into()),
+                                ]),
+                            ),
+                        ]);
+                        if let Value::Map(m) = &mut payload {
+                            if let Some(c) = &request_correlation {
+                                m.insert("correlation_id".into(), c.as_str().into());
+                            }
+                            if !rec.event_refs.is_empty() {
+                                m.insert(
+                                    "cause_event_ids".into(),
+                                    Value::List(rec.event_refs.iter().map(|s| s.as_str().into()).collect()),
+                                );
+                            }
+                        }
+                        if let Some(nar) = narrative.as_deref_mut() {
+                            let input_op_id = format!("{operation_id}:result");
+                            nar.submit_narrative_input(&input_op_id, INPUT_RECORD_TASK_RESULT, payload.clone())?;
+                            narrative_inputs.push(RecordedNarrativeInput { operation_id: input_op_id, input_type: INPUT_RECORD_TASK_RESULT.into(), payload });
+                        }
+                        self.coordinator.complete_in_flight(&operation_id);
+                        self.terminal_requests.insert(request_id.clone(), final_status);
+                        let answered = Value::map([
+                            ("request_id", request_id.as_str().into()),
+                            ("operation_id", operation_id.as_str().into()),
+                            ("status", rec.status.as_str().into()),
+                        ]);
+                        self.journal(
+                            target_tick,
+                            event::REQUEST_ANSWERED,
+                            request_correlation.as_deref().unwrap_or(&operation_id),
+                            rec.event_refs.clone(),
+                            answered.clone(),
+                        );
+                        routed.push(answered);
+                        continue;
+                    }
+                    Ok(rec) => {
+                        let _ = self.coordinator.track_in_flight(&operation_id);
+                        let mut o = OutstandingRequest::new(
+                            &request_id,
+                            &operation_id,
+                            target_tick,
+                            request_correlation.clone(),
+                            request_causes.clone(),
+                        );
+                        o.status = NarrativeRequestStatus::Acknowledged;
+                        o.dispatch_reported = true;
+                        o.tracks_status = tracks_status;
+                        self.outstanding_requests.push(o);
+                        let entry = Value::map([
+                            ("request_id", request_id.as_str().into()),
+                            ("operation_id", operation_id.as_str().into()),
+                            ("outcome", rec.status.as_str().into()),
+                        ]);
+                        self.route(target_tick, &mut routed, entry, request_correlation.as_deref(), &request_causes);
+                        continue;
+                    }
+                    Err(e) if Self::is_unknown_outcome(&e) => {
+                        let _ = self.coordinator.track_in_flight(&operation_id);
+                        let mut o = OutstandingRequest::new(
+                            &request_id,
+                            &operation_id,
+                            target_tick,
+                            request_correlation.clone(),
+                            request_causes.clone(),
+                        );
+                        o.reconciling = true;
+                        o.dispatch_reported = true;
+                        o.tracks_status = tracks_status;
+                        self.outstanding_requests.push(o);
+                        continue;
+                    }
+                    Err(_) => {}
+                }
+            }
             let actor = r.actor_id.clone();
             // NEXUS §14: "Apply world constraints before accepting a request." A world that is only observed takes
             // none, and a world takes a request only under an action schema it registers (NEXUS §12.3: "Map graph
@@ -5744,6 +7103,8 @@ impl Composition {
                                 payload,
                             });
                         }
+                        self.terminal_requests
+                            .insert(request_id.clone(), NarrativeRequestStatus::Failed);
                         (Some(format!("refused:{reason}")), Some("failed"))
                     }
                 };
@@ -5910,8 +7271,13 @@ impl Composition {
                         request_correlation.as_deref(),
                         &request_causes,
                     );
+                    let idx = self.outstanding_requests.len();
                     self.outstanding_requests.push(OutstandingRequest {
                         routed_event_id,
+                        status: NarrativeRequestStatus::Dispatched,
+                        dispatch_reported: false,
+                        cancel_dispatched: false,
+                        tracks_status,
                         ..OutstandingRequest::new(
                             &request_id,
                             &operation_id,
@@ -5920,6 +7286,18 @@ impl Composition {
                             request_causes.clone(),
                         )
                     });
+                    if let Some(nar) = narrative.as_deref_mut() {
+                        Self::notify_narrative_lifecycle(
+                            nar,
+                            narrative_inputs,
+                            &request_id,
+                            &operation_id,
+                            "dispatched",
+                            INPUT_RECORD_REQUEST_DISPATCHED,
+                            request_correlation.as_deref(),
+                        )?;
+                    }
+                    self.outstanding_requests[idx].dispatch_reported = true;
                 }
                 Err(e) => {
                     // The world did not answer, or answered with an error that says nothing about whether it took the
@@ -5944,8 +7322,13 @@ impl Composition {
                                 request_correlation.as_deref(),
                                 &request_causes,
                             );
+                            let idx = self.outstanding_requests.len();
                             self.outstanding_requests.push(OutstandingRequest {
                                 routed_event_id,
+                                status: NarrativeRequestStatus::Dispatched,
+                                dispatch_reported: false,
+                                cancel_dispatched: false,
+                                tracks_status,
                                 ..OutstandingRequest::new(
                                     &request_id,
                                     &operation_id,
@@ -5954,6 +7337,18 @@ impl Composition {
                                     request_causes.clone(),
                                 )
                             });
+                            if let Some(nar) = narrative.as_deref_mut() {
+                                Self::notify_narrative_lifecycle(
+                                    nar,
+                                    narrative_inputs,
+                                    &request_id,
+                                    &operation_id,
+                                    "dispatched",
+                                    INPUT_RECORD_REQUEST_DISPATCHED,
+                                    request_correlation.as_deref(),
+                                )?;
+                            }
+                            self.outstanding_requests[idx].dispatch_reported = true;
                         }
                         // The world cannot say (its status is unavailable too): the operation is kept in reconciliation, not
                         // failed and not sent again (I-13). The narrative is told it is being reconciled; its entry says so.
@@ -5974,9 +7369,14 @@ impl Composition {
                                 request_correlation.as_deref(),
                                 &request_causes,
                             );
+                            let idx = self.outstanding_requests.len();
                             self.outstanding_requests.push(OutstandingRequest {
                                 reconciling: true,
                                 routed_event_id,
+                                status: NarrativeRequestStatus::Dispatched,
+                                dispatch_reported: false,
+                                cancel_dispatched: false,
+                                tracks_status,
                                 ..OutstandingRequest::new(
                                     &request_id,
                                     &operation_id,
@@ -5985,6 +7385,18 @@ impl Composition {
                                     request_causes.clone(),
                                 )
                             });
+                            if let Some(nar) = narrative.as_deref_mut() {
+                                Self::notify_narrative_lifecycle(
+                                    nar,
+                                    narrative_inputs,
+                                    &request_id,
+                                    &operation_id,
+                                    "dispatched",
+                                    INPUT_RECORD_REQUEST_DISPATCHED,
+                                    request_correlation.as_deref(),
+                                )?;
+                            }
+                            self.outstanding_requests[idx].dispatch_reported = true;
                         }
                         // The world did not take it (it says so), or it says so through a status it can answer: the request
                         // is over, the narrative is told now, as it is told a refusal (NEXUS §12.3), and nothing is left
@@ -6028,6 +7440,8 @@ impl Composition {
                                     payload,
                                 });
                             }
+                            self.terminal_requests
+                                .insert(request_id.clone(), NarrativeRequestStatus::Failed);
                             // The entry says the request is over, as a delivered result's does (`status`).
                             let mut entry = routed_entry(e.code.as_str());
                             if let Value::Map(m) = &mut entry {

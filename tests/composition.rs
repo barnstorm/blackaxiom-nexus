@@ -685,6 +685,7 @@ fn i01_i02_i07_i10_composition_runs_with_external_world_not_edict() {
         narrative
             .inputs
             .iter()
+            .filter(|(_, kind)| kind == nexus::contract::INPUT_RECORD_TASK_RESULT)
             .map(|(op, kind)| (op.as_str(), kind.as_str()))
             .collect::<Vec<_>>(),
         vec![(
@@ -692,6 +693,10 @@ fn i01_i02_i07_i10_composition_runs_with_external_world_not_edict() {
             nexus::contract::INPUT_RECORD_TASK_RESULT
         )]
     );
+    assert!(narrative.inputs.iter().any(|(op, kind)| {
+        op == "sess:1:request:req:1:dispatched"
+            && kind == nexus::contract::INPUT_RECORD_REQUEST_DISPATCHED
+    }));
     assert!(
         rep.routed_requests
             .iter()
@@ -1184,9 +1189,14 @@ fn i17_i18_coordinator_checkpoint_restores_into_a_new_composition_and_the_next_t
     );
     assert_eq!(narrative_a, narrative_b);
     assert_eq!(
-        narrative_b.inputs.len(),
+        narrative_b
+            .inputs
+            .iter()
+            .filter(|(_, ty)| ty == nexus::contract::INPUT_RECORD_TASK_RESULT)
+            .count(),
         1,
-        "the narrative is given the saved request's receipt at the next B4"
+        "the narrative is given the saved request's receipt at the next B4: {:?}",
+        narrative_b.inputs
     );
     assert_eq!(world, world_b);
     assert_eq!(
@@ -1226,8 +1236,12 @@ fn i17_i18_coordinator_checkpoint_restores_into_a_new_composition_and_the_next_t
         "whereas the original read from the saved cursor"
     );
     assert!(
-        narrative_c.inputs.is_empty(),
-        "req:1's receipt is never given to the narrative"
+        narrative_c
+            .inputs
+            .iter()
+            .all(|(_, ty)| ty != nexus::contract::INPUT_RECORD_TASK_RESULT),
+        "req:1's receipt is never given to the narrative: {:?}",
+        narrative_c.inputs
     );
     assert_eq!(
         fresh
@@ -1635,8 +1649,12 @@ fn auth003_auth004_a_narrative_request_naming_an_actor_reaches_the_world_only_wh
     );
     assert_eq!(routing(&rep, "req:actor"), "completed".into());
     assert!(
-        narrative.inputs.is_empty(),
-        "nothing to tell yet: the final receipt comes at a later B4"
+        narrative
+            .inputs
+            .iter()
+            .all(|(_, ty, _)| ty != nexus::contract::INPUT_RECORD_TASK_RESULT),
+        "no task result yet: the final receipt comes at a later B4 (only dispatch reported): {:?}",
+        narrative.inputs
     );
 
     // Deferred: asked, not sent, not told; it will be asked again.
@@ -1663,7 +1681,10 @@ fn auth003_auth004_a_narrative_request_naming_an_actor_reaches_the_world_only_wh
     assert_eq!(agency.asked, vec!["req:actor".to_string()]);
     assert_eq!(world.submitted, vec!["example:narrow".to_string()]);
     assert_eq!(routing(&rep, "req:actor"), "deferred".into());
-    assert!(narrative.inputs.is_empty());
+    assert!(narrative
+        .inputs
+        .iter()
+        .all(|(_, ty, _)| ty != nexus::contract::INPUT_RECORD_TASK_RESULT));
 
     // No agency to ask: refused, and the narrative is told.
     let mut world = ExternalWorld::new("ext:world");
@@ -1680,7 +1701,14 @@ fn auth003_auth004_a_narrative_request_naming_an_actor_reaches_the_world_only_wh
         routing(&rep, "req:actor"),
         "refused:NO_DECISION_HANDLER".into()
     );
-    assert_eq!(narrative.inputs.len(), 1);
+    assert_eq!(
+        narrative
+            .inputs
+            .iter()
+            .filter(|(_, ty, _)| ty == nexus::contract::INPUT_RECORD_TASK_RESULT)
+            .count(),
+        1
+    );
 
     // A graph registered as the actor's execution authority sends its request straight through (NEXUS 14: direct
     // execution requires assigned authority).
@@ -2808,17 +2836,24 @@ fn a_request_whose_submit_fails_is_not_left_outstanding_for_ever() {
         1,
         "the request the world took is outstanding until its result returns"
     );
-    assert_eq!(narrative.inputs.len(), 1, "nothing new to tell yet");
+    fn task_results(n: &AskingNarrative) -> Vec<&(String, String, Value)> {
+        n.inputs
+            .iter()
+            .filter(|(_, ty, _)| ty == nexus::contract::INPUT_RECORD_TASK_RESULT)
+            .collect()
+    }
+    assert_eq!(task_results(&narrative).len(), 1, "no new task result yet");
     comp.step_tick(&mut world, None, Some(&mut narrative), &obs, 3, 100)
         .unwrap();
+    let results = task_results(&narrative);
     assert_eq!(
-        narrative.inputs.len(),
+        results.len(),
         2,
-        "told the result of the request it took"
+        "told the result of the request it took: {results:?}"
     );
-    assert_eq!(narrative.inputs[1].0, "sess:r:request:req:open:result");
+    assert_eq!(results[1].0, "sess:r:request:req:open:result");
     assert_eq!(
-        narrative.inputs[1].2.get("status").and_then(Value::as_str),
+        results[1].2.get("status").and_then(Value::as_str),
         Some("completed")
     );
     assert_eq!(
@@ -3548,8 +3583,12 @@ fn the_in_flight_limit_refuses_a_submit_beyond_it_with_a_defined_outcome_and_not
         "the request beyond the limit is not sent"
     );
     assert!(
-        narrative.inputs.is_empty(),
-        "and the narrative is not told it failed: the request stays with it"
+        narrative
+            .inputs
+            .iter()
+            .all(|(_, ty, _)| ty != nexus::contract::INPUT_RECORD_TASK_RESULT),
+        "and the narrative is not told it failed: the request stays with it: {:?}",
+        narrative.inputs
     );
     // Still in flight at tick 2: held again; delivered at tick 3's B4 (two advances later), and then routed.
     narrative.requests = vec![request("req:b")];
@@ -3568,7 +3607,16 @@ fn the_in_flight_limit_refuses_a_submit_beyond_it_with_a_defined_outcome_and_not
         rep.routed_requests
     );
     assert_eq!(world.submitted.len(), 2);
-    assert_eq!(narrative.inputs.len(), 1, "told tick 1's request's result");
+    assert_eq!(
+        narrative
+            .inputs
+            .iter()
+            .filter(|(_, ty, _)| ty == nexus::contract::INPUT_RECORD_TASK_RESULT)
+            .count(),
+        1,
+        "told tick 1's request's result: {:?}",
+        narrative.inputs
+    );
 }
 
 #[test]
@@ -3643,6 +3691,9 @@ fn b4_a_failing_submit_narrative_input_keeps_outstanding_requests_and_a_failing_
             input_type: &str,
             _payload: Value,
         ) -> Result<Receipt> {
+            if input_type != nexus::contract::INPUT_RECORD_TASK_RESULT {
+                return Ok(Receipt::new(op_id, Status::Completed));
+            }
             self.input_calls += 1;
             if self.fail_input_on == Some(self.input_calls) {
                 return Err(NexusError::new(
@@ -4586,6 +4637,7 @@ fn a_pending_request_that_breaks_the_pinned_shape_has_a_defined_outcome_and_the_
     let told: Vec<(&str, Option<&str>, Option<&str>)> = narrative
         .inputs
         .iter()
+        .filter(|(_, ty, _)| ty == nexus::contract::INPUT_RECORD_TASK_RESULT)
         .map(|(op, _, payload)| {
             (
                 op.as_str(),
@@ -4695,6 +4747,7 @@ fn a_narrative_request_for_an_action_the_world_does_not_register_is_refused_befo
     let told: Vec<(&str, Option<&str>)> = narrative
         .inputs
         .iter()
+        .filter(|(_, ty, _)| ty == nexus::contract::INPUT_RECORD_TASK_RESULT)
         .map(|(op, _, p)| {
             (
                 op.as_str(),
@@ -5503,9 +5556,12 @@ impl NarrativeRunner for OutboxNarrative {
     fn submit_narrative_input(
         &mut self,
         operation_id: &str,
-        _input_type: &str,
+        input_type: &str,
         payload: Value,
     ) -> Result<Receipt> {
+        if input_type != nexus::contract::INPUT_RECORD_TASK_RESULT {
+            return Ok(Receipt::new(operation_id, Status::Completed));
+        }
         let id = payload
             .get("request_id")
             .and_then(Value::as_str)
@@ -19866,9 +19922,12 @@ impl NarrativeRunner for TracingNarrative {
     fn submit_narrative_input(
         &mut self,
         operation_id: &str,
-        _input_type: &str,
+        input_type: &str,
         payload: Value,
     ) -> Result<Receipt> {
+        if input_type != nexus::contract::INPUT_RECORD_TASK_RESULT {
+            return Ok(Receipt::new(operation_id, Status::Completed));
+        }
         self.told.push((operation_id.to_string(), payload.clone()));
         // As a narrative does (NEXUS §12.3: it lists a request until it is told how it ended): told the result, it
         // stops listing the request.
@@ -22720,4 +22779,614 @@ fn nx_r01_t3_failed_refused_and_reconciled_narrative_results_preserve_correlatio
         assert_eq!(w.tick, 0, "{label}: world must not advance");
         assert_eq!(bad_ag.aborted.len(), 1, "{label}: provisional agency decisions must be aborted");
     }
+}
+
+#[test]
+fn om_r02_t4_narrative_outbox_lifecycle_dispatch_cancel_late_result_retry_and_reconcile_survive_restore(
+) {
+    // OM-R02.T4 (NEXUS §11, §12.3, §14, §18; OMEN §16.2, §27.3 step 6):
+    // "Replacement, retry, cancellation and terminal disposition survive restore."
+    // Proves through the public contract:
+    // 1. Outbox lifecycle states (`Pending`, `Dispatched`, `Acknowledged`, `CancelRequested`, `Completed`, `Failed`,
+    //    `Cancelled`, `Expired`) use one canonical name per state (`NarrativeRequestStatus`) and survive restore.
+    // 2. B6 transitions dispatched requests to `Dispatched` and reports `INPUT_RECORD_REQUEST_DISPATCHED` to the
+    //    narrative; B4 transitions still-queued requests to `Acknowledged` and reports `INPUT_RECORD_REQUEST_ACK`.
+    // 3. Cancellation reaches the world via `Provider::cancel` when (a) the narrative emits `status: cancel_requested`,
+    //    (b) a lifecycle-tracking narrative (OMEN's shape) drops the request from `pending_requests()`, or (c) the host
+    //    calls `Composition::cancel_narrative_request`; transient cancel faults persist `CancelRequested` across
+    //    checkpoint/restore and retry `world.cancel` after restore.
+    // 4. A late result after cancellation is refused without repeating effects (both when world cannot cancel and
+    //    finishes later, and after terminal `Cancelled` across checkpoint/restore via late result / duplicate request).
+    // 5. Retry (new request_id after `Failed`) and terminal dispositions (`Completed`, `Failed`, `Cancelled`, `Expired`)
+    //    survive checkpoint/restore.
+    // 6. Restore-boundary reconciliation (`reconcile_narrative_outbox` and post-restore B6 reconciliation) reconciles
+    //    restored narrative outbox entries against `world.status` without duplicating `world.submit`.
+    use nexus::contract::{
+        NarrativeRequestStatus, INPUT_RECORD_REQUEST_ACK, INPUT_RECORD_REQUEST_DISPATCHED,
+        INPUT_RECORD_TASK_RESULT, NARRATIVE_CANCEL_REASON,
+    };
+
+    // Pin canonical state names (Rule 2: exact OMEN §16.2 names).
+    for (st, name, term) in [
+        (NarrativeRequestStatus::Pending, "pending", false),
+        (NarrativeRequestStatus::Dispatched, "dispatched", false),
+        (NarrativeRequestStatus::Acknowledged, "acknowledged", false),
+        (NarrativeRequestStatus::CancelRequested, "cancel_requested", false),
+        (NarrativeRequestStatus::Completed, "completed", true),
+        (NarrativeRequestStatus::Failed, "failed", true),
+        (NarrativeRequestStatus::Cancelled, "cancelled", true),
+        (NarrativeRequestStatus::Expired, "expired", true),
+    ] {
+        assert_eq!(st.as_str(), name);
+        assert_eq!(NarrativeRequestStatus::parse(name), Some(st));
+        assert_eq!(st.is_terminal(), term);
+    }
+
+    #[derive(Clone)]
+    struct LifecycleWorld {
+        tick: Tick,
+        rev: u64,
+        /// op_id -> (due_tick, terminal_status)
+        queued: BTreeMap<String, (Tick, Status)>,
+        receipts: BTreeMap<String, Receipt>,
+        submits: Vec<String>,
+        cancels: Vec<(String, String)>,
+        supports_cancel: bool,
+        fail_cancel_once: bool,
+        next_terminal: Status,
+    }
+    impl LifecycleWorld {
+        fn new() -> Self {
+            LifecycleWorld {
+                tick: 0,
+                rev: 0,
+                queued: BTreeMap::new(),
+                receipts: BTreeMap::new(),
+                submits: Vec::new(),
+                cancels: Vec::new(),
+                supports_cancel: true,
+                fail_cancel_once: false,
+                next_terminal: Status::Completed,
+            }
+        }
+    }
+    impl Provider for LifecycleWorld {
+        fn describe(&self) -> ServiceDescriptor {
+            let mut d = ServiceDescriptor::new("ext:world", "lifecycle_world", "0.1.0");
+            d.authority_scopes = vec![family::ENTITIES.into(), family::FACTS.into(), family::HISTORY.into()];
+            d.capabilities = BTreeSet::from([
+                cap::STATE_QUERY.into(),
+                cap::HISTORY_READ.into(),
+                cap::ACTION_SUBMIT.into(),
+                cap::ACTION_STATUS.into(),
+                cap::ACTION_CANCEL.into(),
+            ]);
+            d
+        }
+        fn get_frontier(&self, _scope: &str) -> Result<Frontier> {
+            Ok(Frontier {
+                revision: Revision(format!("r{}", self.rev)),
+                cursor: 0,
+                tick: self.tick,
+            })
+        }
+        fn query_at(&self, _: Option<&Frontier>, _: &Value, _: &Observer) -> Result<ProjectionPage> {
+            Ok(ProjectionPage {
+                frontier: self.get_frontier("world")?,
+                items: Vec::new(),
+            })
+        }
+        fn read_events(
+            &self,
+            _: &str,
+            after: Cursor,
+            _: Option<Cursor>,
+            _: &nexus::EventFilter,
+            _: &Observer,
+            _: usize,
+        ) -> Result<nexus::provider::EventPage> {
+            Ok(nexus::provider::EventPage {
+                events: Vec::new(),
+                next_cursor: after,
+                frontier: self.get_frontier("world")?,
+            })
+        }
+        fn submit(&mut self, intent: &Intent) -> Result<Receipt> {
+            self.submits.push(intent.operation_id.clone());
+            let r = Receipt::new(&intent.operation_id, Status::Queued);
+            self.receipts.insert(intent.operation_id.clone(), r.clone());
+            self.queued
+                .insert(intent.operation_id.clone(), (self.tick + 3, self.next_terminal));
+            Ok(r)
+        }
+        fn status(&self, operation_id: &str) -> Result<Receipt> {
+            self.receipts.get(operation_id).cloned().ok_or_else(|| {
+                NexusError::new(ErrorCode::UnknownReference, format!("unknown {operation_id}"))
+            })
+        }
+        fn cancel(&mut self, operation_id: &str, reason: &str) -> Result<Receipt> {
+            self.cancels.push((operation_id.into(), reason.into()));
+            if self.fail_cancel_once {
+                self.fail_cancel_once = false;
+                return Err(NexusError::new(
+                    ErrorCode::ProviderUnavailable,
+                    "transient cancel fault",
+                ));
+            }
+            if !self.supports_cancel {
+                return Err(NexusError::new(ErrorCode::Unsupported, "cancel unsupported"));
+            }
+            let Some(cur) = self.receipts.get(operation_id) else {
+                return Err(NexusError::new(ErrorCode::UnknownReference, operation_id));
+            };
+            if cur.status.is_terminal() {
+                return Err(NexusError::new(ErrorCode::InvalidTransition, "already terminal"));
+            }
+            self.queued.remove(operation_id);
+            let r = Receipt::new(operation_id, Status::Cancelled);
+            self.receipts.insert(operation_id.into(), r.clone());
+            Ok(r)
+        }
+    }
+    impl Advance for LifecycleWorld {
+        fn advance_to(&mut self, target: Tick, _budget: usize) -> Result<Frontier> {
+            self.tick = target;
+            self.rev += 1;
+            let done: Vec<(String, Status)> = self
+                .queued
+                .iter()
+                .filter(|(_, (due, _))| self.tick >= *due)
+                .map(|(op, (_, st))| (op.clone(), *st))
+                .collect();
+            for (op, st) in done {
+                self.queued.remove(&op);
+                self.receipts.insert(op.clone(), Receipt::new(&op, st));
+            }
+            self.get_frontier("world")
+        }
+    }
+
+    #[derive(Clone, Default)]
+    struct LifecycleNarrative {
+        /// request_id -> (status, correlation_id, include_in_pending_when_cancel_requested)
+        outbox: BTreeMap<String, (NarrativeRequestStatus, String, bool)>,
+        inputs: Vec<(String, String, Value)>,
+        applied_completions: usize,
+    }
+    impl LifecycleNarrative {
+        fn add(&mut self, id: &str, corr: &str, emit_cancel_status: bool) {
+            self.outbox.insert(
+                id.into(),
+                (NarrativeRequestStatus::Pending, corr.into(), emit_cancel_status),
+            );
+        }
+        fn request_cancel(&mut self, id: &str) {
+            if let Some(entry) = self.outbox.get_mut(id) {
+                entry.0 = NarrativeRequestStatus::CancelRequested;
+            }
+        }
+    }
+    impl NarrativeRunner for LifecycleNarrative {
+        fn run_epoch(&mut self, _: &dyn Provider, _: &Observer, _: usize) -> Result<Value> {
+            Ok(Value::map([("ok", true.into())]))
+        }
+        fn pending_requests(&self) -> Vec<Value> {
+            self.outbox
+                .iter()
+                .filter(|(_, (st, _, emit_cr))| {
+                    !st.is_terminal()
+                        && (*st != NarrativeRequestStatus::CancelRequested || *emit_cr)
+                })
+                .map(|(id, (st, corr, _))| {
+                    Value::map([
+                        ("request_id", id.as_str().into()),
+                        ("target_adapter", "world".into()),
+                        ("action_type", "example:work".into()),
+                        ("correlation_id", corr.as_str().into()),
+                        ("status", st.as_str().into()),
+                        ("parameters", Value::Map(BTreeMap::new())),
+                    ])
+                })
+                .collect()
+        }
+        fn submit_narrative_input(
+            &mut self,
+            op_id: &str,
+            input_type: &str,
+            payload: Value,
+        ) -> Result<Receipt> {
+            self.inputs
+                .push((op_id.into(), input_type.into(), payload.clone()));
+            let rid = payload
+                .get("request_id")
+                .and_then(Value::as_str)
+                .unwrap_or_default();
+            if input_type == INPUT_RECORD_REQUEST_DISPATCHED {
+                if let Some(e) = self.outbox.get_mut(rid) {
+                    if e.0 == NarrativeRequestStatus::Pending {
+                        e.0 = NarrativeRequestStatus::Dispatched;
+                    }
+                }
+            } else if input_type == INPUT_RECORD_REQUEST_ACK {
+                if let Some(e) = self.outbox.get_mut(rid) {
+                    if !e.0.is_terminal() && e.0 != NarrativeRequestStatus::CancelRequested {
+                        e.0 = NarrativeRequestStatus::Acknowledged;
+                    }
+                }
+            } else if input_type == INPUT_RECORD_TASK_RESULT {
+                let st_str = payload
+                    .get("status")
+                    .and_then(Value::as_str)
+                    .unwrap_or("failed");
+                if let Some(next) = NarrativeRequestStatus::parse(st_str) {
+                    if let Some(e) = self.outbox.get_mut(rid) {
+                        if !e.0.is_terminal() {
+                            e.0 = next;
+                            if next == NarrativeRequestStatus::Completed {
+                                self.applied_completions += 1;
+                            }
+                        }
+                    }
+                }
+            }
+            Ok(Receipt::new(op_id, Status::Completed))
+        }
+    }
+
+    let slots = Slots {
+        clock: "host:clock".into(),
+        world: Some("ext:world".into()),
+        narrative: Some("narrative:1".into()),
+        ..Slots::default()
+    };
+    let obs = Observer::unrestricted("coord");
+
+    // Scenario A: Pending -> Dispatched -> (save/restore) -> Acknowledged -> (save/restore) -> Completed.
+    let mut w = LifecycleWorld::new();
+    let mut comp = Composition::new("sess:lc", &slots, &[&w]).unwrap();
+    let mut nar = LifecycleNarrative::default();
+    nar.add("req:ok", "corr:ok", false);
+
+    // Tick 1: B6 submits to world and reports Dispatched to narrative.
+    comp.step_tick(&mut w, None, Some(&mut nar), &obs, 1, 100)
+        .unwrap();
+    assert_eq!(
+        comp.narrative_request_status("req:ok"),
+        Some(NarrativeRequestStatus::Dispatched)
+    );
+    assert_eq!(nar.outbox["req:ok"].0, NarrativeRequestStatus::Dispatched);
+    assert!(nar
+        .inputs
+        .iter()
+        .any(|(_, ty, p)| ty == INPUT_RECORD_REQUEST_DISPATCHED
+            && p.get("request_id").and_then(Value::as_str) == Some("req:ok")));
+
+    // Save/restore while Dispatched.
+    let cp_disp = comp.checkpoint();
+    let mut comp_r = Composition::new("sess:lc", &slots, &[&w]).unwrap();
+    comp_r.restore(&cp_disp).unwrap();
+    assert_eq!(
+        comp_r.narrative_request_status("req:ok"),
+        Some(NarrativeRequestStatus::Dispatched)
+    );
+
+    // Tick 2: still queued (due at tick 4) -> B4 transitions Dispatched -> Acknowledged and reports Ack.
+    let mut w_r = w.clone();
+    let mut nar_r = nar.clone();
+    comp.step_tick(&mut w, None, Some(&mut nar), &obs, 2, 100)
+        .unwrap();
+    comp_r
+        .step_tick(&mut w_r, None, Some(&mut nar_r), &obs, 2, 100)
+        .unwrap();
+    assert_eq!(
+        comp.narrative_request_status("req:ok"),
+        Some(NarrativeRequestStatus::Acknowledged)
+    );
+    assert_eq!(
+        comp_r.narrative_request_status("req:ok"),
+        Some(NarrativeRequestStatus::Acknowledged)
+    );
+    assert_eq!(nar.outbox["req:ok"].0, NarrativeRequestStatus::Acknowledged);
+    assert!(nar
+        .inputs
+        .iter()
+        .any(|(_, ty, p)| ty == INPUT_RECORD_REQUEST_ACK
+            && p.get("request_id").and_then(Value::as_str) == Some("req:ok")));
+
+    // Tick 3 & 4: completes at tick 4 B4; terminal Completed survives checkpoint/restore.
+    for t in 3..=4 {
+        comp.step_tick(&mut w, None, Some(&mut nar), &obs, t, 100)
+            .unwrap();
+        comp_r
+            .step_tick(&mut w_r, None, Some(&mut nar_r), &obs, t, 100)
+            .unwrap();
+    }
+    assert_eq!(
+        comp.narrative_request_status("req:ok"),
+        Some(NarrativeRequestStatus::Completed)
+    );
+    assert_eq!(
+        comp_r.narrative_request_status("req:ok"),
+        Some(NarrativeRequestStatus::Completed)
+    );
+    assert_eq!(nar.applied_completions, 1);
+    assert_eq!(w.submits.len(), 1);
+
+    // Scenario B: OMEN-style withdrawal (narrative drops CancelRequested from pending_requests) AND explicit
+    // `status: cancel_requested`, with transient cancel fault surviving checkpoint/restore, then late result refused!
+    let mut w2 = LifecycleWorld::new();
+    let mut comp2 = Composition::new("sess:cancel", &slots, &[&w2]).unwrap();
+    let mut nar2 = LifecycleNarrative::default();
+    // req:drop omits cancel_requested from pending_requests (OMEN's shape); req:explicit emits cancel_requested.
+    nar2.add("req:drop", "corr:drop", false);
+    nar2.add("req:explicit", "corr:explicit", true);
+    comp2
+        .step_tick(&mut w2, None, Some(&mut nar2), &obs, 1, 100)
+        .unwrap();
+    assert_eq!(
+        comp2.narrative_request_status("req:drop"),
+        Some(NarrativeRequestStatus::Dispatched)
+    );
+    assert_eq!(
+        comp2.narrative_request_status("req:explicit"),
+        Some(NarrativeRequestStatus::Dispatched)
+    );
+
+    // Narrative invalidates/cancels both requests; first cancel hits transient fault so CancelRequested must persist!
+    nar2.request_cancel("req:drop");
+    nar2.request_cancel("req:explicit");
+    w2.fail_cancel_once = true;
+    comp2
+        .step_tick(&mut w2, None, Some(&mut nar2), &obs, 2, 100)
+        .unwrap();
+    assert!(
+        w2.cancels
+            .iter()
+            .any(|(op, r)| op == "sess:cancel:request:req:drop" && r == NARRATIVE_CANCEL_REASON),
+        "OMEN-style withdrawal must dispatch Provider::cancel to the world: {:?}",
+        w2.cancels
+    );
+    assert!(
+        w2.cancels.iter().any(|(op, r)| op == "sess:cancel:request:req:explicit"
+            && r == NARRATIVE_CANCEL_REASON),
+        "explicit cancel_requested must dispatch Provider::cancel to the world: {:?}",
+        w2.cancels
+    );
+    assert_eq!(
+        comp2.narrative_request_status("req:drop"),
+        Some(NarrativeRequestStatus::CancelRequested),
+        "transient cancel fault keeps CancelRequested for retry"
+    );
+    assert_eq!(
+        comp2.narrative_request_status("req:explicit"),
+        Some(NarrativeRequestStatus::Cancelled),
+        "second cancel succeeded immediately"
+    );
+
+    // Save/restore while req:drop is CancelRequested and req:explicit is terminal Cancelled!
+    let cp2 = comp2.checkpoint();
+    let mut w2_r = w2.clone();
+    let mut comp2_r = Composition::new("sess:cancel", &slots, &[&w2_r]).unwrap();
+    comp2_r.restore(&cp2).unwrap();
+    assert_eq!(
+        comp2_r.narrative_request_status("req:drop"),
+        Some(NarrativeRequestStatus::CancelRequested),
+        "CancelRequested must survive checkpoint/restore"
+    );
+    assert_eq!(
+        comp2_r.narrative_request_status("req:explicit"),
+        Some(NarrativeRequestStatus::Cancelled),
+        "terminal Cancelled must survive checkpoint/restore"
+    );
+
+    // Tick 3 after restore: req:drop retries Provider::cancel and reaches Cancelled!
+    let mut nar2_r = nar2.clone();
+    comp2_r
+        .step_tick(&mut w2_r, None, Some(&mut nar2_r), &obs, 3, 100)
+        .unwrap();
+    assert_eq!(
+        comp2_r.narrative_request_status("req:drop"),
+        Some(NarrativeRequestStatus::Cancelled)
+    );
+    assert_eq!(nar2_r.outbox["req:drop"].0, NarrativeRequestStatus::Cancelled);
+    assert_eq!(nar2_r.applied_completions, 0);
+
+    // Late result after terminal Cancelled (via direct API AND re-listed request) is refused without repeating effects!
+    let late_err = comp2_r
+        .record_narrative_result(
+            Some(&mut nar2_r),
+            "req:drop",
+            NarrativeRequestStatus::Completed,
+            Value::map([("late", true.into())]),
+        )
+        .expect_err("late result after cancellation must be refused");
+    assert_eq!(late_err.code, ErrorCode::InvalidTransition);
+    assert_eq!(nar2_r.applied_completions, 0, "no repeated completion effect");
+    // Re-presenting a cancelled request_id in pending_requests does NOT re-submit to world.
+    let submits_before = w2_r.submits.len();
+    nar2_r.outbox.insert(
+        "req:drop".into(),
+        (NarrativeRequestStatus::Pending, "corr:drop".into(), false),
+    );
+    let rep_late = comp2_r
+        .step_tick(&mut w2_r, None, Some(&mut nar2_r), &obs, 4, 100)
+        .unwrap();
+    assert_eq!(w2_r.submits.len(), submits_before, "cancelled request must never re-submit");
+    assert!(rep_late.routed_requests.iter().any(|r| {
+        r.get("request_id").and_then(Value::as_str) == Some("req:drop")
+            && r.get("outcome").and_then(Value::as_str) == Some("INVALID_TRANSITION")
+            && r.get("status").and_then(Value::as_str) == Some("cancelled")
+    }));
+
+    // Scenario C: World does NOT support cancel -> CancelRequested stays pending until world completes late ->
+    // late world completion is refused (narrative receives `cancelled`, NEVER `completed`, zero completion effects!).
+    let mut w3 = LifecycleWorld::new();
+    w3.supports_cancel = false;
+    let mut comp3 = Composition::new("sess:late", &slots, &[&w3]).unwrap();
+    let mut nar3 = LifecycleNarrative::default();
+    nar3.add("req:nocancel", "corr:nc", true);
+    comp3
+        .step_tick(&mut w3, None, Some(&mut nar3), &obs, 1, 100)
+        .unwrap();
+    // Host cancels via public API while world cannot cancel; request stays CancelRequested across save/restore.
+    let c_val = comp3
+        .cancel_narrative_request(&mut w3, Some(&mut nar3), "req:nocancel", "host_cancelled")
+        .unwrap();
+    assert_eq!(c_val.get("status").and_then(Value::as_str), Some("cancel_requested"));
+    let cp3 = comp3.checkpoint();
+    let mut w3_r = w3.clone();
+    let mut comp3_r = Composition::new("sess:late", &slots, &[&w3_r]).unwrap();
+    comp3_r.restore(&cp3).unwrap();
+    let mut nar3_r = nar3.clone();
+    for t in 2..=4 {
+        comp3_r
+            .step_tick(&mut w3_r, None, Some(&mut nar3_r), &obs, t, 100)
+            .unwrap();
+    }
+    assert_eq!(
+        comp3_r.narrative_request_status("req:nocancel"),
+        Some(NarrativeRequestStatus::Cancelled),
+        "late world completion after CancelRequested must resolve as Cancelled, not Completed"
+    );
+    assert_eq!(nar3_r.applied_completions, 0, "late completion must not trigger completion effect");
+
+    // Scenario D: Failed -> Retry (new request_id), Expired terminal disposition, and restore-boundary reconciliation
+    // (`reconcile_narrative_outbox` for a narrative outbox entry already committed at the world but absent from
+    // `Composition::outstanding_requests`, OMEN §27.3 step 6).
+    let mut w4 = LifecycleWorld::new();
+    w4.next_terminal = Status::Failed;
+    let mut comp4 = Composition::new("sess:retry", &slots, &[&w4]).unwrap();
+    let mut nar4 = LifecycleNarrative::default();
+    nar4.add("req:try1", "corr:retry", false);
+    for t in 1..=4 {
+        comp4
+            .step_tick(&mut w4, None, Some(&mut nar4), &obs, t, 100)
+            .unwrap();
+    }
+    assert_eq!(
+        comp4.narrative_request_status("req:try1"),
+        Some(NarrativeRequestStatus::Failed)
+    );
+    // Retry under a new request_id (OMEN §16.2) plus an expired request: both survive checkpoint/restore.
+    w4.next_terminal = Status::Completed;
+    nar4.add("req:try2", "corr:retry", false);
+    comp4
+        .step_tick(&mut w4, None, Some(&mut nar4), &obs, 5, 100)
+        .unwrap();
+    w4.next_terminal = Status::Expired;
+    nar4.add("req:exp", "corr:exp", false);
+    comp4
+        .step_tick(&mut w4, None, Some(&mut nar4), &obs, 6, 100)
+        .unwrap();
+    let cp4 = comp4.checkpoint();
+    let mut w4_r = w4.clone();
+    let mut comp4_r = Composition::new("sess:retry", &slots, &[&w4_r]).unwrap();
+    comp4_r.restore(&cp4).unwrap();
+    let mut nar4_r = nar4.clone();
+    for t in 7..=9 {
+        comp4_r
+            .step_tick(&mut w4_r, None, Some(&mut nar4_r), &obs, t, 100)
+            .unwrap();
+    }
+    assert_eq!(
+        comp4_r.narrative_request_status("req:try1"),
+        Some(NarrativeRequestStatus::Failed)
+    );
+    assert_eq!(
+        comp4_r.narrative_request_status("req:try2"),
+        Some(NarrativeRequestStatus::Completed)
+    );
+    assert_eq!(
+        comp4_r.narrative_request_status("req:exp"),
+        Some(NarrativeRequestStatus::Expired)
+    );
+
+    // Restore-boundary receipt-store reconciliation (OMEN §27.3 step 6):
+    // Crash occurred after world committed `sess:rec27:request:req:orphan`, while restored Composition has empty
+    // outstanding_requests and restored narrative still lists `req:orphan` as Dispatched!
+    let mut w5 = LifecycleWorld::new();
+    let orphan_op = "sess:rec27:request:req:orphan";
+    w5.receipts
+        .insert(orphan_op.into(), Receipt::new(orphan_op, Status::Completed));
+    let mut comp5 = Composition::new("sess:rec27", &slots, &[&w5]).unwrap();
+    let mut nar5 = LifecycleNarrative::default();
+    nar5.outbox.insert(
+        "req:orphan".into(),
+        (NarrativeRequestStatus::Dispatched, "corr:orphan".into(), false),
+    );
+    let reconciled = comp5
+        .reconcile_narrative_outbox(&mut w5, &mut nar5)
+        .unwrap();
+    assert_eq!(reconciled.len(), 1, "{reconciled:?}");
+    assert_eq!(
+        comp5.narrative_request_status("req:orphan"),
+        Some(NarrativeRequestStatus::Completed)
+    );
+    assert_eq!(nar5.outbox["req:orphan"].0, NarrativeRequestStatus::Completed);
+    assert_eq!(nar5.applied_completions, 1);
+    assert!(w5.submits.is_empty(), "reconciliation must NEVER duplicate world.submit");
+
+    // Also prove automatic B6 reconciliation when a restored narrative still lists a `dispatched` outbox entry
+    // that the world already finished (without even calling `reconcile_narrative_outbox` explicitly), AND prove
+    // that a non-OMEN narrative returning `Unsupported` for `core:record_request_dispatched` still runs (Rule 1).
+    let mut w6 = LifecycleWorld::new();
+    let op6 = "sess:recb6:request:req:auto";
+    w6.receipts.insert(op6.into(), Receipt::new(op6, Status::Completed));
+    let mut comp6 = Composition::new("sess:recb6", &slots, &[&w6]).unwrap();
+    let mut nar6 = LifecycleNarrative::default();
+    nar6.outbox.insert(
+        "req:auto".into(),
+        (NarrativeRequestStatus::Dispatched, "corr:auto".into(), false),
+    );
+    comp6
+        .step_tick(&mut w6, None, Some(&mut nar6), &obs, 1, 100)
+        .unwrap();
+    assert!(w6.submits.is_empty(), "B6 must reconcile Dispatched entry without re-submitting");
+    assert_eq!(comp6.narrative_request_status("req:auto"), Some(NarrativeRequestStatus::Completed));
+    assert_eq!(nar6.applied_completions, 1);
+
+    struct NoDispatchSupportNar {
+        open: Vec<Value>,
+        completed: usize,
+    }
+    impl NarrativeRunner for NoDispatchSupportNar {
+        fn run_epoch(&mut self, _: &dyn Provider, _: &Observer, _: usize) -> Result<Value> {
+            Ok(Value::Null)
+        }
+        fn pending_requests(&self) -> Vec<Value> {
+            self.open.clone()
+        }
+        fn submit_narrative_input(
+            &mut self,
+            op_id: &str,
+            input_type: &str,
+            payload: Value,
+        ) -> Result<Receipt> {
+            if input_type == INPUT_RECORD_REQUEST_DISPATCHED || input_type == INPUT_RECORD_REQUEST_ACK {
+                return Err(NexusError::new(ErrorCode::Unsupported, "lifecycle inputs optional"));
+            }
+            if input_type == INPUT_RECORD_TASK_RESULT {
+                if let Some(rid) = payload.get("request_id").and_then(Value::as_str) {
+                    self.open.retain(|r| r.get("request_id").and_then(Value::as_str) != Some(rid));
+                }
+                self.completed += 1;
+            }
+            Ok(Receipt::new(op_id, Status::Completed))
+        }
+    }
+    let mut w7 = LifecycleWorld::new();
+    let mut comp7 = Composition::new("sess:opt", &slots, &[&w7]).unwrap();
+    let mut nar7 = NoDispatchSupportNar {
+        open: vec![Value::map([
+            ("request_id", "req:opt".into()),
+            ("target_adapter", "world".into()),
+            ("action_type", "example:work".into()),
+            ("parameters", Value::Map(BTreeMap::new())),
+        ])],
+        completed: 0,
+    };
+    for t in 1..=4 {
+        comp7.step_tick(&mut w7, None, Some(&mut nar7), &obs, t, 100).unwrap();
+    }
+    assert_eq!(nar7.completed, 1, "Rule 1: non-OMEN narrative returning Unsupported for dispatch/ack runs unchanged");
 }

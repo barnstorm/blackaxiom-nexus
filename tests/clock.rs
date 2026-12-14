@@ -82,7 +82,11 @@ impl ClockWorld {
 impl Provider for ClockWorld {
     fn describe(&self) -> ServiceDescriptor {
         let mut d = ServiceDescriptor::new(&self.id, "clock_world", "0.1.0");
-        d.authority_scopes = vec![family::ENTITIES.into(), family::FACTS.into(), family::HISTORY.into()];
+        d.authority_scopes = vec![
+            family::ENTITIES.into(),
+            family::FACTS.into(),
+            family::HISTORY.into(),
+        ];
         d.capabilities = BTreeSet::from([
             cap::STATE_QUERY.into(),
             cap::HISTORY_READ.into(),
@@ -98,8 +102,16 @@ impl Provider for ClockWorld {
         Ok(self.frontier())
     }
 
-    fn query_at(&self, _frontier: Option<&Frontier>, _query: &Value, _observer: &Observer) -> Result<ProjectionPage> {
-        Ok(ProjectionPage { frontier: self.frontier(), items: Vec::new() })
+    fn query_at(
+        &self,
+        _frontier: Option<&Frontier>,
+        _query: &Value,
+        _observer: &Observer,
+    ) -> Result<ProjectionPage> {
+        Ok(ProjectionPage {
+            frontier: self.frontier(),
+            items: Vec::new(),
+        })
     }
 
     fn read_events(
@@ -114,12 +126,20 @@ impl Provider for ClockWorld {
         let events: Vec<Event> = self
             .events
             .iter()
-            .filter(|e| e.sequence > cursor && filter.matches(e) && nexus::provider::event_readable(e, observer))
+            .filter(|e| {
+                e.sequence > cursor
+                    && filter.matches(e)
+                    && nexus::provider::event_readable(e, observer)
+            })
             .take(limit)
             .cloned()
             .collect();
         let next_cursor = events.last().map(|e| e.sequence).unwrap_or(cursor);
-        Ok(EventPage { frontier: self.frontier(), events, next_cursor })
+        Ok(EventPage {
+            frontier: self.frontier(),
+            events,
+            next_cursor,
+        })
     }
 
     fn submit(&mut self, intent: &Intent) -> Result<Receipt> {
@@ -131,17 +151,23 @@ impl Provider for ClockWorld {
             self.queued.push(intent.clone());
             return Ok(r);
         }
-        self.emit(self.tick, &intent.action_type, Some(intent.operation_id.clone()));
+        self.emit(
+            self.tick,
+            &intent.action_type,
+            Some(intent.operation_id.clone()),
+        );
         let r = Receipt::new(&intent.operation_id, Status::Completed);
         self.receipts.insert(intent.operation_id.clone(), r.clone());
         Ok(r)
     }
 
     fn status(&self, operation_id: &str) -> Result<Receipt> {
-        self.receipts
-            .get(operation_id)
-            .cloned()
-            .ok_or_else(|| NexusError::new(ErrorCode::UnknownReference, format!("unknown op {operation_id}")))
+        self.receipts.get(operation_id).cloned().ok_or_else(|| {
+            NexusError::new(
+                ErrorCode::UnknownReference,
+                format!("unknown op {operation_id}"),
+            )
+        })
     }
 }
 
@@ -152,11 +178,16 @@ impl Advance for ClockWorld {
             self.tick += 1;
             let t = self.tick;
             self.emit(t, "world:tick", None);
-            let (due, later): (Vec<Intent>, Vec<Intent>) = std::mem::take(&mut self.queued).into_iter().partition(|i| t > i.effective_tick.unwrap_or(0));
+            let (due, later): (Vec<Intent>, Vec<Intent>) = std::mem::take(&mut self.queued)
+                .into_iter()
+                .partition(|i| t > i.effective_tick.unwrap_or(0));
             self.queued = later;
             for intent in due {
                 self.emit(t, &intent.action_type, Some(intent.operation_id.clone()));
-                self.receipts.insert(intent.operation_id.clone(), Receipt::new(&intent.operation_id, Status::Completed));
+                self.receipts.insert(
+                    intent.operation_id.clone(),
+                    Receipt::new(&intent.operation_id, Status::Completed),
+                );
             }
             if let Some(inputs) = self.scheduled_inputs.get(&t).cloned() {
                 for ev in inputs {
@@ -177,7 +208,10 @@ impl Checkpoint for ClockWorld {
         Ok(Value::map([
             ("tick", self.tick.into()),
             ("rev", (self.rev as i64).into()),
-            ("events", Value::List(self.events.iter().map(Event::to_value).collect())),
+            (
+                "events",
+                Value::List(self.events.iter().map(Event::to_value).collect()),
+            ),
         ]))
     }
 
@@ -193,12 +227,22 @@ struct TrackingAgency {
 
 impl TrackingAgency {
     fn new() -> Self {
-        TrackingAgency { ran_ticks: Vec::new(), observed_sequences: Vec::new() }
+        TrackingAgency {
+            ran_ticks: Vec::new(),
+            observed_sequences: Vec::new(),
+        }
     }
 }
 
 impl DecisionCollector for TrackingAgency {
-    fn collect_decisions(&mut self, _tx_id: &str, tick: Tick, _world: &dyn Provider, _observer: &Observer, _budget: usize) -> Result<Vec<Intent>> {
+    fn collect_decisions(
+        &mut self,
+        _tx_id: &str,
+        tick: Tick,
+        _world: &dyn Provider,
+        _observer: &Observer,
+        _budget: usize,
+    ) -> Result<Vec<Intent>> {
         self.ran_ticks.push(tick);
         Ok(Vec::new())
     }
@@ -212,7 +256,8 @@ impl DecisionCollector for TrackingAgency {
     }
 
     fn observe_events(&mut self, events: &[Event]) -> Result<()> {
-        self.observed_sequences.extend(events.iter().map(|e| e.sequence));
+        self.observed_sequences
+            .extend(events.iter().map(|e| e.sequence));
         Ok(())
     }
 
@@ -233,16 +278,35 @@ struct TrackingNarrative {
 
 impl TrackingNarrative {
     fn new() -> Self {
-        TrackingNarrative { ran_ticks: Vec::new(), cursor: 0, observed_sequences: Vec::new(), requests: Vec::new(), results: Vec::new() }
+        TrackingNarrative {
+            ran_ticks: Vec::new(),
+            cursor: 0,
+            observed_sequences: Vec::new(),
+            requests: Vec::new(),
+            results: Vec::new(),
+        }
     }
 }
 
 impl NarrativeRunner for TrackingNarrative {
-    fn run_epoch(&mut self, world: &dyn Provider, observer: &Observer, budget: usize) -> Result<Value> {
+    fn run_epoch(
+        &mut self,
+        world: &dyn Provider,
+        observer: &Observer,
+        budget: usize,
+    ) -> Result<Value> {
         let f = world.get_frontier(nexus::journal::WORLD)?;
         self.ran_ticks.push(f.tick);
-        let page = world.read_events(nexus::journal::WORLD, self.cursor, None, &nexus::EventFilter::any(), observer, budget)?;
-        self.observed_sequences.extend(page.events.iter().map(|e| e.sequence));
+        let page = world.read_events(
+            nexus::journal::WORLD,
+            self.cursor,
+            None,
+            &nexus::EventFilter::any(),
+            observer,
+            budget,
+        )?;
+        self.observed_sequences
+            .extend(page.events.iter().map(|e| e.sequence));
         self.cursor = page.next_cursor;
         Ok(Value::map([("tick", f.tick.into())]))
     }
@@ -251,9 +315,22 @@ impl NarrativeRunner for TrackingNarrative {
         self.requests.clone()
     }
 
-    fn submit_narrative_input(&mut self, op_id: &str, _input_type: &str, payload: Value) -> Result<Receipt> {
-        let id = payload.get("request_id").and_then(Value::as_str).unwrap_or_default().to_string();
-        self.requests.retain(|r| r.get("request_id").and_then(Value::as_str) != Some(id.as_str()));
+    fn submit_narrative_input(
+        &mut self,
+        op_id: &str,
+        input_type: &str,
+        payload: Value,
+    ) -> Result<Receipt> {
+        if input_type != nexus::contract::INPUT_RECORD_TASK_RESULT {
+            return Ok(Receipt::new(op_id, Status::Completed));
+        }
+        let id = payload
+            .get("request_id")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_string();
+        self.requests
+            .retain(|r| r.get("request_id").and_then(Value::as_str) != Some(id.as_str()));
         self.results.push(payload);
         Ok(Receipt::new(op_id, Status::Completed))
     }
@@ -280,14 +357,34 @@ fn three_parts_with_intervals_one_three_and_two_miss_no_committed_event() {
     let mut narrative = TrackingNarrative::new();
 
     for t in 1..=6 {
-        comp.step_tick(&mut world, Some(&mut agency), Some(&mut narrative), &obs, t, 100).unwrap();
+        comp.step_tick(
+            &mut world,
+            Some(&mut agency),
+            Some(&mut narrative),
+            &obs,
+            t,
+            100,
+        )
+        .unwrap();
     }
 
     assert_eq!(world.tick, 6);
     assert_eq!(agency.ran_ticks, vec![3, 6], "agency runs every 3 ticks");
-    assert_eq!(narrative.ran_ticks, vec![2, 4, 6], "narrative runs every 2 ticks");
-    assert_eq!(agency.observed_sequences, vec![1, 2, 3, 4, 5, 6], "agency missed no committed event");
-    assert_eq!(narrative.observed_sequences, vec![1, 2, 3, 4, 5, 6], "narrative missed no committed event");
+    assert_eq!(
+        narrative.ran_ticks,
+        vec![2, 4, 6],
+        "narrative runs every 2 ticks"
+    );
+    assert_eq!(
+        agency.observed_sequences,
+        vec![1, 2, 3, 4, 5, 6],
+        "agency missed no committed event"
+    );
+    assert_eq!(
+        narrative.observed_sequences,
+        vec![1, 2, 3, 4, 5, 6],
+        "narrative missed no committed event"
+    );
 }
 
 #[test]
@@ -310,28 +407,95 @@ fn a_wake_runs_a_part_before_its_interval() {
     let mut narrative = TrackingNarrative::new();
 
     // Tick 1: neither due.
-    comp.step_tick(&mut world, Some(&mut agency), Some(&mut narrative), &obs, 1, 100).unwrap();
+    comp.step_tick(
+        &mut world,
+        Some(&mut agency),
+        Some(&mut narrative),
+        &obs,
+        1,
+        100,
+    )
+    .unwrap();
     assert!(agency.ran_ticks.is_empty());
     assert!(narrative.ran_ticks.is_empty());
 
     // Wake agency before tick 2.
     comp.wake(ScheduledPart::Agency, "urgent_threat");
-    comp.step_tick(&mut world, Some(&mut agency), Some(&mut narrative), &obs, 2, 100).unwrap();
-    assert_eq!(agency.ran_ticks, vec![2], "wake ran agency before interval 5");
-    assert_eq!(agency.observed_sequences, vec![1, 2], "the woken agency is shown what waited for it (tick 1's event) and tick 2's");
-    assert!(narrative.ran_ticks.is_empty(), "unwoken narrative stayed idle");
+    comp.step_tick(
+        &mut world,
+        Some(&mut agency),
+        Some(&mut narrative),
+        &obs,
+        2,
+        100,
+    )
+    .unwrap();
+    assert_eq!(
+        agency.ran_ticks,
+        vec![2],
+        "wake ran agency before interval 5"
+    );
+    assert_eq!(
+        agency.observed_sequences,
+        vec![1, 2],
+        "the woken agency is shown what waited for it (tick 1's event) and tick 2's"
+    );
+    assert!(
+        narrative.ran_ticks.is_empty(),
+        "unwoken narrative stayed idle"
+    );
 
     // Tick 3: wake was consumed; wake narrative instead.
     comp.wake(ScheduledPart::Narrative, "milestone_triggered");
-    comp.step_tick(&mut world, Some(&mut agency), Some(&mut narrative), &obs, 3, 100).unwrap();
-    assert_eq!(agency.ran_ticks, vec![2], "agency did not run again after wake consumed");
-    assert_eq!(narrative.ran_ticks, vec![3], "wake ran narrative before interval 5");
-    assert_eq!(narrative.observed_sequences, vec![1, 2, 3], "the woken narrative reads every event committed while it waited");
-    assert_eq!(agency.observed_sequences, vec![1, 2], "the agency, not woken, is shown nothing more until its next run");
+    comp.step_tick(
+        &mut world,
+        Some(&mut agency),
+        Some(&mut narrative),
+        &obs,
+        3,
+        100,
+    )
+    .unwrap();
+    assert_eq!(
+        agency.ran_ticks,
+        vec![2],
+        "agency did not run again after wake consumed"
+    );
+    assert_eq!(
+        narrative.ran_ticks,
+        vec![3],
+        "wake ran narrative before interval 5"
+    );
+    assert_eq!(
+        narrative.observed_sequences,
+        vec![1, 2, 3],
+        "the woken narrative reads every event committed while it waited"
+    );
+    assert_eq!(
+        agency.observed_sequences,
+        vec![1, 2],
+        "the agency, not woken, is shown nothing more until its next run"
+    );
 
     // Normal cadence resumes: at tick 5 the agency is due and is shown the events that waited since tick 2.
-    comp.step_tick(&mut world, Some(&mut agency), Some(&mut narrative), &obs, 4, 100).unwrap();
-    comp.step_tick(&mut world, Some(&mut agency), Some(&mut narrative), &obs, 5, 100).unwrap();
+    comp.step_tick(
+        &mut world,
+        Some(&mut agency),
+        Some(&mut narrative),
+        &obs,
+        4,
+        100,
+    )
+    .unwrap();
+    comp.step_tick(
+        &mut world,
+        Some(&mut agency),
+        Some(&mut narrative),
+        &obs,
+        5,
+        100,
+    )
+    .unwrap();
     assert_eq!(agency.ran_ticks, vec![2, 5]);
     assert_eq!(agency.observed_sequences, vec![1, 2, 3, 4, 5]);
     assert_eq!(narrative.ran_ticks, vec![3, 5]);
@@ -360,7 +524,8 @@ fn the_same_inputs_stepped_by_ones_by_twos_and_by_fives_give_one_world_hash() {
         let mut comp = Composition::new("sess:rate", &slots, &[&world]).unwrap();
         let mut t = step;
         while t <= 10 {
-            comp.step_tick(&mut world, None, None, &obs, t, 100).unwrap();
+            comp.step_tick(&mut world, None, None, &obs, t, 100)
+                .unwrap();
             t += step;
         }
         assert_eq!(world.tick, 10);
@@ -370,8 +535,14 @@ fn the_same_inputs_stepped_by_ones_by_twos_and_by_fives_give_one_world_hash() {
     let h1 = run_with_step(1);
     let h2 = run_with_step(2);
     let h5 = run_with_step(5);
-    assert_eq!(h1, h2, "step-by-1 and step-by-2 must yield identical world state hash");
-    assert_eq!(h1, h5, "step-by-1 and step-by-5 must yield identical world state hash");
+    assert_eq!(
+        h1, h2,
+        "step-by-1 and step-by-2 must yield identical world state hash"
+    );
+    assert_eq!(
+        h1, h5,
+        "step-by-1 and step-by-5 must yield identical world state hash"
+    );
 }
 
 #[test]
@@ -389,20 +560,27 @@ fn a_caller_that_is_not_the_clock_owner_is_refused() {
     let mut comp = Composition::new("sess:clk", &slots, &[&world]).unwrap();
 
     // No clock owner registered yet: step_tick works as before (rule 1).
-    comp.step_tick(&mut world, None, None, &obs, 1, 100).unwrap();
+    comp.step_tick(&mut world, None, None, &obs, 1, 100)
+        .unwrap();
     assert_eq!(world.tick, 1);
 
     // Register clock owner: non-owner and unauthenticated callers are refused with NotAuthorised.
     comp.coordinator.register_clock("host:clock");
-    let err = comp.step_tick_as("rogue:service", &mut world, None, None, &obs, 2, 100).unwrap_err();
+    let err = comp
+        .step_tick_as("rogue:service", &mut world, None, None, &obs, 2, 100)
+        .unwrap_err();
     assert_eq!(err.code, ErrorCode::NotAuthorised);
     assert_eq!(world.tick, 1, "refused caller must not advance world");
 
-    let err_unauth = comp.step_tick(&mut world, None, None, &obs, 2, 100).unwrap_err();
+    let err_unauth = comp
+        .step_tick(&mut world, None, None, &obs, 2, 100)
+        .unwrap_err();
     assert_eq!(err_unauth.code, ErrorCode::NotAuthorised);
 
     // Registered clock owner succeeds.
-    let rep = comp.step_tick_as("host:clock", &mut world, None, None, &obs, 2, 100).unwrap();
+    let rep = comp
+        .step_tick_as("host:clock", &mut world, None, None, &obs, 2, 100)
+        .unwrap();
     assert_eq!(rep.tick, 2);
     assert_eq!(world.tick, 2);
 }
@@ -441,29 +619,80 @@ fn a_lossy_tick_unit_mapping_for_a_deadline_is_refused() {
     };
     narrative.requests = vec![request("req:lossy", 7), request("req:exact", 10)];
 
-    let rep = comp.step_tick(&mut world, None, Some(&mut narrative), &obs, 5, 100).unwrap();
-    assert_eq!((rep.tick, world.tick, world.advance_calls), (5, 1, 1), "logical tick 5 is the world's tick 1");
+    let rep = comp
+        .step_tick(&mut world, None, Some(&mut narrative), &obs, 5, 100)
+        .unwrap();
+    assert_eq!(
+        (rep.tick, world.tick, world.advance_calls),
+        (5, 1, 1),
+        "logical tick 5 is the world's tick 1"
+    );
     assert_eq!(rep.world_frontier.as_ref().map(|f| f.tick), Some(1));
-    let lossy = rep.routed_requests.iter().find(|r| r.get("request_id").and_then(Value::as_str) == Some("req:lossy")).expect("the lossy request has an entry");
-    assert_eq!((lossy.get("outcome").and_then(Value::as_str), lossy.get("status").and_then(Value::as_str)), (Some("INVALID_SCHEMA"), Some("failed")), "{lossy:?}");
-    assert_eq!(narrative.results.len(), 1, "the narrative is told about the lossy request: {:?}", narrative.results);
+    let lossy = rep
+        .routed_requests
+        .iter()
+        .find(|r| r.get("request_id").and_then(Value::as_str) == Some("req:lossy"))
+        .expect("the lossy request has an entry");
+    assert_eq!(
+        (
+            lossy.get("outcome").and_then(Value::as_str),
+            lossy.get("status").and_then(Value::as_str)
+        ),
+        (Some("INVALID_SCHEMA"), Some("failed")),
+        "{lossy:?}"
+    );
+    assert_eq!(
+        narrative.results.len(),
+        1,
+        "the narrative is told about the lossy request: {:?}",
+        narrative.results
+    );
     let told = &narrative.results[0];
-    assert_eq!(told.get("request_id").and_then(Value::as_str), Some("req:lossy"));
+    assert_eq!(
+        told.get("request_id").and_then(Value::as_str),
+        Some("req:lossy")
+    );
     assert_eq!(told.get("status").and_then(Value::as_str), Some("failed"));
-    assert_eq!(told.get("result").and_then(|r| r.get("code")).and_then(Value::as_str), Some("INVALID_SCHEMA"));
-    assert_eq!(world.intents.len(), 1, "only the exact request reached the world");
+    assert_eq!(
+        told.get("result")
+            .and_then(|r| r.get("code"))
+            .and_then(Value::as_str),
+        Some("INVALID_SCHEMA")
+    );
+    assert_eq!(
+        world.intents.len(),
+        1,
+        "only the exact request reached the world"
+    );
     assert_eq!(world.intents[0].operation_id, "sess:tu:request:req:exact");
-    assert_eq!(world.intents[0].effective_tick, Some(2), "for the world's next tick, in its own unit");
+    assert_eq!(
+        world.intents[0].effective_tick,
+        Some(2),
+        "for the world's next tick, in its own unit"
+    );
 
     // A logical tick that is not one of the world's is refused with nothing changed: no tick, no advance.
-    let err = comp.step_tick(&mut world, None, Some(&mut narrative), &obs, 7, 100).unwrap_err();
+    let err = comp
+        .step_tick(&mut world, None, Some(&mut narrative), &obs, 7, 100)
+        .unwrap_err();
     assert_eq!(err.code, ErrorCode::InvalidSchema);
-    assert_eq!((comp.coordinator.tick(), world.tick, world.advance_calls), (5, 1, 1));
+    assert_eq!(
+        (comp.coordinator.tick(), world.tick, world.advance_calls),
+        (5, 1, 1)
+    );
 
     // The next tick commits: the refused request is not asked again and fails nothing.
-    let rep = comp.step_tick(&mut world, None, Some(&mut narrative), &obs, 10, 100).unwrap();
+    let rep = comp
+        .step_tick(&mut world, None, Some(&mut narrative), &obs, 10, 100)
+        .unwrap();
     assert_eq!((rep.tick, world.tick), (10, 2));
-    assert!(rep.routed_requests.iter().all(|r| r.get("request_id").and_then(Value::as_str) != Some("req:lossy")), "{:?}", rep.routed_requests);
+    assert!(
+        rep.routed_requests
+            .iter()
+            .all(|r| r.get("request_id").and_then(Value::as_str) != Some("req:lossy")),
+        "{:?}",
+        rep.routed_requests
+    );
     assert_eq!(world.intents.len(), 1);
 }
 
@@ -474,7 +703,14 @@ struct ActingAgency {
 }
 
 impl DecisionCollector for ActingAgency {
-    fn collect_decisions(&mut self, _tx_id: &str, tick: Tick, _world: &dyn Provider, _observer: &Observer, _budget: usize) -> Result<Vec<Intent>> {
+    fn collect_decisions(
+        &mut self,
+        _tx_id: &str,
+        tick: Tick,
+        _world: &dyn Provider,
+        _observer: &Observer,
+        _budget: usize,
+    ) -> Result<Vec<Intent>> {
         Ok(vec![Intent {
             operation_id: format!("op:{tick}"),
             issuer_id: "agency:1".into(),
@@ -498,7 +734,8 @@ impl DecisionCollector for ActingAgency {
         Ok(())
     }
     fn apply_outcome(&mut self, receipt: &Receipt) -> Result<()> {
-        self.outcomes.push((receipt.operation_id.clone(), receipt.status, receipt.code));
+        self.outcomes
+            .push((receipt.operation_id.clone(), receipt.status, receipt.code));
         Ok(())
     }
 }
@@ -515,25 +752,57 @@ fn a_provider_that_drives_its_own_clock_is_the_composition_s_clock_owner_or_is_r
     let mut world = ClockWorld::new("world:1");
     world.clock_mode = nexus::provider::ClockMode::OwnClock;
 
-    let host_clock = Slots { clock: "host:clock".into(), world: Some("world:1".into()), ..Slots::default() };
-    let err = Composition::new("sess:own", &host_clock, &[&world]).err().expect("a second clock is refused");
+    let host_clock = Slots {
+        clock: "host:clock".into(),
+        world: Some("world:1".into()),
+        ..Slots::default()
+    };
+    let err = Composition::new("sess:own", &host_clock, &[&world])
+        .err()
+        .expect("a second clock is refused");
     assert_eq!(err.code, ErrorCode::NotAuthorised);
-    assert!(err.message.contains("world:1") && err.message.contains("host:clock"), "{}", err.message);
+    assert!(
+        err.message.contains("world:1") && err.message.contains("host:clock"),
+        "{}",
+        err.message
+    );
 
-    let own_clock = Slots { clock: "world:1".into(), world: Some("world:1".into()), ..Slots::default() };
+    let own_clock = Slots {
+        clock: "world:1".into(),
+        world: Some("world:1".into()),
+        ..Slots::default()
+    };
     let mut comp = Composition::new("sess:own", &own_clock, &[&world]).unwrap();
-    assert_eq!(comp.coordinator.clock_owner(), Some("world:1"), "the provider that drives the clock is its registered owner");
-    assert_eq!(comp.step_tick(&mut world, None, None, &obs, 1, 100).unwrap_err().code, ErrorCode::NotAuthorised, "a tick in no one's name is refused");
-    assert_eq!(comp.step_tick_as("host:clock", &mut world, None, None, &obs, 1, 100).unwrap_err().code, ErrorCode::NotAuthorised);
+    assert_eq!(
+        comp.coordinator.clock_owner(),
+        Some("world:1"),
+        "the provider that drives the clock is its registered owner"
+    );
+    assert_eq!(
+        comp.step_tick(&mut world, None, None, &obs, 1, 100)
+            .unwrap_err()
+            .code,
+        ErrorCode::NotAuthorised,
+        "a tick in no one's name is refused"
+    );
+    assert_eq!(
+        comp.step_tick_as("host:clock", &mut world, None, None, &obs, 1, 100)
+            .unwrap_err()
+            .code,
+        ErrorCode::NotAuthorised
+    );
     assert_eq!(world.tick, 0, "nothing advanced it");
-    let rep = comp.step_tick_as("world:1", &mut world, None, None, &obs, 1, 100).unwrap();
+    let rep = comp
+        .step_tick_as("world:1", &mut world, None, None, &obs, 1, 100)
+        .unwrap();
     assert_eq!((rep.tick, world.tick), (1, 1));
 
     // A host-driven provider (the default) leaves the clock to whoever the host registers, as before.
     let mut world = ClockWorld::new("world:1");
     let mut comp = Composition::new("sess:host", &host_clock, &[&world]).unwrap();
     assert_eq!(comp.coordinator.clock_owner(), None);
-    comp.step_tick(&mut world, None, None, &obs, 1, 100).unwrap();
+    comp.step_tick(&mut world, None, None, &obs, 1, 100)
+        .unwrap();
 
     // The registry holds one clock too: a second service that drives its own is refused.
     let mut registry = nexus::Registry::new();
@@ -546,7 +815,9 @@ fn a_provider_that_drives_its_own_clock_is_the_composition_s_clock_owner_or_is_r
     let err = registry.register(own("clock:b")).unwrap_err();
     assert_eq!(err.code, ErrorCode::DuplicateConflict);
     assert!(err.message.contains("clock:a"), "{}", err.message);
-    registry.register(ServiceDescriptor::new("world:2", "clock_world", "0.1.0")).unwrap();
+    registry
+        .register(ServiceDescriptor::new("world:2", "clock_world", "0.1.0"))
+        .unwrap();
 }
 
 #[test]
@@ -556,34 +827,105 @@ fn an_observed_world_is_read_and_never_advanced_or_written() {
     // followed, not driven: the composition never asks it to advance, to take an intent or to cancel one. A tick is
     // the world's own frontier, read at B3; an agency's intent and a narrative's request for it have a defined
     // outcome (rejected, NOT_AUTHORISED); its committed events are delivered as from any world.
-    let slots = Slots { clock: "host:clock".into(), world: Some("world:1".into()), agency: Some("agency:1".into()), narrative: Some("narrative:1".into()), ..Slots::default() };
+    let slots = Slots {
+        clock: "host:clock".into(),
+        world: Some("world:1".into()),
+        agency: Some("agency:1".into()),
+        narrative: Some("narrative:1".into()),
+        ..Slots::default()
+    };
     let obs = Observer::unrestricted("coord");
     let mut world = ClockWorld::new("world:1");
     world.clock_mode = nexus::provider::ClockMode::Observed;
     let mut comp = Composition::new("sess:obs", &slots, &[&world]).unwrap();
-    let mut agency = ActingAgency { outcomes: Vec::new(), shown: Vec::new() };
+    let mut agency = ActingAgency {
+        outcomes: Vec::new(),
+        shown: Vec::new(),
+    };
     let mut narrative = TrackingNarrative::new();
-    narrative.requests = vec![Value::map([("request_id", "req:1".into()), ("target_adapter", "world".into()), ("action_type", "example:act".into())])];
+    narrative.requests = vec![Value::map([
+        ("request_id", "req:1".into()),
+        ("target_adapter", "world".into()),
+        ("action_type", "example:act".into()),
+    ])];
 
     // The observed world moves by itself to tick 2 (two events); the host steps the composition to where it is.
     world.tick = 2;
     world.emit(1, "world:tick", None);
     world.emit(2, "world:tick", None);
-    let rep = comp.step_tick(&mut world, Some(&mut agency), Some(&mut narrative), &obs, 2, 100).unwrap();
-    assert_eq!((world.advance_calls, world.submit_calls), (0, 0), "never advanced, never written");
-    assert_eq!((rep.tick, rep.world_frontier.as_ref().map(|f| f.tick)), (2, Some(2)), "the tick is the world's own frontier");
-    assert_eq!(agency.outcomes, vec![("op:2".to_string(), Status::Rejected, Some(ErrorCode::NotAuthorised))], "the agency's intent has a defined outcome");
-    assert_eq!(agency.shown, vec![1, 2], "what the world committed is delivered");
+    let rep = comp
+        .step_tick(
+            &mut world,
+            Some(&mut agency),
+            Some(&mut narrative),
+            &obs,
+            2,
+            100,
+        )
+        .unwrap();
+    assert_eq!(
+        (world.advance_calls, world.submit_calls),
+        (0, 0),
+        "never advanced, never written"
+    );
+    assert_eq!(
+        (rep.tick, rep.world_frontier.as_ref().map(|f| f.tick)),
+        (2, Some(2)),
+        "the tick is the world's own frontier"
+    );
+    assert_eq!(
+        agency.outcomes,
+        vec![(
+            "op:2".to_string(),
+            Status::Rejected,
+            Some(ErrorCode::NotAuthorised)
+        )],
+        "the agency's intent has a defined outcome"
+    );
+    assert_eq!(
+        agency.shown,
+        vec![1, 2],
+        "what the world committed is delivered"
+    );
     assert_eq!(narrative.ran_ticks, vec![2]);
-    let routed = rep.routed_requests.iter().find(|r| r.get("request_id").and_then(Value::as_str) == Some("req:1")).expect("the request has an entry");
-    assert_eq!((routed.get("outcome").and_then(Value::as_str), routed.get("status").and_then(Value::as_str)), (Some("NOT_AUTHORISED"), Some("failed")), "{routed:?}");
+    let routed = rep
+        .routed_requests
+        .iter()
+        .find(|r| r.get("request_id").and_then(Value::as_str) == Some("req:1"))
+        .expect("the request has an entry");
+    assert_eq!(
+        (
+            routed.get("outcome").and_then(Value::as_str),
+            routed.get("status").and_then(Value::as_str)
+        ),
+        (Some("NOT_AUTHORISED"), Some("failed")),
+        "{routed:?}"
+    );
     assert_eq!(world.events.len(), 2, "the journal is the world's alone");
 
     // A target the observed world has not reached did not happen: nobody may advance it there.
-    let err = comp.step_tick(&mut world, Some(&mut agency), Some(&mut narrative), &obs, 5, 100).unwrap_err();
+    let err = comp
+        .step_tick(
+            &mut world,
+            Some(&mut agency),
+            Some(&mut narrative),
+            &obs,
+            5,
+            100,
+        )
+        .unwrap_err();
     assert_eq!(err.code, ErrorCode::WorkLimitReached);
-    assert_eq!((err.details.get("target_tick").and_then(Value::as_int), err.details.get("frontier_tick").and_then(Value::as_int)), (Some(5), Some(2)));
-    assert_eq!((world.advance_calls, world.submit_calls, world.tick), (0, 0, 2));
+    assert_eq!(
+        (
+            err.details.get("target_tick").and_then(Value::as_int),
+            err.details.get("frontier_tick").and_then(Value::as_int)
+        ),
+        (Some(5), Some(2))
+    );
+    assert_eq!(
+        (world.advance_calls, world.submit_calls, world.tick),
+        (0, 0, 2)
+    );
 }
 
 #[test]
@@ -606,7 +948,15 @@ fn a_wake_owed_survives_the_coordinator_checkpoint() {
     comp.set_schedule(ScheduledPart::Agency, PartSchedule::every(5).unwrap());
     comp.set_schedule(ScheduledPart::Narrative, PartSchedule::every(2).unwrap());
     let (mut agency, mut narrative) = (TrackingAgency::new(), TrackingNarrative::new());
-    comp.step_tick(&mut world, Some(&mut agency), Some(&mut narrative), &obs, 1, 100).unwrap();
+    comp.step_tick(
+        &mut world,
+        Some(&mut agency),
+        Some(&mut narrative),
+        &obs,
+        1,
+        100,
+    )
+    .unwrap();
     comp.wake(ScheduledPart::Agency, "threat");
     let saved = comp.checkpoint();
 
@@ -614,13 +964,34 @@ fn a_wake_owed_survives_the_coordinator_checkpoint() {
     restored.set_schedule(ScheduledPart::Agency, PartSchedule::every(5).unwrap());
     restored.set_schedule(ScheduledPart::Narrative, PartSchedule::every(2).unwrap());
     restored.restore(&saved).unwrap();
-    assert_eq!(restored.checkpoint(), saved, "the restored coordinator is the saved one");
+    assert_eq!(
+        restored.checkpoint(),
+        saved,
+        "the restored coordinator is the saved one"
+    );
     let (mut agency, mut narrative) = (TrackingAgency::new(), TrackingNarrative::new());
     for t in 2..=5 {
-        restored.step_tick(&mut world, Some(&mut agency), Some(&mut narrative), &obs, t, 100).unwrap();
+        restored
+            .step_tick(
+                &mut world,
+                Some(&mut agency),
+                Some(&mut narrative),
+                &obs,
+                t,
+                100,
+            )
+            .unwrap();
     }
-    assert_eq!(agency.ran_ticks, vec![2, 5], "the wake owed runs the agency at tick 2, then its interval of 5");
-    assert_eq!(narrative.ran_ticks, vec![2, 4], "the narrative keeps its interval of 2");
+    assert_eq!(
+        agency.ran_ticks,
+        vec![2, 5],
+        "the wake owed runs the agency at tick 2, then its interval of 5"
+    );
+    assert_eq!(
+        narrative.ran_ticks,
+        vec![2, 4],
+        "the narrative keeps its interval of 2"
+    );
 }
 
 /// An agency that acts at every run and keeps, for each run, the tick it ran at and the world's frontier it was
@@ -634,8 +1005,16 @@ struct RecordingAgency {
 }
 
 impl DecisionCollector for RecordingAgency {
-    fn collect_decisions(&mut self, _tx_id: &str, tick: Tick, world: &dyn Provider, _observer: &Observer, _budget: usize) -> Result<Vec<Intent>> {
-        self.runs.push((tick, world.get_frontier(nexus::journal::WORLD)?.tick));
+    fn collect_decisions(
+        &mut self,
+        _tx_id: &str,
+        tick: Tick,
+        world: &dyn Provider,
+        _observer: &Observer,
+        _budget: usize,
+    ) -> Result<Vec<Intent>> {
+        self.runs
+            .push((tick, world.get_frontier(nexus::journal::WORLD)?.tick));
         Ok(vec![Intent {
             operation_id: format!("op:{tick}"),
             issuer_id: "agency:1".into(),
@@ -656,11 +1035,13 @@ impl DecisionCollector for RecordingAgency {
     }
     fn observe_events(&mut self, events: &[Event]) -> Result<()> {
         let run = self.runs.last().map_or(0, |(t, _)| *t);
-        self.shown.extend(events.iter().map(|e| (e.sequence, e.tick, run)));
+        self.shown
+            .extend(events.iter().map(|e| (e.sequence, e.tick, run)));
         Ok(())
     }
     fn apply_outcome(&mut self, receipt: &Receipt) -> Result<()> {
-        self.outcomes.push((receipt.operation_id.clone(), receipt.status));
+        self.outcomes
+            .push((receipt.operation_id.clone(), receipt.status));
         Ok(())
     }
 }
@@ -678,27 +1059,63 @@ struct AskingNarrative {
 }
 
 impl NarrativeRunner for AskingNarrative {
-    fn run_epoch(&mut self, world: &dyn Provider, observer: &Observer, budget: usize) -> Result<Value> {
+    fn run_epoch(
+        &mut self,
+        world: &dyn Provider,
+        observer: &Observer,
+        budget: usize,
+    ) -> Result<Value> {
         let f = world.get_frontier(nexus::journal::WORLD)?;
         self.epochs.push(f.tick);
-        let page = world.read_events(nexus::journal::WORLD, self.cursor, None, &nexus::EventFilter::any(), observer, budget)?;
-        self.read.extend(page.events.iter().map(|e| (e.sequence, e.tick, f.tick)));
+        let page = world.read_events(
+            nexus::journal::WORLD,
+            self.cursor,
+            None,
+            &nexus::EventFilter::any(),
+            observer,
+            budget,
+        )?;
+        self.read
+            .extend(page.events.iter().map(|e| (e.sequence, e.tick, f.tick)));
         self.cursor = page.next_cursor;
         self.open.push(Value::map([
             ("request_id", format!("req:{}", f.tick).into()),
             ("target_adapter", "world".into()),
             ("action_type", "narrative:ask".into()),
-            ("parameters", Value::map([("read", (self.read.len() as i64).into())])),
+            (
+                "parameters",
+                Value::map([("read", (self.read.len() as i64).into())]),
+            ),
         ]));
         Ok(Value::map([("tick", f.tick.into())]))
     }
     fn pending_requests(&self) -> Vec<Value> {
         self.open.clone()
     }
-    fn submit_narrative_input(&mut self, op_id: &str, _input_type: &str, payload: Value) -> Result<Receipt> {
-        let id = payload.get("request_id").and_then(Value::as_str).unwrap_or_default().to_string();
-        self.open.retain(|r| r.get("request_id").and_then(Value::as_str) != Some(id.as_str()));
-        self.told.push((id, payload.get("status").and_then(Value::as_str).unwrap_or_default().to_string()));
+    fn submit_narrative_input(
+        &mut self,
+        op_id: &str,
+        input_type: &str,
+        payload: Value,
+    ) -> Result<Receipt> {
+        if input_type != nexus::contract::INPUT_RECORD_TASK_RESULT {
+            return Ok(Receipt::new(op_id, Status::Completed));
+        }
+        let id = payload
+            .get("request_id")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_string();
+        self.open
+            .retain(|r| r.get("request_id").and_then(Value::as_str) != Some(id.as_str()));
+        self.told.push((
+            id,
+            payload
+                .get("status")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_string(),
+        ));
         Ok(Receipt::new(op_id, Status::Completed))
     }
 }
@@ -720,8 +1137,22 @@ fn different_frame_rates_with_parts_present_give_one_run_and_no_part_reads_beyon
         ..Slots::default()
     };
     let obs = Observer::unrestricted("coord");
-    let inputs = BTreeMap::from([(2, vec!["input:alpha".to_string()]), (5, vec!["input:beta".to_string()]), (7, vec!["input:gamma".to_string()])]);
-    type Run = (String, Vec<(Tick, Tick)>, Vec<(u64, Tick, Tick)>, Vec<(String, Status)>, Vec<Tick>, Vec<(u64, Tick, Tick)>, Vec<(String, String)>, Vec<Value>, Value);
+    let inputs = BTreeMap::from([
+        (2, vec!["input:alpha".to_string()]),
+        (5, vec!["input:beta".to_string()]),
+        (7, vec!["input:gamma".to_string()]),
+    ]);
+    type Run = (
+        String,
+        Vec<(Tick, Tick)>,
+        Vec<(u64, Tick, Tick)>,
+        Vec<(String, Status)>,
+        Vec<Tick>,
+        Vec<(u64, Tick, Tick)>,
+        Vec<(String, String)>,
+        Vec<Value>,
+        Value,
+    );
     let run = |step: Tick| -> Run {
         let mut world = ClockWorld::new("world:1");
         world.scheduled_inputs = inputs.clone();
@@ -734,11 +1165,33 @@ fn different_frame_rates_with_parts_present_give_one_run_and_no_part_reads_beyon
         while t < 10 {
             t += step;
             let reports = if step == 1 {
-                vec![comp.step_tick(&mut world, Some(&mut agency), Some(&mut narrative), &obs, t, 100).unwrap()]
+                vec![comp
+                    .step_tick(
+                        &mut world,
+                        Some(&mut agency),
+                        Some(&mut narrative),
+                        &obs,
+                        t,
+                        100,
+                    )
+                    .unwrap()]
             } else {
-                comp.advance_to(None, &mut world, Some(&mut agency), Some(&mut narrative), &obs, t, 100).unwrap()
+                comp.advance_to(
+                    None,
+                    &mut world,
+                    Some(&mut agency),
+                    Some(&mut narrative),
+                    &obs,
+                    t,
+                    100,
+                )
+                .unwrap()
             };
-            assert_eq!(reports.last().map(|r| r.tick), Some(t), "advance_to ends at the target the host asked for");
+            assert_eq!(
+                reports.last().map(|r| r.tick),
+                Some(t),
+                "advance_to ends at the target the host asked for"
+            );
             routed.extend(reports.into_iter().flat_map(|r| r.routed_requests));
         }
         assert_eq!(world.tick, 10);
@@ -748,35 +1201,93 @@ fn different_frame_rates_with_parts_present_give_one_run_and_no_part_reads_beyon
             m.remove("journals");
             m.remove("coordinator");
         }
-        (world.state_hash(), agency.runs, agency.shown, agency.outcomes, narrative.epochs, narrative.read, narrative.told, routed, coordinator)
+        (
+            world.state_hash(),
+            agency.runs,
+            agency.shown,
+            agency.outcomes,
+            narrative.epochs,
+            narrative.read,
+            narrative.told,
+            routed,
+            coordinator,
+        )
     };
     let ones = run(1);
-    assert_eq!(ones.1.iter().map(|(t, _)| *t).collect::<Vec<_>>(), vec![2, 4, 6, 8, 10], "the agency runs every 2");
+    assert_eq!(
+        ones.1.iter().map(|(t, _)| *t).collect::<Vec<_>>(),
+        vec![2, 4, 6, 8, 10],
+        "the agency runs every 2"
+    );
     assert_eq!(ones.4, vec![3, 6, 9], "the narrative runs every 3");
-    assert_eq!(ones.6, vec![("req:3".to_string(), "completed".to_string()), ("req:6".to_string(), "completed".to_string())], "each request is answered once, at the narrative's next run (req:9's is at 12)");
+    assert_eq!(
+        ones.6,
+        vec![
+            ("req:3".to_string(), "completed".to_string()),
+            ("req:6".to_string(), "completed".to_string())
+        ],
+        "each request is answered once, at the narrative's next run (req:9's is at 12)"
+    );
     for step in [2, 5] {
         let other = run(step);
         assert_eq!(other.0, ones.0, "the same world, stepped by {step}");
-        assert_eq!(other.1, ones.1, "the agency runs at the same ticks and is shown the same frontier, stepped by {step}");
-        assert_eq!(other.2, ones.2, "the agency is shown the same events, stepped by {step}");
-        assert_eq!(other.3, ones.3, "the agency is told the same receipts, stepped by {step}");
-        assert_eq!(other.4, ones.4, "the narrative runs at the same ticks, stepped by {step}");
-        assert_eq!(other.5, ones.5, "the narrative reads the same events, stepped by {step}");
-        assert_eq!(other.6, ones.6, "the narrative is told the same, stepped by {step}");
+        assert_eq!(
+            other.1, ones.1,
+            "the agency runs at the same ticks and is shown the same frontier, stepped by {step}"
+        );
+        assert_eq!(
+            other.2, ones.2,
+            "the agency is shown the same events, stepped by {step}"
+        );
+        assert_eq!(
+            other.3, ones.3,
+            "the agency is told the same receipts, stepped by {step}"
+        );
+        assert_eq!(
+            other.4, ones.4,
+            "the narrative runs at the same ticks, stepped by {step}"
+        );
+        assert_eq!(
+            other.5, ones.5,
+            "the narrative reads the same events, stepped by {step}"
+        );
+        assert_eq!(
+            other.6, ones.6,
+            "the narrative is told the same, stepped by {step}"
+        );
         assert_eq!(other.7, ones.7, "the same routing, stepped by {step}");
-        assert_eq!(other.8, ones.8, "the composition holds the same cursor, requests and receipts, stepped by {step}");
+        assert_eq!(
+            other.8, ones.8,
+            "the composition holds the same cursor, requests and receipts, stepped by {step}"
+        );
     }
     // No read beyond the authorized frontier: at B2 the agency sees the world committed at the tick before its own; at
     // B4 it is shown no event of a later tick than the one it ran at; each epoch reads no event beyond its own frontier.
     for (ran, seen) in &ones.1 {
-        assert_eq!(*seen, ran - 1, "the agency running at {ran} is shown the frontier of {}", ran - 1);
+        assert_eq!(
+            *seen,
+            ran - 1,
+            "the agency running at {ran} is shown the frontier of {}",
+            ran - 1
+        );
     }
-    assert!(!ones.2.is_empty() && ones.2.iter().all(|(_, tick, run)| tick <= run), "{:?}", ones.2);
-    assert!(!ones.5.is_empty() && ones.5.iter().all(|(_, tick, epoch)| tick <= epoch), "{:?}", ones.5);
+    assert!(
+        !ones.2.is_empty() && ones.2.iter().all(|(_, tick, run)| tick <= run),
+        "{:?}",
+        ones.2
+    );
+    assert!(
+        !ones.5.is_empty() && ones.5.iter().all(|(_, tick, epoch)| tick <= epoch),
+        "{:?}",
+        ones.5
+    );
     // Every committed event reached each part once, in order.
     let all: Vec<u64> = (1..=ones.2.last().unwrap().0).collect();
-    assert_eq!(ones.2.iter().map(|e| e.0).collect::<Vec<_>>(), all, "the agency missed no event and saw none twice");
-
+    assert_eq!(
+        ones.2.iter().map(|e| e.0).collect::<Vec<_>>(),
+        all,
+        "the agency missed no event and saw none twice"
+    );
 }
 
 #[test]
@@ -804,24 +1315,67 @@ fn a_receipt_and_a_request_result_owed_to_a_part_not_due_reach_it_at_its_next_ru
     let (mut agency, mut narrative) = (RecordingAgency::default(), AskingNarrative::default());
     let mut finals = Vec::new();
     for t in 1..=6 {
-        let rep = comp.step_tick(&mut world, Some(&mut agency), Some(&mut narrative), &obs, t, 100).unwrap();
-        finals.extend(rep.final_receipts.iter().map(|r| (t, r.operation_id.clone(), r.status)));
+        let rep = comp
+            .step_tick(
+                &mut world,
+                Some(&mut agency),
+                Some(&mut narrative),
+                &obs,
+                t,
+                100,
+            )
+            .unwrap();
+        finals.extend(
+            rep.final_receipts
+                .iter()
+                .map(|r| (t, r.operation_id.clone(), r.status)),
+        );
     }
-    assert_eq!(agency.runs.iter().map(|(t, _)| *t).collect::<Vec<_>>(), vec![3, 6]);
+    assert_eq!(
+        agency.runs.iter().map(|(t, _)| *t).collect::<Vec<_>>(),
+        vec![3, 6]
+    );
     assert_eq!(
         agency.outcomes,
         vec![("op:3".to_string(), Status::Queued), ("op:6".to_string(), Status::Queued), ("op:3".to_string(), Status::Completed)],
         "progress at 3; at 6 the new intent's receipt (B3), then the final receipt owed since 4, once (B4)"
     );
-    assert_eq!(finals, vec![(6, "op:3".to_string(), Status::Completed)], "delivered at the agency's next run, not before");
+    assert_eq!(
+        finals,
+        vec![(6, "op:3".to_string(), Status::Completed)],
+        "delivered at the agency's next run, not before"
+    );
     assert_eq!(narrative.epochs, vec![2, 4, 6]);
-    assert_eq!(narrative.told, vec![("req:2".to_string(), "completed".to_string()), ("req:4".to_string(), "completed".to_string())], "each result once, at the next run");
-    assert_eq!(world.intents.iter().filter(|i| i.operation_id.ends_with("req:2")).count(), 1, "req:2 was sent to the world once");
+    assert_eq!(
+        narrative.told,
+        vec![
+            ("req:2".to_string(), "completed".to_string()),
+            ("req:4".to_string(), "completed".to_string())
+        ],
+        "each result once, at the next run"
+    );
+    assert_eq!(
+        world
+            .intents
+            .iter()
+            .filter(|i| i.operation_id.ends_with("req:2"))
+            .count(),
+        1,
+        "req:2 was sent to the world once"
+    );
     let committed = world.events.len() as u64;
     let shown: Vec<u64> = agency.shown.iter().map(|e| e.0).collect();
-    assert_eq!(shown, (1..=committed).collect::<Vec<_>>(), "the agency missed no committed event");
+    assert_eq!(
+        shown,
+        (1..=committed).collect::<Vec<_>>(),
+        "the agency missed no committed event"
+    );
     let read: Vec<u64> = narrative.read.iter().map(|e| e.0).collect();
-    assert_eq!(read, (1..=committed).collect::<Vec<_>>(), "the narrative missed no committed event");
+    assert_eq!(
+        read,
+        (1..=committed).collect::<Vec<_>>(),
+        "the narrative missed no committed event"
+    );
 }
 
 #[test]
@@ -832,13 +1386,38 @@ fn advance_to_steps_the_world_one_of_its_ticks_at_a_time_and_equals_stepping_by_
     // `step_tick` called once per tick, and one meaning for `advance_to` wherever a host calls it (rule 2).
     let obs = Observer::unrestricted("coord");
     for (unit, slots) in [
-        (None, Slots { clock: "host:clock".into(), world: Some("world:1".into()), ..Slots::default() }),
-        (Some(2), Slots { clock: "host:clock".into(), world: Some("world:1".into()), ..Slots::default() }),
-        (None, Slots { clock: "host:clock".into(), world: Some("world:1".into()), agency: Some("agency:1".into()), ..Slots::default() }),
+        (
+            None,
+            Slots {
+                clock: "host:clock".into(),
+                world: Some("world:1".into()),
+                ..Slots::default()
+            },
+        ),
+        (
+            Some(2),
+            Slots {
+                clock: "host:clock".into(),
+                world: Some("world:1".into()),
+                ..Slots::default()
+            },
+        ),
+        (
+            None,
+            Slots {
+                clock: "host:clock".into(),
+                world: Some("world:1".into()),
+                agency: Some("agency:1".into()),
+                ..Slots::default()
+            },
+        ),
     ] {
         let with_agency = slots.agency.is_some();
         let step = unit.unwrap_or(1) as Tick;
-        let inputs = BTreeMap::from([(2, vec!["input:alpha".to_string()]), (6, vec!["input:beta".to_string()])]);
+        let inputs = BTreeMap::from([
+            (2, vec!["input:alpha".to_string()]),
+            (6, vec!["input:beta".to_string()]),
+        ]);
         let new_world = || {
             let mut w = ClockWorld::new("world:1");
             w.tick_unit = unit;
@@ -854,25 +1433,57 @@ fn advance_to_steps_the_world_one_of_its_ticks_at_a_time_and_equals_stepping_by_
         let mut t = 0;
         while t < 10 {
             t += step;
-            let ag: Option<&mut dyn DecisionCollector> = if with_agency { Some(&mut agency1) } else { None };
-            reports1.push(comp1.step_tick(&mut by_ones, ag, None, &obs, t, 100).unwrap());
+            let ag: Option<&mut dyn DecisionCollector> = if with_agency {
+                Some(&mut agency1)
+            } else {
+                None
+            };
+            reports1.push(
+                comp1
+                    .step_tick(&mut by_ones, ag, None, &obs, t, 100)
+                    .unwrap(),
+            );
         }
         // One call to advance_to for the whole span.
         let mut sparse = new_world();
         let mut comp2 = Composition::new("sess:sparse", &slots, &[&sparse]).unwrap();
         let mut agency2 = RecordingAgency::default();
         comp2.set_schedule(ScheduledPart::Agency, PartSchedule::every(5).unwrap());
-        let ag: Option<&mut dyn DecisionCollector> = if with_agency { Some(&mut agency2) } else { None };
-        let reports2 = comp2.advance_to(None, &mut sparse, ag, None, &obs, 10, 100).unwrap();
+        let ag: Option<&mut dyn DecisionCollector> = if with_agency {
+            Some(&mut agency2)
+        } else {
+            None
+        };
+        let reports2 = comp2
+            .advance_to(None, &mut sparse, ag, None, &obs, 10, 100)
+            .unwrap();
 
         let world_ticks = (10 / step) as usize;
-        assert_eq!(sparse.advance_calls, world_ticks, "one world advance per world tick (unit {unit:?}, agency {with_agency})");
-        assert_eq!(reports2.iter().map(|r| r.tick).collect::<Vec<_>>(), (1..=world_ticks as Tick).map(|i| i * step).collect::<Vec<_>>(), "a report for every world tick");
-        assert_eq!(reports2, reports1, "the same reports as stepping one tick at a time");
+        assert_eq!(
+            sparse.advance_calls, world_ticks,
+            "one world advance per world tick (unit {unit:?}, agency {with_agency})"
+        );
+        assert_eq!(
+            reports2.iter().map(|r| r.tick).collect::<Vec<_>>(),
+            (1..=world_ticks as Tick)
+                .map(|i| i * step)
+                .collect::<Vec<_>>(),
+            "a report for every world tick"
+        );
+        assert_eq!(
+            reports2, reports1,
+            "the same reports as stepping one tick at a time"
+        );
         assert_eq!(sparse.state_hash(), by_ones.state_hash(), "the same world");
         assert_eq!(sparse.events, by_ones.events, "the same journal");
-        assert_eq!(agency2.runs, agency1.runs, "the agency runs at the same ticks");
-        assert_eq!(agency2.shown, agency1.shown, "the agency is shown the same events");
+        assert_eq!(
+            agency2.runs, agency1.runs,
+            "the agency runs at the same ticks"
+        );
+        assert_eq!(
+            agency2.shown, agency1.shown,
+            "the agency is shown the same events"
+        );
         let strip = |c: &Composition| {
             let mut p = c.checkpoint().get("payload").cloned().unwrap();
             if let Value::Map(m) = &mut p {
@@ -880,24 +1491,50 @@ fn advance_to_steps_the_world_one_of_its_ticks_at_a_time_and_equals_stepping_by_
             }
             p
         };
-        assert_eq!(strip(&comp2), strip(&comp1), "the composition stands where stepping by ones leaves it");
+        assert_eq!(
+            strip(&comp2),
+            strip(&comp1),
+            "the composition stands where stepping by ones leaves it"
+        );
     }
 }
 
 /// The wakes the coordinator's checkpoint holds, by part name.
 fn wakes_owed(comp: &Composition) -> BTreeMap<String, Value> {
-    comp.checkpoint().get("payload").and_then(|p| p.get("wakes")).and_then(Value::as_map).cloned().unwrap_or_default()
+    comp.checkpoint()
+        .get("payload")
+        .and_then(|p| p.get("wakes"))
+        .and_then(Value::as_map)
+        .cloned()
+        .unwrap_or_default()
 }
 
 /// The parts the coordinator's journal says were woken, each with the tick it says.
 fn woken_in_journal(comp: &Composition) -> Vec<(String, Tick)> {
-    Provider::read_events(comp, nexus::journal::COORDINATOR, 0, None, &nexus::EventFilter::any(), &Observer::unrestricted("inspector"), 10_000)
-        .unwrap()
-        .events
-        .iter()
-        .filter(|e| e.event_type == nexus::coordinator::event::PART_WOKEN)
-        .map(|e| (e.payload.get("part").and_then(Value::as_str).unwrap_or_default().to_string(), e.tick))
-        .collect()
+    Provider::read_events(
+        comp,
+        nexus::journal::COORDINATOR,
+        0,
+        None,
+        &nexus::EventFilter::any(),
+        &Observer::unrestricted("inspector"),
+        10_000,
+    )
+    .unwrap()
+    .events
+    .iter()
+    .filter(|e| e.event_type == nexus::coordinator::event::PART_WOKEN)
+    .map(|e| {
+        (
+            e.payload
+                .get("part")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_string(),
+            e.tick,
+        )
+    })
+    .collect()
 }
 
 #[test]
@@ -920,22 +1557,55 @@ fn a_wake_waits_for_a_tick_its_part_takes_part_in_and_is_spent_there() {
     comp.set_schedule(ScheduledPart::Agency, PartSchedule::every(10).unwrap());
     comp.set_schedule(ScheduledPart::Narrative, PartSchedule::every(10).unwrap());
     let (mut agency, mut narrative) = (TrackingAgency::new(), TrackingNarrative::new());
-    comp.step_tick(&mut world, Some(&mut agency), Some(&mut narrative), &obs, 1, 100).unwrap();
-    assert!(agency.ran_ticks.is_empty() && narrative.ran_ticks.is_empty(), "neither part is due before tick 10");
+    comp.step_tick(
+        &mut world,
+        Some(&mut agency),
+        Some(&mut narrative),
+        &obs,
+        1,
+        100,
+    )
+    .unwrap();
+    assert!(
+        agency.ran_ticks.is_empty() && narrative.ran_ticks.is_empty(),
+        "neither part is due before tick 10"
+    );
 
     comp.wake(ScheduledPart::Agency, "host:look");
     comp.wake(ScheduledPart::Narrative, "host:story");
     // Tick 2: the host holds both parts out.
-    comp.step_tick(&mut world, None, None, &obs, 2, 100).unwrap();
+    comp.step_tick(&mut world, None, None, &obs, 2, 100)
+        .unwrap();
     let owed = wakes_owed(&comp);
-    assert_eq!(owed.get("agency"), Some(&Value::List(vec!["host:look".into()])), "the agency's wake is still owed: {owed:?}");
-    assert_eq!(owed.get("narrative"), Some(&Value::List(vec!["host:story".into()])), "the narrative's wake is still owed: {owed:?}");
-    assert!(woken_in_journal(&comp).is_empty(), "no part was woken, and the journal says none was: {:?}", woken_in_journal(&comp));
+    assert_eq!(
+        owed.get("agency"),
+        Some(&Value::List(vec!["host:look".into()])),
+        "the agency's wake is still owed: {owed:?}"
+    );
+    assert_eq!(
+        owed.get("narrative"),
+        Some(&Value::List(vec!["host:story".into()])),
+        "the narrative's wake is still owed: {owed:?}"
+    );
+    assert!(
+        woken_in_journal(&comp).is_empty(),
+        "no part was woken, and the journal says none was: {:?}",
+        woken_in_journal(&comp)
+    );
 
     // Tick 3: the narrative takes part, the agency is still held out: only the narrative's wake is spent.
-    comp.step_tick(&mut world, None, Some(&mut narrative), &obs, 3, 100).unwrap();
-    assert_eq!(narrative.ran_ticks, vec![3], "the woken narrative runs at the first tick it takes part in");
-    assert_eq!(wakes_owed(&comp).keys().cloned().collect::<Vec<_>>(), vec!["agency".to_string()], "the narrative's wake is spent, the agency's still owed");
+    comp.step_tick(&mut world, None, Some(&mut narrative), &obs, 3, 100)
+        .unwrap();
+    assert_eq!(
+        narrative.ran_ticks,
+        vec![3],
+        "the woken narrative runs at the first tick it takes part in"
+    );
+    assert_eq!(
+        wakes_owed(&comp).keys().cloned().collect::<Vec<_>>(),
+        vec!["agency".to_string()],
+        "the narrative's wake is spent, the agency's still owed"
+    );
     assert_eq!(woken_in_journal(&comp), vec![("narrative".to_string(), 3)]);
 
     // The wake still owed survives the coordinator's checkpoint.
@@ -947,12 +1617,32 @@ fn a_wake_waits_for_a_tick_its_part_takes_part_in_and_is_spent_there() {
 
     // Tick 4: the agency takes part and runs, woken; tick 5: its interval governs again.
     for t in 4..=5 {
-        comp.step_tick(&mut world, Some(&mut agency), Some(&mut narrative), &obs, t, 100).unwrap();
+        comp.step_tick(
+            &mut world,
+            Some(&mut agency),
+            Some(&mut narrative),
+            &obs,
+            t,
+            100,
+        )
+        .unwrap();
     }
-    assert_eq!(agency.ran_ticks, vec![4], "the agency runs at tick 4, the first tick it takes part in, and not at 5");
-    assert_eq!(narrative.ran_ticks, vec![3], "the narrative's wake was spent once");
+    assert_eq!(
+        agency.ran_ticks,
+        vec![4],
+        "the agency runs at tick 4, the first tick it takes part in, and not at 5"
+    );
+    assert_eq!(
+        narrative.ran_ticks,
+        vec![3],
+        "the narrative's wake was spent once"
+    );
     assert!(wakes_owed(&comp).is_empty(), "nothing is owed");
-    assert_eq!(woken_in_journal(&comp), vec![("narrative".to_string(), 3), ("agency".to_string(), 4)], "each wake journaled once, at the tick it took effect");
+    assert_eq!(
+        woken_in_journal(&comp),
+        vec![("narrative".to_string(), 3), ("agency".to_string(), 4)],
+        "each wake journaled once, at the tick it took effect"
+    );
 }
 
 /// A narrative whose epoch fails at the ticks in `fail_at` (a provider failure at B5), and which records the ticks its
@@ -963,10 +1653,18 @@ struct FailingEpochNarrative {
 }
 
 impl NarrativeRunner for FailingEpochNarrative {
-    fn run_epoch(&mut self, world: &dyn Provider, _observer: &Observer, _budget: usize) -> Result<Value> {
+    fn run_epoch(
+        &mut self,
+        world: &dyn Provider,
+        _observer: &Observer,
+        _budget: usize,
+    ) -> Result<Value> {
         let tick = world.get_frontier(nexus::journal::WORLD)?.tick;
         if self.fail_at.contains(&tick) {
-            return Err(NexusError::new(ErrorCode::ProviderUnavailable, format!("the narrative is unavailable at tick {tick}")));
+            return Err(NexusError::new(
+                ErrorCode::ProviderUnavailable,
+                format!("the narrative is unavailable at tick {tick}"),
+            ));
         }
         self.epochs.push(tick);
         Ok(Value::map([("tick", tick.into())]))
@@ -974,7 +1672,12 @@ impl NarrativeRunner for FailingEpochNarrative {
     fn pending_requests(&self) -> Vec<Value> {
         Vec::new()
     }
-    fn submit_narrative_input(&mut self, op_id: &str, _input_type: &str, _payload: Value) -> Result<Receipt> {
+    fn submit_narrative_input(
+        &mut self,
+        op_id: &str,
+        _input_type: &str,
+        _payload: Value,
+    ) -> Result<Receipt> {
         Ok(Receipt::new(op_id, Status::Completed))
     }
 }
@@ -987,14 +1690,24 @@ struct CommitFailingAgency {
 }
 
 impl DecisionCollector for CommitFailingAgency {
-    fn collect_decisions(&mut self, _tx_id: &str, tick: Tick, _world: &dyn Provider, _observer: &Observer, _budget: usize) -> Result<Vec<Intent>> {
+    fn collect_decisions(
+        &mut self,
+        _tx_id: &str,
+        tick: Tick,
+        _world: &dyn Provider,
+        _observer: &Observer,
+        _budget: usize,
+    ) -> Result<Vec<Intent>> {
         self.ran_ticks.push(tick);
         self.deciding = Some(tick);
         Ok(Vec::new())
     }
     fn commit_decisions(&mut self, _tx_id: &str) -> Result<()> {
         match self.deciding.take() {
-            Some(t) if self.fail_commit_at.remove(&t) => Err(NexusError::new(ErrorCode::ProviderUnavailable, format!("the agency's commit fails at tick {t}"))),
+            Some(t) if self.fail_commit_at.remove(&t) => Err(NexusError::new(
+                ErrorCode::ProviderUnavailable,
+                format!("the agency's commit fails at tick {t}"),
+            )),
             _ => Ok(()),
         }
     }
@@ -1029,17 +1742,39 @@ fn a_wake_is_spent_only_by_the_evaluation_it_asked_for_and_one_that_fails_leaves
     let mut world = ClockWorld::new("world:1");
     let mut comp = Composition::new("sess:b5", &slots, &[&world]).unwrap();
     comp.set_schedule(ScheduledPart::Narrative, PartSchedule::every(10).unwrap());
-    let mut narrative = FailingEpochNarrative { fail_at: BTreeSet::from([2]), epochs: Vec::new() };
-    comp.step_tick(&mut world, None, Some(&mut narrative), &obs, 1, 100).unwrap();
-    assert!(narrative.epochs.is_empty(), "the narrative is not due before tick 10");
+    let mut narrative = FailingEpochNarrative {
+        fail_at: BTreeSet::from([2]),
+        epochs: Vec::new(),
+    };
+    comp.step_tick(&mut world, None, Some(&mut narrative), &obs, 1, 100)
+        .unwrap();
+    assert!(
+        narrative.epochs.is_empty(),
+        "the narrative is not due before tick 10"
+    );
 
     // Tick 2: the narrative is woken and passed; the world commits tick 2, and the narrative's epoch fails at B5.
     comp.wake(ScheduledPart::Narrative, "host:look");
-    let e = comp.step_tick(&mut world, None, Some(&mut narrative), &obs, 2, 100).unwrap_err();
+    let e = comp
+        .step_tick(&mut world, None, Some(&mut narrative), &obs, 2, 100)
+        .unwrap_err();
     assert_eq!(e.code, ErrorCode::ProviderUnavailable);
-    assert_eq!(world.get_frontier(nexus::journal::WORLD).unwrap().tick, 2, "the world committed tick 2");
-    assert_eq!(wakes_owed(&comp).get("narrative"), Some(&Value::List(vec!["host:look".into()])), "the wake is still owed: {:?}", wakes_owed(&comp));
-    assert!(woken_in_journal(&comp).is_empty(), "the journal does not say the narrative was woken: {:?}", woken_in_journal(&comp));
+    assert_eq!(
+        world.get_frontier(nexus::journal::WORLD).unwrap().tick,
+        2,
+        "the world committed tick 2"
+    );
+    assert_eq!(
+        wakes_owed(&comp).get("narrative"),
+        Some(&Value::List(vec!["host:look".into()])),
+        "the wake is still owed: {:?}",
+        wakes_owed(&comp)
+    );
+    assert!(
+        woken_in_journal(&comp).is_empty(),
+        "the journal does not say the narrative was woken: {:?}",
+        woken_in_journal(&comp)
+    );
 
     // It is still owed across the coordinator's checkpoint.
     let saved = comp.checkpoint();
@@ -1049,28 +1784,84 @@ fn a_wake_is_spent_only_by_the_evaluation_it_asked_for_and_one_that_fails_leaves
 
     // Tick 3: the epoch succeeds, the wake is spent there, once; tick 4: the interval governs again.
     for t in 3..=4 {
-        comp.step_tick(&mut world, None, Some(&mut narrative), &obs, t, 100).unwrap();
+        comp.step_tick(&mut world, None, Some(&mut narrative), &obs, t, 100)
+            .unwrap();
     }
-    assert_eq!(narrative.epochs, vec![3], "the woken narrative is evaluated at tick 3 and not at 4");
+    assert_eq!(
+        narrative.epochs,
+        vec![3],
+        "the woken narrative is evaluated at tick 3 and not at 4"
+    );
     assert!(wakes_owed(&comp).is_empty(), "nothing is owed");
-    assert_eq!(woken_in_journal(&comp), vec![("narrative".to_string(), 3)], "journaled once, at the tick its evaluation happened");
+    assert_eq!(
+        woken_in_journal(&comp),
+        vec![("narrative".to_string(), 3)],
+        "journaled once, at the tick its evaluation happened"
+    );
 
     // A tick that fails after the world committed and before the narrative's B5 (the agency's commit fails at B3): the
     // agency was evaluated at B2, so its wake is spent; the narrative was not, so its wake stays owed until tick 6.
-    let mut agency = CommitFailingAgency { fail_commit_at: BTreeSet::from([5]), ran_ticks: Vec::new(), deciding: None };
+    let mut agency = CommitFailingAgency {
+        fail_commit_at: BTreeSet::from([5]),
+        ran_ticks: Vec::new(),
+        deciding: None,
+    };
     comp.set_schedule(ScheduledPart::Agency, PartSchedule::every(10).unwrap());
     comp.wake(ScheduledPart::Agency, "host:agency");
     comp.wake(ScheduledPart::Narrative, "host:again");
-    let e = comp.step_tick(&mut world, Some(&mut agency), Some(&mut narrative), &obs, 5, 100).unwrap_err();
+    let e = comp
+        .step_tick(
+            &mut world,
+            Some(&mut agency),
+            Some(&mut narrative),
+            &obs,
+            5,
+            100,
+        )
+        .unwrap_err();
     assert_eq!(e.code, ErrorCode::ProviderUnavailable);
     assert_eq!(agency.ran_ticks, vec![5], "the agency was evaluated at B2");
-    assert_eq!(narrative.epochs, vec![3], "the narrative was not evaluated at tick 5");
+    assert_eq!(
+        narrative.epochs,
+        vec![3],
+        "the narrative was not evaluated at tick 5"
+    );
     let owed = wakes_owed(&comp);
-    assert_eq!(owed.keys().cloned().collect::<Vec<_>>(), vec!["narrative".to_string()], "only the narrative's wake is owed: {owed:?}");
-    assert_eq!(woken_in_journal(&comp), vec![("narrative".to_string(), 3), ("agency".to_string(), 5)]);
-    comp.step_tick(&mut world, Some(&mut agency), Some(&mut narrative), &obs, 6, 100).unwrap();
-    assert_eq!(narrative.epochs, vec![3, 6], "the narrative's wake is spent at tick 6, its first evaluation since");
-    assert_eq!(agency.ran_ticks, vec![5], "the agency's wake was spent at tick 5, once");
+    assert_eq!(
+        owed.keys().cloned().collect::<Vec<_>>(),
+        vec!["narrative".to_string()],
+        "only the narrative's wake is owed: {owed:?}"
+    );
+    assert_eq!(
+        woken_in_journal(&comp),
+        vec![("narrative".to_string(), 3), ("agency".to_string(), 5)]
+    );
+    comp.step_tick(
+        &mut world,
+        Some(&mut agency),
+        Some(&mut narrative),
+        &obs,
+        6,
+        100,
+    )
+    .unwrap();
+    assert_eq!(
+        narrative.epochs,
+        vec![3, 6],
+        "the narrative's wake is spent at tick 6, its first evaluation since"
+    );
+    assert_eq!(
+        agency.ran_ticks,
+        vec![5],
+        "the agency's wake was spent at tick 5, once"
+    );
     assert!(wakes_owed(&comp).is_empty());
-    assert_eq!(woken_in_journal(&comp), vec![("narrative".to_string(), 3), ("agency".to_string(), 5), ("narrative".to_string(), 6)]);
+    assert_eq!(
+        woken_in_journal(&comp),
+        vec![
+            ("narrative".to_string(), 3),
+            ("agency".to_string(), 5),
+            ("narrative".to_string(), 6)
+        ]
+    );
 }

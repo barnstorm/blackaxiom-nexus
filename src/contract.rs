@@ -26,7 +26,14 @@ pub trait Checkpoint {
 pub trait DecisionCollector {
     /// Collects intents at B2 against an immutable read-only world view.
     /// Provisional decision state is keyed by `tx_id` and must not become permanent until `commit_decisions`.
-    fn collect_decisions(&mut self, tx_id: &str, tick: Tick, world: &dyn Provider, observer: &Observer, budget: usize) -> Result<Vec<Intent>>;
+    fn collect_decisions(
+        &mut self,
+        tx_id: &str,
+        tick: Tick,
+        world: &dyn Provider,
+        observer: &Observer,
+        budget: usize,
+    ) -> Result<Vec<Intent>>;
     /// Commits provisional decision state after the world tick commits (B3).
     fn commit_decisions(&mut self, tx_id: &str) -> Result<()>;
     /// Discards or restores provisional decision state when the world tick fails (I-08).
@@ -43,14 +50,21 @@ pub trait DecisionCollector {
     /// the events after `frontier.cursor`. An error leaves the gap unresolved: the composition suspends the agency's
     /// scope and asks again at the agency's next B4 once the host has resumed it. The default does nothing and
     /// succeeds: a collector that keeps no projection of the journal has nothing to rebuild.
-    fn resynchronize(&mut self, _world: &dyn Provider, _observer: &Observer, _frontier: &Frontier) -> Result<()> {
+    fn resynchronize(
+        &mut self,
+        _world: &dyn Provider,
+        _observer: &Observer,
+        _frontier: &Frontier,
+    ) -> Result<()> {
         Ok(())
     }
     /// A narrative request addressed to an actor (NEXUS §14: a motivation request; AUTH-003, AUTH-004). The
     /// actor's decision authority accepts, refuses or defers; nothing is sent until it accepts. The default
     /// refuses (rule 3: a fixed default, no handler means nobody takes it up).
     fn narrative_request(&mut self, _req: &NarrativeRequest) -> Result<InterventionDecision> {
-        Ok(InterventionDecision::Refuse { reason: "NO_DECISION_HANDLER".into() })
+        Ok(InterventionDecision::Refuse {
+            reason: "NO_DECISION_HANDLER".into(),
+        })
     }
     /// The world decision-lease authorization `(issuer_id, execution_epoch)` that this decision authority holds for
     /// `actor_id` (named by agent id or world entity) when it accepts a narrative motivation request (NEXUS §9, §14;
@@ -83,7 +97,14 @@ pub trait DecisionCollector {
 /// A collector borrowed mutably is a collector: what wraps one (a recorder, NEXUS §19) can wrap the `&mut dyn
 /// DecisionCollector` a composition is handed.
 impl<T: DecisionCollector + ?Sized> DecisionCollector for &mut T {
-    fn collect_decisions(&mut self, tx_id: &str, tick: Tick, world: &dyn Provider, observer: &Observer, budget: usize) -> Result<Vec<Intent>> {
+    fn collect_decisions(
+        &mut self,
+        tx_id: &str,
+        tick: Tick,
+        world: &dyn Provider,
+        observer: &Observer,
+        budget: usize,
+    ) -> Result<Vec<Intent>> {
         (**self).collect_decisions(tx_id, tick, world, observer, budget)
     }
     fn commit_decisions(&mut self, tx_id: &str) -> Result<()> {
@@ -98,7 +119,12 @@ impl<T: DecisionCollector + ?Sized> DecisionCollector for &mut T {
     fn apply_outcome(&mut self, receipt: &Receipt) -> Result<()> {
         (**self).apply_outcome(receipt)
     }
-    fn resynchronize(&mut self, world: &dyn Provider, observer: &Observer, frontier: &Frontier) -> Result<()> {
+    fn resynchronize(
+        &mut self,
+        world: &dyn Provider,
+        observer: &Observer,
+        frontier: &Frontier,
+    ) -> Result<()> {
         (**self).resynchronize(world, observer, frontier)
     }
     fn narrative_request(&mut self, req: &NarrativeRequest) -> Result<InterventionDecision> {
@@ -154,7 +180,12 @@ pub struct Transfer {
 impl Transfer {
     pub fn parameters(&self) -> Value {
         let leg = |l: &TransferLeg| {
-            Value::map([("from", l.from.as_str().into()), ("to", l.to.as_str().into()), ("resource", l.resource.as_str().into()), ("quantity", l.quantity.into())])
+            Value::map([
+                ("from", l.from.as_str().into()),
+                ("to", l.to.as_str().into()),
+                ("resource", l.resource.as_str().into()),
+                ("quantity", l.quantity.into()),
+            ])
         };
         Value::map([("legs", Value::List(self.legs.iter().map(leg).collect()))])
     }
@@ -163,18 +194,31 @@ impl Transfer {
     /// quantity that is not positive, a leg from an account to itself.
     pub fn from_parameters(v: &Value) -> Result<Self> {
         let invalid = |m: String| NexusError::new(ErrorCode::InvalidSchema, m);
-        let list = req(v, "legs")?.as_list().ok_or_else(|| invalid("a transfer's legs are a list".into()))?;
+        let list = req(v, "legs")?
+            .as_list()
+            .ok_or_else(|| invalid("a transfer's legs are a list".into()))?;
         if list.is_empty() {
             return Err(invalid("a transfer has at least one leg".into()));
         }
         let mut legs = Vec::with_capacity(list.len());
         for l in list {
-            let leg = TransferLeg { from: req_str(l, "from")?, to: req_str(l, "to")?, resource: req_str(l, "resource")?, quantity: req_int(l, "quantity")? };
+            let leg = TransferLeg {
+                from: req_str(l, "from")?,
+                to: req_str(l, "to")?,
+                resource: req_str(l, "resource")?,
+                quantity: req_int(l, "quantity")?,
+            };
             if leg.quantity <= 0 {
-                return Err(invalid(format!("a leg moves a positive quantity, not {}", leg.quantity)));
+                return Err(invalid(format!(
+                    "a leg moves a positive quantity, not {}",
+                    leg.quantity
+                )));
             }
             if leg.from == leg.to {
-                return Err(invalid(format!("a leg moves between two accounts, not from {} to itself", leg.from)));
+                return Err(invalid(format!(
+                    "a leg moves between two accounts, not from {} to itself",
+                    leg.from
+                )));
             }
             legs.push(leg);
         }
@@ -197,9 +241,133 @@ impl Transfer {
     }
 }
 
+/// The input a narrative accepts when an outbox request is dispatched to its target (OMEN §16.2, §22.1;
+/// `omen::InputType::RecordRequestDispatched`, owned by `omen:core`). Named here once so NEXUS uses OMEN's exact
+/// vocabulary name (Rule 2).
+pub const INPUT_RECORD_REQUEST_DISPATCHED: &str = "core:record_request_dispatched";
+
+/// The input a narrative accepts when a dispatched request is acknowledged as queued/running by its target without
+/// reaching a terminal disposition (OMEN §16.2, §22.1; `omen::InputType::RecordRequestAck`, owned by `omen:core`).
+pub const INPUT_RECORD_REQUEST_ACK: &str = "core:record_request_ack";
+
 /// The input a narrative accepts for how a request ended. It is OMEN's own published name (`omen::InputType::
 /// RecordTaskResult`, in its vocabulary under omen:core); the composition sends it, so it is named here once.
 pub const INPUT_RECORD_TASK_RESULT: &str = "core:record_task_result";
+
+/// The cancellation reason supplied to `Provider::cancel` when the narrative invalidates or requests cancellation of
+/// an already-dispatched request (NEXUS §8 `action.cancel`, §14; OMEN §16.2; OM-R02.T4).
+pub const NARRATIVE_CANCEL_REASON: &str = "narrative_cancel_requested";
+
+/// Lifecycle state of an outgoing narrative request across the composition outbox (NEXUS §11, §12.3, §14; OMEN
+/// §16.2; OM-R02.T4).
+///
+/// Uses the single canonical state name for each state from OMEN §16.2 (Rule 2):
+/// - [`Pending`](Self::Pending) (`"pending"`): persisted by the narrative, not yet dispatched to its target.
+/// - [`Dispatched`](Self::Dispatched) (`"dispatched"`): submitted to the target (or held in unknown-outcome
+///   reconciliation); dispatch is reported to the narrative via [`INPUT_RECORD_REQUEST_DISPATCHED`].
+/// - [`Acknowledged`](Self::Acknowledged) (`"acknowledged"`): target confirmed the operation is queued, accepted,
+///   or running; reported via [`INPUT_RECORD_REQUEST_ACK`].
+/// - [`CancelRequested`](Self::CancelRequested) (`"cancel_requested"`): narrative invalidated or cancelled the
+///   request after dispatch; `Provider::cancel` is dispatched to the world, and any late world completion is refused
+///   without repeating effects.
+/// - Terminal dispositions: [`Completed`](Self::Completed) (`"completed"`), [`Failed`](Self::Failed) (`"failed"`),
+///   [`Cancelled`](Self::Cancelled) (`"cancelled"`), [`Expired`](Self::Expired) (`"expired"`).
+///
+/// Permitted transitions:
+/// - `Pending` -> `Dispatched | Acknowledged | CancelRequested | Completed | Failed | Cancelled | Expired`
+/// - `Dispatched` -> `Acknowledged | CancelRequested | Completed | Failed | Cancelled | Expired`
+/// - `Acknowledged` -> `CancelRequested | Completed | Failed | Cancelled | Expired`
+/// - `CancelRequested` -> `Cancelled | Completed | Failed | Expired`
+/// - Terminal states (`Completed`, `Failed`, `Cancelled`, `Expired`) never transition; late results arriving after
+///   cancellation or terminal disposition are refused without repeating effects.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum NarrativeRequestStatus {
+    Pending,
+    Dispatched,
+    Acknowledged,
+    CancelRequested,
+    Completed,
+    Failed,
+    Cancelled,
+    Expired,
+}
+
+impl NarrativeRequestStatus {
+    /// The canonical wire name for this lifecycle state (OMEN §16.2; Rule 2).
+    pub fn as_str(self) -> &'static str {
+        match self {
+            NarrativeRequestStatus::Pending => "pending",
+            NarrativeRequestStatus::Dispatched => "dispatched",
+            NarrativeRequestStatus::Acknowledged => "acknowledged",
+            NarrativeRequestStatus::CancelRequested => "cancel_requested",
+            NarrativeRequestStatus::Completed => "completed",
+            NarrativeRequestStatus::Failed => "failed",
+            NarrativeRequestStatus::Cancelled => "cancelled",
+            NarrativeRequestStatus::Expired => "expired",
+        }
+    }
+
+    /// Parses the canonical wire name for a lifecycle state.
+    pub fn parse(s: &str) -> Option<Self> {
+        Some(match s {
+            "pending" => NarrativeRequestStatus::Pending,
+            "dispatched" => NarrativeRequestStatus::Dispatched,
+            "acknowledged" => NarrativeRequestStatus::Acknowledged,
+            "cancel_requested" => NarrativeRequestStatus::CancelRequested,
+            "completed" => NarrativeRequestStatus::Completed,
+            "failed" => NarrativeRequestStatus::Failed,
+            "cancelled" => NarrativeRequestStatus::Cancelled,
+            "expired" => NarrativeRequestStatus::Expired,
+            _ => return None,
+        })
+    }
+
+    /// Whether this state is a final disposition (`completed`, `failed`, `cancelled`, `expired`).
+    pub fn is_terminal(self) -> bool {
+        matches!(
+            self,
+            NarrativeRequestStatus::Completed
+                | NarrativeRequestStatus::Failed
+                | NarrativeRequestStatus::Cancelled
+                | NarrativeRequestStatus::Expired
+        )
+    }
+
+    /// Whether transitioning from `self` to `next` is legal under the outbox lifecycle.
+    pub fn can_transition_to(self, next: Self) -> bool {
+        use NarrativeRequestStatus::*;
+        match self {
+            Pending => matches!(
+                next,
+                Dispatched | Acknowledged | CancelRequested | Completed | Failed | Cancelled | Expired
+            ),
+            Dispatched => matches!(
+                next,
+                Acknowledged | CancelRequested | Completed | Failed | Cancelled | Expired
+            ),
+            Acknowledged => matches!(
+                next,
+                CancelRequested | Completed | Failed | Cancelled | Expired
+            ),
+            CancelRequested => matches!(next, Cancelled | Completed | Failed | Expired),
+            Completed | Failed | Cancelled | Expired => false,
+        }
+    }
+
+    /// Maps a NEXUS provider receipt [`Status`] to the corresponding narrative request lifecycle state.
+    pub fn from_receipt_status(status: Status) -> Self {
+        match status {
+            Status::Completed => NarrativeRequestStatus::Completed,
+            Status::Failed | Status::Rejected => NarrativeRequestStatus::Failed,
+            Status::Cancelled => NarrativeRequestStatus::Cancelled,
+            Status::Expired => NarrativeRequestStatus::Expired,
+            Status::Queued | Status::Accepted | Status::Running => {
+                NarrativeRequestStatus::Acknowledged
+            }
+            Status::Reconciling => NarrativeRequestStatus::Dispatched,
+        }
+    }
+}
 
 /// The world command that registers who holds decision or partitioned execution authority over an actor (EDICT
 /// Addendum 01 ED-A020; NEXUS §7, §14). Parameters: `scope` (the actor's world identifier), `provider` (the holder's
@@ -222,12 +390,22 @@ pub fn lease_epoch(receipt: &Receipt) -> Option<u64> {
     if receipt.status != Status::Completed {
         return None;
     }
-    receipt.authority_revision.as_deref().and_then(|s| s.strip_prefix("epoch:")).and_then(|s| s.parse::<u64>().ok()).filter(|&e| e >= 1)
+    receipt
+        .authority_revision
+        .as_deref()
+        .and_then(|s| s.strip_prefix("epoch:"))
+        .and_then(|s| s.parse::<u64>().ok())
+        .filter(|&e| e >= 1)
 }
 
 /// Narrative epoch evaluation and request routing (`narrative.epoch`, NEXUS §11, §12.3).
 pub trait NarrativeRunner {
-    fn run_epoch(&mut self, world: &dyn Provider, observer: &Observer, budget: usize) -> Result<Value>;
+    fn run_epoch(
+        &mut self,
+        world: &dyn Provider,
+        observer: &Observer,
+        budget: usize,
+    ) -> Result<Value>;
     /// The narrative's open requests (NEXUS §12.3: "Map `read_pending_requests` to the coordinator outbox"), each in
     /// the shape of [`PendingRequest`]: `request_id` and `target_adapter` always; `action_type` and `parameters`; and
     /// at the top level `actor_id` (the actor the request asks to act, if any) and `graph_id` (the graph that asks).
@@ -236,18 +414,33 @@ pub trait NarrativeRunner {
     /// is answered as failed with `INVALID_SCHEMA`. [`check_pending_requests`](crate::conformance::check_pending_requests)
     /// holds a narrative to the shape.
     fn pending_requests(&self) -> Vec<Value>;
-    fn submit_narrative_input(&mut self, operation_id: &str, input_type: &str, payload: Value) -> Result<Receipt>;
+    fn submit_narrative_input(
+        &mut self,
+        operation_id: &str,
+        input_type: &str,
+        payload: Value,
+    ) -> Result<Receipt>;
 }
 
 /// A narrative borrowed mutably is a narrative, as a collector is ([`DecisionCollector`]).
 impl<T: NarrativeRunner + ?Sized> NarrativeRunner for &mut T {
-    fn run_epoch(&mut self, world: &dyn Provider, observer: &Observer, budget: usize) -> Result<Value> {
+    fn run_epoch(
+        &mut self,
+        world: &dyn Provider,
+        observer: &Observer,
+        budget: usize,
+    ) -> Result<Value> {
         (**self).run_epoch(world, observer, budget)
     }
     fn pending_requests(&self) -> Vec<Value> {
         (**self).pending_requests()
     }
-    fn submit_narrative_input(&mut self, operation_id: &str, input_type: &str, payload: Value) -> Result<Receipt> {
+    fn submit_narrative_input(
+        &mut self,
+        operation_id: &str,
+        input_type: &str,
+        payload: Value,
+    ) -> Result<Receipt> {
         (**self).submit_narrative_input(operation_id, input_type, payload)
     }
 }
@@ -292,7 +485,13 @@ impl PendingRequest {
         m.insert("target_adapter".into(), self.target_adapter.as_str().into());
         m.insert("action_type".into(), self.action_type.as_str().into());
         m.insert("parameters".into(), self.parameters.clone());
-        for (key, text) in [("actor_id", &self.actor_id), ("graph_id", &self.graph_id), ("occurrence_id", &self.occurrence_id), ("role_id", &self.role_id), ("correlation_id", &self.correlation_id)] {
+        for (key, text) in [
+            ("actor_id", &self.actor_id),
+            ("graph_id", &self.graph_id),
+            ("occurrence_id", &self.occurrence_id),
+            ("role_id", &self.role_id),
+            ("correlation_id", &self.correlation_id),
+        ] {
             if let Some(t) = text {
                 m.insert(key.into(), t.as_str().into());
             }
@@ -301,16 +500,32 @@ impl PendingRequest {
             m.insert("deadline_tick".into(), t.into());
         }
         if !self.causation_refs.is_empty() {
-            m.insert("causation_refs".into(), Value::List(self.causation_refs.iter().map(|s| s.as_str().into()).collect()));
+            m.insert(
+                "causation_refs".into(),
+                Value::List(
+                    self.causation_refs
+                        .iter()
+                        .map(|s| s.as_str().into())
+                        .collect(),
+                ),
+            );
         }
         Value::Map(m)
     }
 
     /// Reads an entry, refusing with `InvalidSchema` (naming the field) one that breaks the shape.
     pub fn from_value(v: &Value) -> Result<Self> {
-        let bad = |field: &str, what: &str| NexusError::new(ErrorCode::InvalidSchema, format!("a pending request's {field} {what}"));
+        let bad = |field: &str, what: &str| {
+            NexusError::new(
+                ErrorCode::InvalidSchema,
+                format!("a pending request's {field} {what}"),
+            )
+        };
         if v.as_map().is_none() {
-            return Err(NexusError::new(ErrorCode::InvalidSchema, "a pending request is an object with a request_id"));
+            return Err(NexusError::new(
+                ErrorCode::InvalidSchema,
+                "a pending request is an object with a request_id",
+            ));
         }
         let required = |field: &str| match v.get(field) {
             Some(Value::Str(s)) if !s.is_empty() => Ok(s.clone()),
@@ -344,9 +559,21 @@ impl PendingRequest {
                 None | Some(Value::Null) => Vec::new(),
                 Some(Value::List(l)) => l
                     .iter()
-                    .map(|x| x.as_str().filter(|s| !s.is_empty()).map(str::to_string).ok_or_else(|| bad("causation_refs", "is a list of non-empty text, or absent")))
+                    .map(|x| {
+                        x.as_str()
+                            .filter(|s| !s.is_empty())
+                            .map(str::to_string)
+                            .ok_or_else(|| {
+                                bad("causation_refs", "is a list of non-empty text, or absent")
+                            })
+                    })
                     .collect::<Result<Vec<_>>>()?,
-                Some(_) => return Err(bad("causation_refs", "is a list of non-empty text, or absent")),
+                Some(_) => {
+                    return Err(bad(
+                        "causation_refs",
+                        "is a list of non-empty text, or absent",
+                    ))
+                }
             },
         })
     }
@@ -437,17 +664,36 @@ impl HandoffRequest {
             ("to_executor", self.to_executor.as_str().into()),
             ("revoked_epoch", (self.revoked_epoch as i64).into()),
             ("granted_epoch", (self.granted_epoch as i64).into()),
-            ("checkpoint_version", (self.checkpoint_version as i64).into()),
+            (
+                "checkpoint_version",
+                (self.checkpoint_version as i64).into(),
+            ),
             ("checkpoint", self.checkpoint.clone()),
-            ("resource_claims", Value::List(self.resource_claims.iter().map(|s| s.as_str().into()).collect())),
+            (
+                "resource_claims",
+                Value::List(
+                    self.resource_claims
+                        .iter()
+                        .map(|s| s.as_str().into())
+                        .collect(),
+                ),
+            ),
         ])
     }
 
     pub fn from_value(v: &Value) -> Result<Self> {
         let claims = match v.get("resource_claims") {
             None => Vec::new(),
-            Some(Value::List(l)) => l.iter().filter_map(|x| x.as_str().map(str::to_string)).collect(),
-            Some(_) => return Err(NexusError::new(ErrorCode::InvalidSchema, "resource_claims must be a list")),
+            Some(Value::List(l)) => l
+                .iter()
+                .filter_map(|x| x.as_str().map(str::to_string))
+                .collect(),
+            Some(_) => {
+                return Err(NexusError::new(
+                    ErrorCode::InvalidSchema,
+                    "resource_claims must be a list",
+                ))
+            }
         };
         Ok(HandoffRequest {
             actor_id: req_str(v, "actor_id")?,
@@ -515,18 +761,32 @@ impl NarrativeRequest {
     /// reserved `causation_refs` key of `parameters`, as an [`Intent`](crate::Intent) keeps its own, so the struct's
     /// shape is unchanged for every constructor.
     pub fn causation_refs(&self) -> Vec<String> {
-        self.parameters.get(crate::message::INTENT_CAUSATION_KEY).and_then(Value::as_list).map(|l| l.iter().filter_map(|x| x.as_str().map(str::to_string)).collect()).unwrap_or_default()
+        self.parameters
+            .get(crate::message::INTENT_CAUSATION_KEY)
+            .and_then(Value::as_list)
+            .map(|l| {
+                l.iter()
+                    .filter_map(|x| x.as_str().map(str::to_string))
+                    .collect()
+            })
+            .unwrap_or_default()
     }
 
     /// This request, caused by `causes` (duplicates dropped, order kept).
     pub fn with_causation(mut self, causes: Vec<String>) -> Self {
         let mut seen = std::collections::BTreeSet::new();
-        let causes: Vec<String> = causes.into_iter().filter(|c| !c.is_empty() && seen.insert(c.clone())).collect();
+        let causes: Vec<String> = causes
+            .into_iter()
+            .filter(|c| !c.is_empty() && seen.insert(c.clone()))
+            .collect();
         if let Value::Map(m) = &mut self.parameters {
             if causes.is_empty() {
                 m.remove(crate::message::INTENT_CAUSATION_KEY);
             } else {
-                m.insert(crate::message::INTENT_CAUSATION_KEY.into(), Value::List(causes.iter().map(|c| Value::Str(c.clone())).collect()));
+                m.insert(
+                    crate::message::INTENT_CAUSATION_KEY.into(),
+                    Value::List(causes.iter().map(|c| Value::Str(c.clone())).collect()),
+                );
             }
         }
         self
@@ -554,16 +814,27 @@ impl NarrativeRequest {
 
     pub fn from_value(v: &Value) -> Result<Self> {
         let cls_str = req_str(v, "class")?;
-        let class = InterventionClass::parse(&cls_str).ok_or_else(|| NexusError::new(ErrorCode::InvalidSchema, format!("unknown intervention class {cls_str:?}")))?;
+        let class = InterventionClass::parse(&cls_str).ok_or_else(|| {
+            NexusError::new(
+                ErrorCode::InvalidSchema,
+                format!("unknown intervention class {cls_str:?}"),
+            )
+        })?;
         Ok(NarrativeRequest {
             request_id: req_str(v, "request_id")?,
             class,
             graph_id: req_str(v, "graph_id")?,
             occurrence_id: req_str(v, "occurrence_id")?,
             role_id: v.get("role_id").and_then(Value::as_str).map(str::to_string),
-            actor_id: v.get("actor_id").and_then(Value::as_str).map(str::to_string),
+            actor_id: v
+                .get("actor_id")
+                .and_then(Value::as_str)
+                .map(str::to_string),
             action_type: req_str(v, "action_type")?,
-            parameters: v.get("parameters").cloned().unwrap_or_else(|| Value::Map(BTreeMap::new())),
+            parameters: v
+                .get("parameters")
+                .cloned()
+                .unwrap_or_else(|| Value::Map(BTreeMap::new())),
             expiry_tick: v.get("expiry_tick").and_then(Value::as_int),
             correlation_id: req_str(v, "correlation_id")?,
         })
@@ -584,7 +855,10 @@ impl InterventionDecision {
         match self {
             InterventionDecision::Accept => Value::map([("decision", "accept".into())]),
             InterventionDecision::Defer => Value::map([("decision", "defer".into())]),
-            InterventionDecision::Refuse { reason } => Value::map([("decision", "refuse".into()), ("reason", reason.as_str().into())]),
+            InterventionDecision::Refuse { reason } => Value::map([
+                ("decision", "refuse".into()),
+                ("reason", reason.as_str().into()),
+            ]),
         }
     }
 
@@ -592,8 +866,13 @@ impl InterventionDecision {
         match req_str(v, "decision")?.as_str() {
             "accept" => Ok(InterventionDecision::Accept),
             "defer" => Ok(InterventionDecision::Defer),
-            "refuse" => Ok(InterventionDecision::Refuse { reason: req_str(v, "reason")? }),
-            other => Err(NexusError::new(ErrorCode::InvalidSchema, format!("unknown intervention decision {other:?}"))),
+            "refuse" => Ok(InterventionDecision::Refuse {
+                reason: req_str(v, "reason")?,
+            }),
+            other => Err(NexusError::new(
+                ErrorCode::InvalidSchema,
+                format!("unknown intervention decision {other:?}"),
+            )),
         }
     }
 }
