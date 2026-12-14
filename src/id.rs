@@ -105,3 +105,21 @@ pub struct Frontier {
     pub cursor: Cursor,
     pub tick: Tick,
 }
+
+impl Frontier {
+    pub fn to_value(&self) -> crate::value::Value {
+        crate::value::Value::map([
+            ("revision", self.revision.0.as_str().into()),
+            ("cursor", (self.cursor as i64).into()),
+            ("tick", self.tick.into()),
+        ])
+    }
+
+    pub fn from_value(v: &crate::value::Value) -> Result<Self> {
+        let rev = crate::message::req_str(v, "revision")?;
+        let cursor = u64::try_from(crate::message::req_int(v, "cursor")?)
+            .map_err(|_| NexusError::new(ErrorCode::InvalidSchema, "cursor must not be negative"))?;
+        let tick = crate::message::req_int(v, "tick")?;
+        Ok(Frontier { revision: Revision(rev), cursor, tick })
+    }
+}

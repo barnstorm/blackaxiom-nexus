@@ -4,7 +4,7 @@ use crate::error::{ErrorCode, NexusError, Result};
 use crate::id::{QualifiedId, Tick};
 use crate::json;
 use crate::value::Value;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 pub fn req<'a>(v: &'a Value, key: &str) -> Result<&'a Value> {
     v.get(key)
@@ -28,7 +28,8 @@ fn opt_str(v: &Value, key: &str) -> Option<String> {
     v.get(key).and_then(Value::as_str).map(str::to_string)
 }
 
-fn str_list(v: &Value, key: &str) -> Result<Vec<String>> {
+/// A list of strings, or empty when the key is absent.
+pub fn str_list(v: &Value, key: &str) -> Result<Vec<String>> {
     match v.get(key) {
         None => Ok(Vec::new()),
         Some(Value::List(l)) => l
@@ -143,6 +144,20 @@ impl Envelope {
 
 /// Proposed operation. `operation_id` is distinct from any transport message id and is
 /// stable across retransmission.
+///
+/// # Correlation and causal references (NEXUS §5, §9, §10; NX-R01.T3)
+///
+/// An `Intent` also carries two tracing fields, kept under reserved top-level keys of `parameters` so that the
+/// struct's shape, every struct literal, pattern and clone in every consumer are unchanged: `correlation_id` (the
+/// one id that traces this operation across engines, NEXUS §20: "Trace one correlation ID across engines") and
+/// `causation_refs` (the events that caused it, NEXUS §10: "Use causal references, not a fabricated global
+/// sequence, to connect them"), the envelope's own names (NEXUS §5). They are read with
+/// [`correlation_id`](Self::correlation_id) and [`causation_refs`](Self::causation_refs), set with
+/// [`with_correlation`](Self::with_correlation) and [`with_causation`](Self::with_causation); the domain's own
+/// parameters, without them, with [`domain_parameters`](Self::domain_parameters). They are left out of
+/// [`payload_hash`](Self::payload_hash): a retry may be traced differently and be the same operation (NEXUS §9). A
+/// value written before they existed has neither key and reads with none (the migration); a malformed one (a
+/// non-text id, an empty id, a list that is not all text) is refused `InvalidSchema`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Intent {
     pub operation_id: String,
@@ -151,10 +166,18 @@ pub struct Intent {
     pub action_type: String,
     pub schema_version: u32,
     pub effective_tick: Option<Tick>,
-    pub expected_revision: Option<String>,
+    /// The revision each authority is expected to be at when this is committed, by provider instance id
+    /// (NEXUS §9 `expected_revisions: {world: r108}`): a provider whose current `Frontier.revision` differs
+    /// answers `RevisionConflict` and changes nothing.
+    pub expected_revisions: BTreeMap<String, String>,
     pub execution_epoch: Option<u64>,
     pub parameters: Value,
 }
+
+/// The reserved top-level key of an [`Intent`]'s `parameters` that carries its correlation id (NEXUS §5, §20).
+pub const INTENT_CORRELATION_KEY: &str = "correlation_id";
+/// The reserved top-level key of an [`Intent`]'s `parameters` that carries its causal references (NEXUS §5, §10).
+pub const INTENT_CAUSATION_KEY: &str = "causation_refs";
 
 impl Intent {
     pub fn to_value(&self) -> Value {
@@ -170,8 +193,8 @@ impl Intent {
         if let Some(t) = self.effective_tick {
             m.insert("effective_tick".into(), t.into());
         }
-        if let Some(r) = &self.expected_revision {
-            m.insert("expected_revision".into(), r.as_str().into());
+        if !self.expected_revisions.is_empty() {
+            m.insert("expected_revisions".into(), Value::Map(self.expected_revisions.iter().map(|(k, v)| (k.clone(), v.as_str().into())).collect()));
         }
         if let Some(ep) = self.execution_epoch {
             m.insert("execution_epoch".into(), (ep as i64).into());
@@ -185,7 +208,7 @@ impl Intent {
             Some(Value::Int(i)) if *i >= 0 => Some(*i as u64),
             _ => return Err(NexusError::new(ErrorCode::InvalidSchema, "execution_epoch must be a non-negative integer")),
         };
-        Ok(Intent {
+        let intent = Intent {
             operation_id: req_str(v, "operation_id")?,
             issuer_id: req_str(v, "issuer_id")?,
             actor_ref: opt_str(v, "actor_ref"),
@@ -193,17 +216,109 @@ impl Intent {
             schema_version: u32::try_from(req_int(v, "schema_version")?)
                 .map_err(|_| NexusError::new(ErrorCode::InvalidSchema, "schema_version out of range"))?,
             effective_tick: v.get("effective_tick").and_then(Value::as_int),
-            expected_revision: opt_str(v, "expected_revision"),
+            expected_revisions: match v.get("expected_revisions") {
+                None | Some(Value::Null) => BTreeMap::new(),
+                Some(Value::Map(m)) => m.iter().filter_map(|(k, v)| v.as_str().map(|s| (k.clone(), s.to_string()))).collect(),
+                Some(_) => return Err(NexusError::new(ErrorCode::InvalidSchema, "expected_revisions must be an object of strings")),
+            },
             execution_epoch,
             parameters: v.get("parameters").cloned().unwrap_or(Value::Map(BTreeMap::new())),
-        })
+        };
+        // The tracing fields are validated where they are read (NEXUS §5: the receiver validates before decoding).
+        intent.correlation_id()?;
+        intent.causation_refs()?;
+        Ok(intent)
     }
 
-    /// Canonical hash of the semantic payload (everything except the operation id).
+    /// The correlation id that traces this operation across engines (NEXUS §20), or none. `InvalidSchema` when the
+    /// key is present and is not non-empty text.
+    pub fn correlation_id(&self) -> Result<Option<&str>> {
+        match self.parameters.get(INTENT_CORRELATION_KEY) {
+            None | Some(Value::Null) => Ok(None),
+            Some(Value::Str(c)) if !c.is_empty() => Ok(Some(c.as_str())),
+            Some(Value::Str(_)) => Err(NexusError::new(ErrorCode::InvalidSchema, "correlation_id must not be empty, or absent")),
+            Some(_) => Err(NexusError::new(ErrorCode::InvalidSchema, "correlation_id must be text, or absent")),
+        }
+    }
+
+    /// The events that caused this operation (NEXUS §10), in the order given; empty where none is named.
+    /// `InvalidSchema` when the key is present and is not a list of non-empty text.
+    pub fn causation_refs(&self) -> Result<Vec<String>> {
+        match self.parameters.get(INTENT_CAUSATION_KEY) {
+            None | Some(Value::Null) => Ok(Vec::new()),
+            Some(Value::List(l)) => l
+                .iter()
+                .map(|x| {
+                    x.as_str()
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_string)
+                        .ok_or_else(|| NexusError::new(ErrorCode::InvalidSchema, "causation_refs must hold non-empty text"))
+                })
+                .collect(),
+            Some(_) => Err(NexusError::new(ErrorCode::InvalidSchema, "causation_refs must be a list of text, or absent")),
+        }
+    }
+
+    /// The parameters as the domain reads them: `parameters` without the two tracing keys.
+    pub fn domain_parameters(&self) -> Value {
+        match &self.parameters {
+            Value::Map(m) if m.contains_key(INTENT_CORRELATION_KEY) || m.contains_key(INTENT_CAUSATION_KEY) => {
+                Value::Map(m.iter().filter(|(k, _)| k.as_str() != INTENT_CORRELATION_KEY && k.as_str() != INTENT_CAUSATION_KEY).map(|(k, v)| (k.clone(), v.clone())).collect())
+            }
+            other => other.clone(),
+        }
+    }
+
+    /// This intent, traced under `correlation` (non-empty text; an empty one clears it).
+    pub fn with_correlation(mut self, correlation: impl Into<String>) -> Self {
+        let c = correlation.into();
+        self.parameters = Self::with_key(self.parameters, INTENT_CORRELATION_KEY, if c.is_empty() { None } else { Some(Value::Str(c)) });
+        self
+    }
+
+    /// This intent, caused by `causes` (the events that caused it, NEXUS §10; duplicates are dropped, order kept).
+    pub fn with_causation(mut self, causes: Vec<String>) -> Self {
+        let mut seen = BTreeSet::new();
+        let causes: Vec<String> = causes.into_iter().filter(|c| !c.is_empty() && seen.insert(c.clone())).collect();
+        self.parameters = Self::with_key(self.parameters, INTENT_CAUSATION_KEY, if causes.is_empty() { None } else { Some(Value::List(causes.iter().map(|c| Value::Str(c.clone())).collect())) });
+        self
+    }
+
+    /// This intent with no tracing fields.
+    pub fn without_tracing(mut self) -> Self {
+        self.parameters = Self::with_key(self.parameters, INTENT_CAUSATION_KEY, None);
+        self.parameters = Self::with_key(self.parameters, INTENT_CORRELATION_KEY, None);
+        self
+    }
+
+    fn with_key(parameters: Value, key: &str, value: Option<Value>) -> Value {
+        let mut m = match parameters {
+            Value::Map(m) => m,
+            Value::Null => BTreeMap::new(),
+            other => return other,
+        };
+        match value {
+            Some(v) => {
+                m.insert(key.into(), v);
+            }
+            None => {
+                m.remove(key);
+            }
+        }
+        Value::Map(m)
+    }
+
+    /// Canonical hash of the semantic payload: what the operation does. The operation id, the tick it is
+    /// scheduled for, the revisions it expects and the tracing fields are not part of it (NEXUS §9: a retry may carry
+    /// a new tick, new expected revisions or another trace and still be the same operation; a different payload under
+    /// the same id is refused).
     pub fn payload_hash(&self) -> String {
         let mut v = self.to_value();
         if let Value::Map(m) = &mut v {
             m.remove("operation_id");
+            m.remove("effective_tick");
+            m.remove("expected_revisions");
+            m.insert("parameters".into(), self.domain_parameters());
         }
         json::hash(&v)
     }
@@ -342,6 +457,23 @@ pub struct Event {
 }
 
 impl Event {
+    /// The observers a `witnessed` event names (`crate::provider::WITNESSED`), in the order it lists them.
+    pub fn witnesses(&self) -> Vec<String> {
+        self.payload.get("witnesses").and_then(Value::as_list).map(|l| l.iter().filter_map(|w| w.as_str().map(str::to_string)).collect()).unwrap_or_default()
+    }
+
+    /// Projects entity references in the event to actor IDs using the consumer's bindings.
+    /// Call on an observer-scoped event. The committed payload and visibility stay intact.
+    pub fn actor_fields(&self, mut actor_of: impl FnMut(&str) -> Option<String>) -> BTreeMap<String, Value> {
+        let mut fields: BTreeMap<_, _> = self.payload.as_map().into_iter().flatten()
+            .filter_map(|(field, value)| Some((field.clone(), actor_of(value.as_str()?)?.into())))
+            .collect();
+        if let Some(actor) = self.actor_id.as_deref().and_then(actor_of) {
+            fields.insert("actor".into(), actor.into());
+        }
+        fields
+    }
+
     pub fn to_value(&self) -> Value {
         let mut m: BTreeMap<String, Value> = BTreeMap::new();
         m.insert("event_id".into(), self.event_id.as_str().into());
