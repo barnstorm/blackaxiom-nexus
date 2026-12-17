@@ -412,6 +412,10 @@ impl Advance for ExternalWorld {
                 "simulated world failure",
             ));
         }
+        // A world already at the target, asked again by a step that is repeated, has nothing left to resolve there.
+        if self.overshoot_by == 0 && target == self.tick {
+            return Ok(self.frontier());
+        }
         let reach = if self.overshoot_by > 0 {
             target + self.overshoot_by
         } else {
@@ -5708,7 +5712,8 @@ fn a_tick_repeated_after_it_failed_while_routing_tells_the_narrative_what_the_ti
     // nothing new about it, and a run that failed and recovered hears what a run that never failed hears.
     struct Told {
         open: Vec<Value>,
-        heard: Vec<(String, String)>,
+        now: Tick,
+        heard: Vec<(Tick, String, String)>,
         fail_next_dispatch_of: Option<String>,
     }
     impl NarrativeRunner for Told {
@@ -5727,14 +5732,14 @@ fn a_tick_repeated_after_it_failed_while_routing_tells_the_narrative_what_the_ti
             if ty == nexus::contract::INPUT_RECORD_TASK_RESULT {
                 self.open.retain(|r| r.get("request_id").and_then(Value::as_str) != Some(id.as_str()));
             }
-            self.heard.push((id, ty.to_string()));
+            self.heard.push((self.now, id, ty.to_string()));
             Ok(Receipt::new(op, Status::Completed))
         }
     }
     let run = |fails: bool| {
         let mut world = ExternalWorld::new("ext:world");
         world.queue_then_complete = true;
-        world.completes_after = 1;
+        world.completes_after = 2;
         let mut comp = Composition::new("sess:rep", &full_slots(), &[&world]).unwrap();
         let ask = |id: &str| {
             Value::map([
@@ -5746,23 +5751,27 @@ fn a_tick_repeated_after_it_failed_while_routing_tells_the_narrative_what_the_ti
         };
         let mut narrative = Told {
             open: vec![ask("req:a"), ask("req:b")],
+            now: 0,
             heard: Vec::new(),
             fail_next_dispatch_of: fails.then(|| "req:b".to_string()),
         };
         let obs = Observer::unrestricted("coord");
         let mut failed = 0;
         for t in 1..=4 {
+            narrative.now = t;
             while comp.step_tick(&mut world, None, Some(&mut narrative), &obs, t, 100).is_err() {
                 failed += 1;
                 assert!(failed < 3, "the repeated tick completes");
             }
         }
-        (failed, narrative.heard.into_iter().filter(|(id, _)| id == "req:a").collect::<Vec<_>>())
+        (failed, narrative.heard.into_iter().filter(|(_, id, _)| id == "req:a").collect::<Vec<_>>())
     };
     let (steady, recovered) = (run(false), run(true));
     assert_eq!((steady.0, recovered.0), (0, 1), "one tick failed, in one of the runs");
-    assert!(steady.1.len() >= 2, "{:?}", steady.1);
-    assert_eq!(recovered.1, steady.1, "the narrative hears the same of the first request");
+    let of = |ticks: &[(Tick, &str)]| ticks.iter().map(|(t, ty)| (*t, "req:a".to_string(), ty.to_string())).collect::<Vec<_>>();
+    let expected = of(&[(1, nexus::contract::INPUT_RECORD_REQUEST_DISPATCHED), (2, nexus::contract::INPUT_RECORD_REQUEST_ACK), (3, nexus::contract::INPUT_RECORD_TASK_RESULT)]);
+    assert_eq!(steady.1, expected);
+    assert_eq!(recovered.1, steady.1, "the narrative hears the same of the first request, at the same ticks");
 }
 
 #[test]
