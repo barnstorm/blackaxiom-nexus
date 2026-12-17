@@ -176,7 +176,7 @@ impl<K, V> SharedMap<K, V> {
         self.iter().next_back()
     }
 
-    fn entry<Q: Ord + ?Sized>(&self, key: &Q) -> Option<&(K, Arc<V>)>
+    fn find<Q: Ord + ?Sized>(&self, key: &Q) -> Option<&(K, Arc<V>)>
     where
         K: Borrow<Q>,
     {
@@ -193,7 +193,7 @@ impl<K, V> SharedMap<K, V> {
     where
         K: Borrow<Q>,
     {
-        self.entry(key).map(|e| &*e.1)
+        self.find(key).map(|e| &*e.1)
     }
 
     /// The value of `key` as the map holds it, to be kept without copying it.
@@ -201,14 +201,14 @@ impl<K, V> SharedMap<K, V> {
     where
         K: Borrow<Q>,
     {
-        self.entry(key).map(|e| Arc::clone(&e.1))
+        self.find(key).map(|e| Arc::clone(&e.1))
     }
 
     pub fn contains_key<Q: Ord + ?Sized>(&self, key: &Q) -> bool
     where
         K: Borrow<Q>,
     {
-        self.entry(key).is_some()
+        self.find(key).is_some()
     }
 
     /// How many keys are below `key` (`with`: below it or equal to it).
@@ -309,7 +309,7 @@ impl<K: Ord + Clone, V> SharedMap<K, V> {
         K: Borrow<Q>,
     {
         // Looked for first: a key that is not there copies nothing.
-        self.entry(key)?;
+        self.find(key)?;
         let old = Self::remove_in(&mut self.root, key);
         self.len -= 1;
         loop {
@@ -368,7 +368,7 @@ impl<K: Ord + Clone, V: Clone> SharedMap<K, V> {
     where
         K: Borrow<Q>,
     {
-        self.entry(key)?;
+        self.find(key)?;
         let mut node = &mut self.root;
         loop {
             match Arc::make_mut(node) {
@@ -382,6 +382,14 @@ impl<K: Ord + Clone, V: Clone> SharedMap<K, V> {
                 }
             }
         }
+    }
+
+    /// Removes `key` and answers its value, copied only when another copy still holds it.
+    pub fn take<Q: Ord + ?Sized>(&mut self, key: &Q) -> Option<V>
+    where
+        K: Borrow<Q>,
+    {
+        self.remove(key).map(|v| Arc::try_unwrap(v).unwrap_or_else(|shared| (*shared).clone()))
     }
 
     /// Every value, writable, in key order. All of them, and the whole tree, are copied when another copy shares them:

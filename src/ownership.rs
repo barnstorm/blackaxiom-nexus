@@ -248,7 +248,11 @@ impl OwnershipMap {
         if !authority.exclusive() {
             return None;
         }
-        let held = |want: Option<&str>| self.grants.iter().find(|g| g.family == family && g.authority == authority && g.partition.as_deref() == want);
+        // The grants stand in the order family, authority, partition, owner: the first from here on is the one, or none is.
+        let held = |want: Option<&str>| {
+            let from = Grant { family: family.into(), authority, partition: want.map(str::to_string), owner: String::new() };
+            self.grants.range(from..).next().filter(|g| g.family == family && g.authority == authority && g.partition.as_deref() == want)
+        };
         held(partition).or_else(|| held(None)).map(|g| g.owner.as_str())
     }
 
