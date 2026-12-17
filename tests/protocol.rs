@@ -1024,6 +1024,6 @@ fn a_payload_hash_is_the_hash_of_the_intent_less_its_id_tick_revisions_and_trace
             v.remove(traced);
         }
         v.insert("parameters".into(), i.domain_parameters());
-        assert_eq!(i.payload_hash(), json::hash(&Value::Map(v)), "{i:?}");
+        assert_eq!(i.payload_hash(), json::hash(&Value::Map(v.into())), "{i:?}");
     }
 }

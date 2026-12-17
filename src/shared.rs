@@ -61,6 +61,46 @@ impl<T> From<T> for Shared<T> {
     }
 }
 
+/// What a [`SharedMap`] holds may be held elsewhere too.
+impl<T> From<Shared<T>> for Arc<T> {
+    fn from(shared: Shared<T>) -> Self {
+        shared.0
+    }
+}
+
+impl<T: PartialEq> PartialEq<T> for Shared<T> {
+    fn eq(&self, other: &T) -> bool {
+        *self.0 == *other
+    }
+}
+
+impl<T: FromIterator<A>, A> FromIterator<A> for Shared<T> {
+    fn from_iter<I: IntoIterator<Item = A>>(items: I) -> Self {
+        Shared::new(items.into_iter().collect())
+    }
+}
+
+impl<T: Clone + IntoIterator> IntoIterator for Shared<T> {
+    type Item = T::Item;
+    type IntoIter = T::IntoIter;
+
+    fn into_iter(self) -> T::IntoIter {
+        self.into_inner().into_iter()
+    }
+}
+
+impl<'a, T> IntoIterator for &'a Shared<T>
+where
+    &'a T: IntoIterator,
+{
+    type Item = <&'a T as IntoIterator>::Item;
+    type IntoIter = <&'a T as IntoIterator>::IntoIter;
+
+    fn into_iter(self) -> Self::IntoIter {
+        (&**self).into_iter()
+    }
+}
+
 impl<T: fmt::Debug> fmt::Debug for Shared<T> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         self.0.fmt(f)
@@ -70,24 +110,25 @@ impl<T: fmt::Debug> fmt::Debug for Shared<T> {
 /// The most entries of a leaf and the most children of a branch.
 const WIDTH: usize = 32;
 
+/// The keys are shared as the values are, so that copying a node copies no key: most are text.
 enum Node<K, V> {
-    Leaf(Vec<(K, Arc<V>)>),
+    Leaf(Vec<(Arc<K>, Arc<V>)>),
     Branch(Vec<Child<K, V>>),
 }
 
 struct Child<K, V> {
     /// No greater than any key below, and greater than every key below the child before it.
-    least: K,
+    least: Arc<K>,
     /// The entries below.
     len: usize,
     node: Arc<Node<K, V>>,
 }
 
-impl<K: Clone, V> Clone for Node<K, V> {
+impl<K, V> Clone for Node<K, V> {
     fn clone(&self) -> Self {
         match self {
             Node::Leaf(entries) => Node::Leaf(entries.clone()),
-            Node::Branch(children) => Node::Branch(children.iter().map(|c| Child { least: c.least.clone(), len: c.len, node: Arc::clone(&c.node) }).collect()),
+            Node::Branch(children) => Node::Branch(children.iter().map(|c| Child { least: Arc::clone(&c.least), len: c.len, node: Arc::clone(&c.node) }).collect()),
         }
     }
 }
@@ -110,7 +151,7 @@ impl<K, V> Node<K, V> {
 
 /// The child that holds `key`, or would.
 fn slot<K: Borrow<Q>, V, Q: Ord + ?Sized>(children: &[Child<K, V>], key: &Q) -> usize {
-    children.partition_point(|c| c.least.borrow() <= key).saturating_sub(1)
+    children.partition_point(|c| (*c.least).borrow() <= key).saturating_sub(1)
 }
 
 /// An ordered map whose copy costs the same whatever it holds: a tree of shared nodes. It answers as a
@@ -176,14 +217,32 @@ impl<K, V> SharedMap<K, V> {
         self.iter().next_back()
     }
 
-    fn find<Q: Ord + ?Sized>(&self, key: &Q) -> Option<&(K, Arc<V>)>
+    /// The key that has `at` keys before it.
+    fn key_at(&self, mut at: usize) -> &Arc<K> {
+        let mut node = &*self.root;
+        loop {
+            match node {
+                Node::Leaf(entries) => return &entries[at].0,
+                Node::Branch(children) => {
+                    let mut i = 0;
+                    while at >= children[i].len {
+                        at -= children[i].len;
+                        i += 1;
+                    }
+                    node = &children[i].node;
+                }
+            }
+        }
+    }
+
+    fn find<Q: Ord + ?Sized>(&self, key: &Q) -> Option<&(Arc<K>, Arc<V>)>
     where
         K: Borrow<Q>,
     {
         let mut node = &*self.root;
         loop {
             match node {
-                Node::Leaf(entries) => return entries.binary_search_by(|e| e.0.borrow().cmp(key)).ok().map(|i| &entries[i]),
+                Node::Leaf(entries) => return entries.binary_search_by(|e| (*e.0).borrow().cmp(key)).ok().map(|i| &entries[i]),
                 Node::Branch(children) => node = &children[slot(children, key)].node,
             }
         }
@@ -219,7 +278,7 @@ impl<K, V> SharedMap<K, V> {
         let (mut node, mut before) = (&*self.root, 0);
         loop {
             match node {
-                Node::Leaf(entries) => return before + entries.partition_point(|e| if with { e.0.borrow() <= key } else { e.0.borrow() < key }),
+                Node::Leaf(entries) => return before + entries.partition_point(|e| if with { (*e.0).borrow() <= key } else { (*e.0).borrow() < key }),
                 Node::Branch(children) => {
                     let i = slot(children, key);
                     before += children[..i].iter().map(|c| c.len).sum::<usize>();
@@ -249,9 +308,13 @@ impl<K, V> SharedMap<K, V> {
     }
 }
 
-impl<K: Ord + Clone, V> SharedMap<K, V> {
+impl<K: Ord, V> SharedMap<K, V> {
     pub fn insert(&mut self, key: K, value: impl Into<Arc<V>>) -> Option<Arc<V>> {
-        let (old, split) = Self::insert_in(&mut self.root, key, value.into());
+        self.insert_shared(key.into(), value.into())
+    }
+
+    fn insert_shared(&mut self, key: Arc<K>, value: Arc<V>) -> Option<Arc<V>> {
+        let (old, split) = Self::insert_in(&mut self.root, key, value);
         if let Some(right) = split {
             let left = std::mem::replace(&mut self.root, Arc::new(Node::Leaf(Vec::new())));
             let least = Self::least(&left).expect("a node that was split holds entries").clone();
@@ -262,7 +325,7 @@ impl<K: Ord + Clone, V> SharedMap<K, V> {
         old
     }
 
-    fn least(node: &Node<K, V>) -> Option<&K> {
+    fn least(node: &Node<K, V>) -> Option<&Arc<K>> {
         match node {
             Node::Leaf(entries) => entries.first().map(|e| &e.0),
             Node::Branch(children) => children.first().map(|c| &c.least),
@@ -270,7 +333,7 @@ impl<K: Ord + Clone, V> SharedMap<K, V> {
     }
 
     /// Inserts below `node`; what it held for the key, and the right half when the node had to be split.
-    fn insert_in(node: &mut Arc<Node<K, V>>, key: K, value: Arc<V>) -> (Option<Arc<V>>, Option<Child<K, V>>) {
+    fn insert_in(node: &mut Arc<Node<K, V>>, key: Arc<K>, value: Arc<V>) -> (Option<Arc<V>>, Option<Child<K, V>>) {
         match Arc::make_mut(node) {
             Node::Leaf(entries) => match entries.binary_search_by(|e| e.0.cmp(&key)) {
                 Ok(i) => (Some(std::mem::replace(&mut entries[i].1, value)), None),
@@ -285,9 +348,9 @@ impl<K: Ord + Clone, V> SharedMap<K, V> {
                 }
             },
             Node::Branch(children) => {
-                let i = slot(children, &key);
+                let i = slot::<K, V, K>(children, &key);
                 if key < children[i].least {
-                    children[i].least = key.clone();
+                    children[i].least = Arc::clone(&key);
                 }
                 let (old, split) = Self::insert_in(&mut children[i].node, key, value);
                 children[i].len += usize::from(old.is_none());
@@ -328,7 +391,7 @@ impl<K: Ord + Clone, V> SharedMap<K, V> {
         K: Borrow<Q>,
     {
         match Arc::make_mut(node) {
-            Node::Leaf(entries) => entries.binary_search_by(|e| e.0.borrow().cmp(key)).ok().map(|i| entries.remove(i).1),
+            Node::Leaf(entries) => entries.binary_search_by(|e| (*e.0).borrow().cmp(key)).ok().map(|i| entries.remove(i).1),
             Node::Branch(children) => {
                 let i = slot(children, key);
                 let old = Self::remove_in(&mut children[i].node, key)?;
@@ -355,14 +418,16 @@ impl<K: Ord + Clone, V> SharedMap<K, V> {
 
     /// Keeps the entries `keep` answers true for.
     pub fn retain(&mut self, mut keep: impl FnMut(&K, &V) -> bool) {
-        let gone: Vec<K> = self.iter().filter(|(k, v)| !keep(k, v)).map(|(k, _)| k.clone()).collect();
-        for k in gone {
-            self.remove(&k);
+        let gone: Vec<usize> = self.iter().enumerate().filter(|(_, (k, v))| !keep(k, v)).map(|(at, _)| at).collect();
+        // From the end, so that the places before stay as they were.
+        for at in gone.into_iter().rev() {
+            let key = Arc::clone(self.key_at(at));
+            self.remove(&*key);
         }
     }
 }
 
-impl<K: Ord + Clone, V: Clone> SharedMap<K, V> {
+impl<K: Ord, V: Clone> SharedMap<K, V> {
     /// The value of `key`, writable: the value and the path to it are copied when another copy shares them.
     pub fn get_mut<Q: Ord + ?Sized>(&mut self, key: &Q) -> Option<&mut V>
     where
@@ -373,7 +438,7 @@ impl<K: Ord + Clone, V: Clone> SharedMap<K, V> {
         loop {
             match Arc::make_mut(node) {
                 Node::Leaf(entries) => {
-                    let i = entries.binary_search_by(|e| e.0.borrow().cmp(key)).ok()?;
+                    let i = entries.binary_search_by(|e| (*e.0).borrow().cmp(key)).ok()?;
                     return Some(Arc::make_mut(&mut entries[i].1));
                 }
                 Node::Branch(children) => {
@@ -395,7 +460,7 @@ impl<K: Ord + Clone, V: Clone> SharedMap<K, V> {
     /// Every value, writable, in key order. All of them, and the whole tree, are copied when another copy shares them:
     /// to write a few, find them first and write each through [`Self::get_mut`].
     pub fn values_mut(&mut self) -> std::vec::IntoIter<&mut V> {
-        fn walk<'a, K: Clone, V: Clone>(node: &'a mut Arc<Node<K, V>>, out: &mut Vec<&'a mut V>) {
+        fn walk<'a, K, V: Clone>(node: &'a mut Arc<Node<K, V>>, out: &mut Vec<&'a mut V>) {
             match Arc::make_mut(node) {
                 Node::Leaf(entries) => out.extend(entries.iter_mut().map(|e| Arc::make_mut(&mut e.1))),
                 Node::Branch(children) => children.iter_mut().for_each(|c| walk(&mut c.node, out)),
@@ -408,14 +473,15 @@ impl<K: Ord + Clone, V: Clone> SharedMap<K, V> {
 
     /// The value of `key`, writable, made by `make` when there is none.
     pub fn get_or_insert_with(&mut self, key: K, make: impl FnOnce() -> V) -> &mut V {
-        if !self.contains_key(&key) {
-            self.insert(key.clone(), make());
+        let key = Arc::new(key);
+        if !self.contains_key(&*key) {
+            self.insert_shared(Arc::clone(&key), make().into());
         }
-        self.get_mut(&key).expect("held, or inserted above")
+        self.get_mut(&*key).expect("held, or inserted above")
     }
 }
 
-impl<K: Ord + Clone, V> FromIterator<(K, V)> for SharedMap<K, V> {
+impl<K: Ord, V> FromIterator<(K, V)> for SharedMap<K, V> {
     fn from_iter<I: IntoIterator<Item = (K, V)>>(entries: I) -> Self {
         let mut map = Self::default();
         map.extend(entries);
@@ -423,7 +489,7 @@ impl<K: Ord + Clone, V> FromIterator<(K, V)> for SharedMap<K, V> {
     }
 }
 
-impl<K: Ord + Clone, V> Extend<(K, V)> for SharedMap<K, V> {
+impl<K: Ord, V> Extend<(K, V)> for SharedMap<K, V> {
     fn extend<I: IntoIterator<Item = (K, V)>>(&mut self, entries: I) {
         for (k, v) in entries {
             self.insert(k, v);
@@ -431,7 +497,7 @@ impl<K: Ord + Clone, V> Extend<(K, V)> for SharedMap<K, V> {
     }
 }
 
-impl<K: Ord + Clone, V> From<BTreeMap<K, V>> for SharedMap<K, V> {
+impl<K: Ord, V> From<BTreeMap<K, V>> for SharedMap<K, V> {
     fn from(map: BTreeMap<K, V>) -> Self {
         map.into_iter().collect()
     }
@@ -476,7 +542,7 @@ pub struct Iter<'a, K, V> {
 /// A place in the tree: the branches above it, and what is left of its leaf on the side it walks towards.
 struct Walk<'a, K, V> {
     above: Vec<&'a [Child<K, V>]>,
-    leaf: &'a [(K, Arc<V>)],
+    leaf: &'a [(Arc<K>, Arc<V>)],
 }
 
 impl<'a, K, V> Iter<'a, K, V> {
@@ -610,7 +676,7 @@ mod tests {
                 Node::Leaf(e) => {
                     leaves.push(depth);
                     assert!(e.windows(2).all(|w| w[0].0 < w[1].0));
-                    (e.len(), e.first().map(|f| (&f.0, &e[e.len() - 1].0)))
+                    (e.len(), e.first().map(|f| (&*f.0, &*e[e.len() - 1].0)))
                 }
                 Node::Branch(c) => {
                     let (mut len, mut first, mut last): (usize, Option<&K>, Option<&K>) = (0, None, None);
@@ -618,7 +684,7 @@ mod tests {
                         let (n, ends) = walk(&child.node, depth + 1, leaves);
                         let (lo, hi) = ends.expect("no empty child");
                         assert_eq!(n, child.len);
-                        assert!(&child.least <= lo && last.map_or(true, |l| l < &child.least), "{:?} bounds {lo:?}", child.least);
+                        assert!(&*child.least <= lo && last.map_or(true, |l| l < &*child.least), "{:?} bounds {lo:?}", child.least);
                         first = first.or(Some(lo));
                         last = Some(hi);
                         len += n;

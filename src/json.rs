@@ -77,7 +77,8 @@ pub(crate) fn write_str(s: &str, out: &mut String) {
 }
 
 pub fn hex(bytes: &[u8]) -> String {
-    bytes.iter().map(|b| format!("{b:02x}")).collect()
+    const DIGITS: &[u8; 16] = b"0123456789abcdef";
+    bytes.iter().flat_map(|b| [DIGITS[usize::from(b >> 4)] as char, DIGITS[usize::from(b & 15)] as char]).collect()
 }
 
 pub fn sha256_hex(bytes: &[u8]) -> String {
@@ -142,7 +143,7 @@ impl Parser<'_> {
             b'n' => self.eat("null").map(|_| Value::Null),
             b't' => self.eat("true").map(|_| Value::Bool(true)),
             b'f' => self.eat("false").map(|_| Value::Bool(false)),
-            b'"' => self.string().map(Value::Str),
+            b'"' => self.string().map(Value::from),
             b'[' => {
                 self.i += 1;
                 let mut items = Vec::new();
@@ -171,7 +172,7 @@ impl Parser<'_> {
                 self.ws();
                 if self.peek() == Some(b'}') {
                     self.i += 1;
-                    return Ok(Value::Map(m));
+                    return Ok(Value::Map(m.into()));
                 }
                 loop {
                     self.ws();
@@ -183,7 +184,7 @@ impl Parser<'_> {
                     self.eat(":")?;
                     self.ws();
                     let v = self.value(depth + 1)?;
-                    if m.insert(k, v).is_some() {
+                    if m.insert(k.into(), v).is_some() {
                         return Err(err("duplicate object key"));
                     }
                     self.ws();
@@ -194,7 +195,7 @@ impl Parser<'_> {
                             if m.len() == 1 && m.get(UNKNOWN_KEY) == Some(&Value::Bool(true)) {
                                 return Ok(Value::Unknown);
                             }
-                            return Ok(Value::Map(m));
+                            return Ok(Value::Map(m.into()));
                         }
                         _ => return Err(err("expected , or }")),
                     }

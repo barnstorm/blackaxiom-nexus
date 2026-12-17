@@ -3,6 +3,7 @@
 use crate::error::{ErrorCode, NexusError, Result};
 use crate::id::{Cursor, Frontier, Tick};
 use crate::message::{Event, Intent, ProtocolVersion, Receipt, PROTOCOL};
+use crate::shared::Shared;
 use crate::value::Value;
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -174,7 +175,7 @@ impl ServiceDescriptor {
         if let Some(u) = self.tick_unit {
             m.insert("tick_unit".into(), (u as i64).into());
         }
-        Value::Map(m)
+        Value::Map(m.into())
     }
 
     pub fn from_value(v: &Value) -> Result<Self> {
@@ -299,10 +300,10 @@ impl Observer {
 
     pub fn to_value(&self) -> Value {
         let mut m = BTreeMap::from([
-            ("id".to_string(), Value::from(self.id.as_str())),
-            ("unrestricted".to_string(), self.unrestricted.into()),
+            ("id".into(), Value::from(self.id.as_str())),
+            ("unrestricted".into(), self.unrestricted.into()),
             (
-                "policies".to_string(),
+                "policies".into(),
                 Value::List(self.policies.iter().map(|s| s.as_str().into()).collect()),
             ),
         ]);
@@ -313,7 +314,7 @@ impl Observer {
                 Value::List(self.subjects.iter().map(|s| s.as_str().into()).collect()),
             );
         }
-        Value::Map(m)
+        Value::Map(m.into())
     }
 
     pub fn from_value(v: &Value) -> Result<Self> {
@@ -377,10 +378,7 @@ impl Observer {
 pub fn event_readable(event: &Event, observer: &Observer) -> bool {
     observer.may_read(&event.visibility)
         || (event.visibility == WITNESSED
-            && event
-                .witnesses()
-                .iter()
-                .any(|w| w == &observer.id || observer.subjects.contains(w)))
+            && event.witnessed_by().any(|w| w == observer.id || observer.subjects.contains(w)))
 }
 
 /// Which events a read returns (NEXUS §8 `filter`): a tick range, one entity the event is about (its actor or
@@ -445,7 +443,8 @@ pub struct ProjectionPage {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct EventPage {
-    pub events: Vec<Event>,
+    /// The events themselves, shared with whoever else holds them: a page copies none.
+    pub events: Vec<Shared<Event>>,
     /// Cursor to resume from; advances past invisible events too.
     pub next_cursor: Cursor,
     pub frontier: Frontier,
@@ -463,7 +462,7 @@ pub struct Journal {
     head: Cursor,
     /// The tick of the last event committed.
     tick: Tick,
-    events: std::collections::VecDeque<Event>,
+    events: std::collections::VecDeque<Shared<Event>>,
     retention: usize,
 }
 
@@ -515,13 +514,14 @@ impl Journal {
     }
 
     /// Commits `event`: its `source`, `sequence` and `event_id` (`<source>:<scope>:<sequence>`) are the journal's to
-    /// assign, whatever it came with. Returns the event as committed.
-    pub fn append(&mut self, mut event: Event) -> Event {
+    /// assign, whatever it came with. Returns the event as committed, which the journal and the caller share.
+    pub fn append(&mut self, mut event: Event) -> Shared<Event> {
         self.head += 1;
         self.tick = event.tick;
         event.source = self.source.clone();
         event.sequence = self.head;
         event.event_id = format!("{}:{}:{}", self.source, self.scope, self.head);
+        let event = Shared::new(event);
         self.events.push_back(event.clone());
         self.trim();
         event
@@ -572,12 +572,9 @@ impl Journal {
         }
         let mut events = Vec::new();
         let mut next_cursor = after;
-        for e in self
-            .events
-            .iter()
-            .filter(|e| e.sequence > after && e.sequence <= through)
-            .take(limit)
-        {
+        // The sequences have no gaps, so what follows the cursor is found, not looked for.
+        let first = self.events.partition_point(|e| e.sequence <= after);
+        for e in self.events.range(first..).take_while(|e| e.sequence <= through).take(limit) {
             next_cursor = e.sequence;
             if event_readable(e, observer) && filter.matches(e) {
                 events.push(e.clone());
@@ -597,7 +594,7 @@ impl Journal {
             ("tick", self.tick.into()),
             (
                 "events",
-                Value::List(self.events.iter().map(Event::to_value).collect()),
+                Value::List(self.events.iter().map(|e| e.to_value()).collect()),
             ),
         ])
     }
@@ -620,7 +617,7 @@ impl Journal {
             .ok_or_else(|| bad("events must be a list"))?;
         let events = list
             .iter()
-            .map(Event::from_value)
+            .map(|e| Event::from_value(e).map(Shared::new))
             .collect::<Result<std::collections::VecDeque<_>>>()?;
         if events.len() as u64 > head {
             return Err(bad("more events than its head"));
@@ -788,7 +785,7 @@ impl Profile {
                 m.iter()
                     .map(|(k, v)| {
                         (
-                            k.clone(),
+                            k.into(),
                             Value::List(v.iter().map(|s| s.as_str().into()).collect()),
                         )
                     })
@@ -840,7 +837,7 @@ impl Profile {
                             })?;
                             entries.insert(s.to_string());
                         }
-                        out.insert(engine.clone(), entries);
+                        out.insert(engine.to_string(), entries);
                     }
                 }
                 Some(_) => {

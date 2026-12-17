@@ -232,7 +232,7 @@ pub fn check_observer_query(
 /// Builds tampered variants of an exported checkpoint covering malformed inputs, checksum tampering, body/payload
 /// tampering, and component-envelope tampering.
 fn tampered_checkpoints(cp: &Value) -> Vec<(&'static str, Value)> {
-    let mut cases = vec![("null checkpoint", Value::Null), ("empty object checkpoint", Value::Map(BTreeMap::new()))];
+    let mut cases = vec![("null checkpoint", Value::Null), ("empty object checkpoint", Value::Map(BTreeMap::new().into()))];
     if let Value::Map(m) = cp {
         if let Some(Value::Str(sum)) = m.get("checksum") {
             let mut bad_sum = m.clone();

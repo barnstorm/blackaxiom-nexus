@@ -284,16 +284,16 @@ impl Symbol {
 
     pub fn to_value(&self) -> Value {
         let mut m = BTreeMap::new();
-        m.insert("id".to_string(), self.id.as_str().into());
-        m.insert("kind".to_string(), self.kind.as_str().into());
-        m.insert("owner".to_string(), self.owner.as_str().into());
-        m.insert("version".to_string(), self.version.as_str().into());
-        m.insert("hash".to_string(), self.hash.as_str().into());
+        m.insert("id".into(), self.id.as_str().into());
+        m.insert("kind".into(), self.kind.as_str().into());
+        m.insert("owner".into(), self.owner.as_str().into());
+        m.insert("version".into(), self.version.as_str().into());
+        m.insert("hash".into(), self.hash.as_str().into());
         if let Some(label) = &self.label {
-            m.insert("label".to_string(), label.as_str().into());
+            m.insert("label".into(), label.as_str().into());
         }
-        m.insert("definition".to_string(), self.definition.clone());
-        Value::Map(m)
+        m.insert("definition".into(), self.definition.clone());
+        Value::Map(m.into())
     }
 
     pub fn from_value(v: &Value) -> Result<Symbol> {
@@ -505,11 +505,11 @@ impl Vocabulary {
 /// and `witnessed` observer policies of the provider contract. Owned by `nexus:core` at the crate's version.
 pub fn builtin_vocabulary() -> Vocabulary {
     let mut v = crate::ownership::family::vocabulary();
-    let public = Symbol::new(SymbolKind::ObserverPolicy, crate::provider::PUBLIC_POLICY, OWNER, VERSION, Value::Map(BTreeMap::new()))
+    let public = Symbol::new(SymbolKind::ObserverPolicy, crate::provider::PUBLIC_POLICY, OWNER, VERSION, Value::Map(BTreeMap::new().into()))
         .expect("public is a valid observer_policy symbol")
         .with_label("Every observer may read it");
     v.define(public).expect("public does not collide with family names");
-    let witnessed = Symbol::new(SymbolKind::ObserverPolicy, crate::provider::WITNESSED, OWNER, VERSION, Value::Map(BTreeMap::new()))
+    let witnessed = Symbol::new(SymbolKind::ObserverPolicy, crate::provider::WITNESSED, OWNER, VERSION, Value::Map(BTreeMap::new().into()))
         .expect("witnessed is a valid observer_policy symbol")
         .with_label("Only those present may read it: the event lists them under witnesses");
     v.define(witnessed).expect("witnessed does not collide with family names");
@@ -528,7 +528,7 @@ pub fn coordinator_vocabulary() -> Vocabulary {
         let symbol = Symbol::new(SymbolKind::Event, event_type, OWNER, VERSION, Value::map([("fields", Value::List(fields))])).expect("a coordinator event is a valid event symbol");
         v.define(symbol).expect("coordinator event names are distinct");
     }
-    let inspection = Symbol::new(SymbolKind::ObserverPolicy, crate::provider::INSPECTION, OWNER, VERSION, Value::Map(BTreeMap::new()))
+    let inspection = Symbol::new(SymbolKind::ObserverPolicy, crate::provider::INSPECTION, OWNER, VERSION, Value::Map(BTreeMap::new().into()))
         .expect("inspection is a valid observer_policy symbol")
         .with_label("The privileged inspection channel: the coordinator's own records");
     v.define(inspection).expect("inspection is one name");

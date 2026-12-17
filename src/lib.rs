@@ -16,6 +16,7 @@ pub mod provider;
 pub mod query;
 pub mod record;
 pub mod shared;
+pub mod text;
 pub mod value;
 pub mod vocabulary;
 
@@ -48,5 +49,6 @@ pub use query::{
     TopologyLocation, TopologyOpportunity, TopologyProximity, TopologyQuery, TopologyRoute,
 };
 pub use shared::{Shared, SharedMap};
+pub use text::Text;
 pub use value::{Value, FIXED_SCALE};
 pub use vocabulary::{builtin_vocabulary, FieldType, Reference, Symbol, SymbolKind, Vocabulary};

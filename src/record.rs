@@ -41,6 +41,7 @@ use crate::id::{Frontier, Tick};
 use crate::json;
 use crate::message::{req, req_int, req_str, str_list, Event, Intent, Receipt};
 use crate::provider::{journal, Observer, Provider, ServiceDescriptor};
+use crate::shared::Shared;
 use crate::value::Value;
 use std::cell::{Cell, RefCell};
 use std::collections::BTreeMap;
@@ -83,14 +84,14 @@ fn string_map(v: &Value, key: &str) -> Result<BTreeMap<String, String>> {
     let mut out = BTreeMap::new();
     if let Some(m) = v.get(key).and_then(Value::as_map) {
         for (k, val) in m {
-            out.insert(k.clone(), val.as_str().ok_or_else(|| invalid(format!("{key} values must be strings")))?.to_string());
+            out.insert(k.to_string(), val.as_str().ok_or_else(|| invalid(format!("{key} values must be strings")))?.to_string());
         }
     }
     Ok(out)
 }
 
 fn strings(m: &BTreeMap<String, String>) -> Value {
-    Value::Map(m.iter().map(|(k, v)| (k.clone(), v.as_str().into())).collect())
+    Value::Map(m.iter().map(|(k, v)| (k.into(), v.as_str().into())).collect())
 }
 
 fn optional_frontier(v: &Value, key: &str) -> Result<Option<Frontier>> {
@@ -150,7 +151,7 @@ impl RecordedIntent {
         }
         m.insert("payload_hash".into(), self.payload_hash.as_str().into());
         m.insert("intent_hash".into(), self.intent_hash.as_str().into());
-        Value::Map(m)
+        Value::Map(m.into())
     }
 
     pub fn from_value(v: &Value) -> Result<Self> {
@@ -224,9 +225,9 @@ impl TickRecord {
         }
         m.insert(
             "component_hashes".into(),
-            Value::Map(self.component_hashes.iter().map(|(k, v)| (k.clone(), v.as_str().into())).collect()),
+            Value::Map(self.component_hashes.iter().map(|(k, v)| (k.into(), v.as_str().into())).collect()),
         );
-        Value::Map(m)
+        Value::Map(m.into())
     }
 
     pub fn from_value(v: &Value) -> Result<Self> {
@@ -251,7 +252,7 @@ impl TickRecord {
         if let Some(ch) = v.get("component_hashes").and_then(Value::as_map) {
             for (k, val) in ch {
                 let s = val.as_str().ok_or_else(|| NexusError::new(ErrorCode::InvalidSchema, "component_hashes values must be strings"))?;
-                component_hashes.insert(k.clone(), s.to_string());
+                component_hashes.insert(k.to_string(), s.to_string());
             }
         }
         Ok(TickRecord {
@@ -359,7 +360,7 @@ impl Recording {
     pub fn to_value(&self) -> Value {
         Value::map([
             ("session_id", self.session_id.as_str().into()),
-            ("content_versions", Value::Map(self.content_versions.iter().map(|(k, v)| (k.clone(), v.as_str().into())).collect())),
+            ("content_versions", Value::Map(self.content_versions.iter().map(|(k, v)| (k.into(), v.as_str().into())).collect())),
             ("ticks", Value::List(self.ticks.iter().map(TickRecord::to_value).collect())),
             ("decisions", Value::List(self.decisions.iter().map(RecordedDecision::to_value).collect())),
         ])
@@ -371,7 +372,7 @@ impl Recording {
         if let Some(cv) = v.get("content_versions").and_then(Value::as_map) {
             for (k, val) in cv {
                 let s = val.as_str().ok_or_else(|| NexusError::new(ErrorCode::InvalidSchema, "content_versions values must be strings"))?;
-                content_versions.insert(k.clone(), s.to_string());
+                content_versions.insert(k.to_string(), s.to_string());
             }
         }
         let ticks_list = req(v, "ticks")?.as_list().ok_or_else(|| NexusError::new(ErrorCode::InvalidSchema, "ticks must be a list"))?;
@@ -411,7 +412,7 @@ impl DivergenceReport {
         if let Some(rc) = &self.first_differing_receipt {
             m.insert("first_differing_receipt".into(), rc.as_str().into());
         }
-        Value::Map(m)
+        Value::Map(m.into())
     }
 
     pub fn from_value(v: &Value) -> Result<Self> {
@@ -456,8 +457,8 @@ fn tx_hash(call: &str, tx_id: &str) -> String {
     call_hash(call, Value::map([("tx_id", tx_id.into())]))
 }
 
-fn events_hash(events: &[Event]) -> String {
-    call_hash(call::OBSERVE_EVENTS, Value::List(events.iter().map(Event::to_value).collect()))
+fn events_hash(events: &[Shared<Event>]) -> String {
+    call_hash(call::OBSERVE_EVENTS, Value::List(events.iter().map(|e| e.to_value()).collect()))
 }
 
 fn outcome_hash(receipt: &Receipt) -> String {
@@ -539,7 +540,7 @@ impl<C: DecisionCollector> DecisionCollector for RecordedCollector<C> {
         r
     }
 
-    fn observe_events(&mut self, events: &[Event]) -> Result<()> {
+    fn observe_events(&mut self, events: &[Shared<Event>]) -> Result<()> {
         let r = self.inner.observe_events(events);
         self.record(call::OBSERVE_EVENTS, events_hash(events), &r, |_| RecordedAnswer::Done);
         r
@@ -839,7 +840,7 @@ impl DecisionCollector for ReplayCollector {
         self.done(call::ABORT_DECISIONS, tx_hash(call::ABORT_DECISIONS, tx_id))
     }
 
-    fn observe_events(&mut self, events: &[Event]) -> Result<()> {
+    fn observe_events(&mut self, events: &[Shared<Event>]) -> Result<()> {
         self.done(call::OBSERVE_EVENTS, events_hash(events))
     }
 
@@ -1021,10 +1022,10 @@ impl RunEntry {
         match self {
             RunEntry::Input(i) => {
                 let mut m = BTreeMap::from([
-                    ("kind".to_string(), Value::from("input")),
-                    ("call".to_string(), i.call.as_str().into()),
-                    ("args".to_string(), i.args.clone()),
-                    ("result".to_string(), i.result.clone()),
+                    ("kind".into(), Value::from("input")),
+                    ("call".into(), i.call.as_str().into()),
+                    ("args".into(), i.args.clone()),
+                    ("result".into(), i.result.clone()),
                 ]);
                 if let Some(h) = &i.world_hash {
                     m.insert("world_hash".into(), h.as_str().into());
@@ -1032,19 +1033,19 @@ impl RunEntry {
                 if !i.component_hashes.is_empty() {
                     m.insert("component_hashes".into(), strings(&i.component_hashes));
                 }
-                Value::Map(m)
+                Value::Map(m.into())
             }
             RunEntry::Step(s) => {
                 let mut m = BTreeMap::from([
-                    ("kind".to_string(), Value::from("step")),
-                    ("target_tick".to_string(), s.target_tick.into()),
-                    ("budget".to_string(), (s.budget as i64).into()),
-                    ("observer".to_string(), s.observer.to_value()),
-                    ("with_agency".to_string(), s.with_agency.into()),
-                    ("with_narrative".to_string(), s.with_narrative.into()),
-                    ("scheduling".to_string(), s.scheduling.clone()),
-                    ("component_hashes".to_string(), strings(&s.component_hashes)),
-                    ("composite_hash".to_string(), s.composite_hash.as_str().into()),
+                    ("kind".into(), Value::from("step")),
+                    ("target_tick".into(), s.target_tick.into()),
+                    ("budget".into(), (s.budget as i64).into()),
+                    ("observer".into(), s.observer.to_value()),
+                    ("with_agency".into(), s.with_agency.into()),
+                    ("with_narrative".into(), s.with_narrative.into()),
+                    ("scheduling".into(), s.scheduling.clone()),
+                    ("component_hashes".into(), strings(&s.component_hashes)),
+                    ("composite_hash".into(), s.composite_hash.as_str().into()),
                 ]);
                 if let Some(caller) = &s.caller {
                     m.insert("caller".into(), caller.as_str().into());
@@ -1052,11 +1053,11 @@ impl RunEntry {
                 let outcome = match &s.outcome {
                     StepOutcome::Committed { tick, agency_ran, narrative_ran, narrative_epoch, narrative_requests, history_gap } => {
                         let mut o = BTreeMap::from([
-                            ("committed".to_string(), Value::from(true)),
-                            ("tick".to_string(), (*tick as i64).into()),
-                            ("agency_ran".to_string(), (*agency_ran).into()),
-                            ("narrative_ran".to_string(), (*narrative_ran).into()),
-                            ("narrative_requests".to_string(), Value::List(narrative_requests.clone())),
+                            ("committed".into(), Value::from(true)),
+                            ("tick".into(), (*tick as i64).into()),
+                            ("agency_ran".into(), (*agency_ran).into()),
+                            ("narrative_ran".into(), (*narrative_ran).into()),
+                            ("narrative_requests".into(), Value::List(narrative_requests.clone())),
                         ]);
                         // An epoch that answered null is told from no epoch by the key being there.
                         if let Some(epoch) = narrative_epoch {
@@ -1065,22 +1066,22 @@ impl RunEntry {
                         if let Some(gap) = history_gap {
                             o.insert("history_gap".into(), gap.clone());
                         }
-                        Value::Map(o)
+                        Value::Map(o.into())
                     }
                     StepOutcome::Failed { code, message, world_frontier } => {
                         let mut o = BTreeMap::from([
-                            ("committed".to_string(), Value::from(false)),
-                            ("code".to_string(), code.as_str().into()),
-                            ("message".to_string(), message.as_str().into()),
+                            ("committed".into(), Value::from(false)),
+                            ("code".into(), code.as_str().into()),
+                            ("message".into(), message.as_str().into()),
                         ]);
                         if let Some(f) = world_frontier {
                             o.insert("world_frontier".into(), f.to_value());
                         }
-                        Value::Map(o)
+                        Value::Map(o.into())
                     }
                 };
                 m.insert("outcome".into(), outcome);
-                Value::Map(m)
+                Value::Map(m.into())
             }
         }
     }
@@ -1157,28 +1158,28 @@ pub struct RunRecord {
 impl RunRecord {
     pub fn to_value(&self) -> Value {
         let mut start = BTreeMap::from([
-            ("coordinator".to_string(), self.start.coordinator.clone()),
-            ("world_frontier".to_string(), self.start.world_frontier.to_value()),
-            ("world_hash".to_string(), self.start.world_hash.as_str().into()),
+            ("coordinator".into(), self.start.coordinator.clone()),
+            ("world_frontier".into(), self.start.world_frontier.to_value()),
+            ("world_hash".into(), self.start.world_hash.as_str().into()),
         ]);
         if let Some(h) = &self.start.agency_hash {
             start.insert("agency_hash".into(), h.as_str().into());
         }
         let mut m = BTreeMap::from([
-            ("format".to_string(), Value::from(RUN_RECORD_FORMAT)),
-            ("version".to_string(), RUN_RECORD_VERSION.into()),
-            ("recording".to_string(), self.recording.to_value()),
-            ("components".to_string(), Value::Map(self.components.iter().map(|(id, d)| (id.clone(), d.to_value())).collect())),
-            ("random_state".to_string(), self.random_state.clone()),
-            ("start".to_string(), Value::Map(start)),
-            ("entries".to_string(), Value::List(self.entries.iter().map(RunEntry::to_value).collect())),
-            ("narrative_answers".to_string(), Value::List(self.narrative_answers.iter().map(RecordedDecision::to_value).collect())),
+            ("format".into(), Value::from(RUN_RECORD_FORMAT)),
+            ("version".into(), RUN_RECORD_VERSION.into()),
+            ("recording".into(), self.recording.to_value()),
+            ("components".into(), Value::Map(self.components.iter().map(|(id, d)| (id.into(), d.to_value())).collect())),
+            ("random_state".into(), self.random_state.clone()),
+            ("start".into(), Value::Map(start.into())),
+            ("entries".into(), Value::List(self.entries.iter().map(RunEntry::to_value).collect())),
+            ("narrative_answers".into(), Value::List(self.narrative_answers.iter().map(RecordedDecision::to_value).collect())),
         ]);
         // A record with no external answer is written as it was before they were kept.
         if !self.external_answers.is_empty() {
             m.insert("external_answers".into(), Value::List(self.external_answers.iter().map(RecordedDecision::to_value).collect()));
         }
-        Value::Map(m)
+        Value::Map(m.into())
     }
 
     /// Reads a record of format [`RUN_RECORD_FORMAT`] at version 1 (migrated on load: [`StepOutcome::Failed`] has
@@ -1194,7 +1195,7 @@ impl RunRecord {
         }
         let mut components = BTreeMap::new();
         for (id, d) in req(v, "components")?.as_map().ok_or_else(|| invalid("components must be an object"))? {
-            components.insert(id.clone(), ServiceDescriptor::from_value(d)?);
+            components.insert(id.to_string(), ServiceDescriptor::from_value(d)?);
         }
         let start = req(v, "start")?;
         Ok(RunRecord {
@@ -1238,7 +1239,7 @@ pub struct Divergence {
 
 impl Divergence {
     pub fn to_value(&self) -> Value {
-        let mut m = BTreeMap::from([("report".to_string(), self.report.to_value())]);
+        let mut m = BTreeMap::from([("report".into(), self.report.to_value())]);
         if let Some(entry) = self.entry {
             m.insert("entry".into(), (entry as i64).into());
         }
@@ -1251,7 +1252,7 @@ impl Divergence {
         if let Some(input) = &self.input {
             m.insert("input".into(), input.as_str().into());
         }
-        Value::Map(m)
+        Value::Map(m.into())
     }
 
     pub fn from_value(v: &Value) -> Result<Self> {

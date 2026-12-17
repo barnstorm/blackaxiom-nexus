@@ -7,6 +7,7 @@ use crate::error::{ErrorCode, NexusError, Result};
 use crate::id::{Frontier, Tick};
 use crate::message::{req, req_int, req_str, Event, Intent, Receipt, Status};
 use crate::provider::{Observer, Provider};
+use crate::shared::Shared;
 use crate::value::Value;
 use std::collections::BTreeMap;
 
@@ -39,7 +40,7 @@ pub trait DecisionCollector {
     /// Discards or restores provisional decision state when the world tick fails (I-08).
     fn abort_decisions(&mut self, tx_id: &str) -> Result<()>;
     /// Delivers committed world events at B4.
-    fn observe_events(&mut self, events: &[Event]) -> Result<()>;
+    fn observe_events(&mut self, events: &[Shared<Event>]) -> Result<()>;
     /// Delivers a terminal or progress receipt for a submitted intent.
     fn apply_outcome(&mut self, receipt: &Receipt) -> Result<()>;
     /// Rebuilds what the agency projects from the world's journal, after a gap in it (NEXUS §10: "Suspend dependent
@@ -113,7 +114,7 @@ impl<T: DecisionCollector + ?Sized> DecisionCollector for &mut T {
     fn abort_decisions(&mut self, tx_id: &str) -> Result<()> {
         (**self).abort_decisions(tx_id)
     }
-    fn observe_events(&mut self, events: &[Event]) -> Result<()> {
+    fn observe_events(&mut self, events: &[Shared<Event>]) -> Result<()> {
         (**self).observe_events(events)
     }
     fn apply_outcome(&mut self, receipt: &Receipt) -> Result<()> {
@@ -510,7 +511,7 @@ impl PendingRequest {
                 ),
             );
         }
-        Value::Map(m)
+        Value::Map(m.into())
     }
 
     /// Reads an entry, refusing with `InvalidSchema` (naming the field) one that breaks the shape.
@@ -528,12 +529,12 @@ impl PendingRequest {
             ));
         }
         let required = |field: &str| match v.get(field) {
-            Some(Value::Str(s)) if !s.is_empty() => Ok(s.clone()),
+            Some(Value::Str(s)) if !s.is_empty() => Ok(s.to_string()),
             _ => Err(bad(field, "is required and is text")),
         };
         let optional = |field: &str| match v.get(field) {
             None | Some(Value::Null) => Ok(None),
-            Some(Value::Str(s)) => Ok(Some(s.clone())),
+            Some(Value::Str(s)) => Ok(Some(s.to_string())),
             Some(_) => Err(bad(field, "is text, or absent")),
         };
         Ok(PendingRequest {
@@ -541,7 +542,7 @@ impl PendingRequest {
             target_adapter: required("target_adapter")?,
             action_type: optional("action_type")?.unwrap_or_default(),
             parameters: match v.get("parameters") {
-                None | Some(Value::Null) => Value::Map(BTreeMap::new()),
+                None | Some(Value::Null) => Value::Map(BTreeMap::new().into()),
                 Some(p @ Value::Map(_)) => p.clone(),
                 Some(_) => return Err(bad("parameters", "is an object, or absent")),
             },
@@ -618,7 +619,7 @@ impl Reservation {
             m.insert("expiry_tick".into(), t.into());
         }
         m.insert("lease_epoch".into(), (self.lease_epoch as i64).into());
-        Value::Map(m)
+        Value::Map(m.into())
     }
 
     pub fn from_value(v: &Value) -> Result<Self> {
@@ -785,7 +786,7 @@ impl NarrativeRequest {
             } else {
                 m.insert(
                     crate::message::INTENT_CAUSATION_KEY.into(),
-                    Value::List(causes.iter().map(|c| Value::Str(c.clone())).collect()),
+                    Value::List(causes.iter().map(|c| Value::Str(c.into())).collect()),
                 );
             }
         }
@@ -809,7 +810,7 @@ impl NarrativeRequest {
             m.insert("expiry_tick".into(), t.into());
         }
         m.insert("correlation_id".into(), self.correlation_id.as_str().into());
-        Value::Map(m)
+        Value::Map(m.into())
     }
 
     pub fn from_value(v: &Value) -> Result<Self> {
@@ -834,7 +835,7 @@ impl NarrativeRequest {
             parameters: v
                 .get("parameters")
                 .cloned()
-                .unwrap_or_else(|| Value::Map(BTreeMap::new())),
+                .unwrap_or_else(|| Value::Map(BTreeMap::new().into())),
             expiry_tick: v.get("expiry_tick").and_then(Value::as_int),
             correlation_id: req_str(v, "correlation_id")?,
         })

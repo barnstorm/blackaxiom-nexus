@@ -1,18 +1,24 @@
+use crate::shared::Shared;
+use crate::text::Text;
 use std::collections::BTreeMap;
 
 /// Typed value. "Absent" is represented by a missing map key / `Option::None`; the
 /// remaining three distinct non-values are `Null`, `Unknown` and `Bool(false)`.
 /// Floating-point numbers are intentionally unsupported: deterministic domain
 /// quantities are integers or fixed-point integers (default scale 1000).
+///
+/// A map is shared by its copies until one of them is written ([`Shared`]), so passing a value on costs the same
+/// whatever it says. It reads as the `BTreeMap` it holds; one is made of a `BTreeMap` by `into`, or collected. Its text
+/// and the names in its maps are [`Text`]: they read as `str`, and are made of one by `into`.
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum Value {
     Null,
     Unknown,
     Bool(bool),
     Int(i64),
-    Str(String),
+    Str(Text),
     List(Vec<Value>),
-    Map(BTreeMap<String, Value>),
+    Map(Shared<BTreeMap<Text, Value>>),
 }
 
 /// Default fixed-point scale: 1000 represents 1.0.
@@ -20,7 +26,7 @@ pub const FIXED_SCALE: i64 = 1000;
 
 impl Value {
     pub fn map<I: IntoIterator<Item = (&'static str, Value)>>(pairs: I) -> Value {
-        Value::Map(pairs.into_iter().map(|(k, v)| (k.to_string(), v)).collect())
+        Value::Map(pairs.into_iter().map(|(k, v)| (k.into(), v)).collect())
     }
 
     pub fn get(&self, key: &str) -> Option<&Value> {
@@ -46,7 +52,7 @@ impl Value {
         if let Value::List(l) = self { Some(l) } else { None }
     }
 
-    pub fn as_map(&self) -> Option<&BTreeMap<String, Value>> {
+    pub fn as_map(&self) -> Option<&BTreeMap<Text, Value>> {
         if let Value::Map(m) = self { Some(m) } else { None }
     }
 }
@@ -63,12 +69,27 @@ impl From<bool> for Value {
 }
 impl From<&str> for Value {
     fn from(v: &str) -> Self {
-        Value::Str(v.to_string())
+        Value::Str(v.into())
     }
 }
 impl From<String> for Value {
     fn from(v: String) -> Self {
+        Value::Str(v.into())
+    }
+}
+impl From<&String> for Value {
+    fn from(v: &String) -> Self {
+        Value::Str(v.into())
+    }
+}
+impl From<Text> for Value {
+    fn from(v: Text) -> Self {
         Value::Str(v)
+    }
+}
+impl From<BTreeMap<Text, Value>> for Value {
+    fn from(v: BTreeMap<Text, Value>) -> Self {
+        Value::Map(v.into())
     }
 }
 impl From<Vec<Value>> for Value {

@@ -32,6 +32,7 @@ use crate::record::{
     RecordedStep, Recording, ReplayCollector, ReplayMismatch, ReplayNarrative, ReplayParts,
     RunEntry, RunRecord, RunStart, StepOutcome, TickRecord,
 };
+use crate::shared::Shared;
 use crate::value::Value;
 use crate::vocabulary::{Symbol, SymbolKind, Vocabulary};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
@@ -69,15 +70,15 @@ pub struct Presentation {
 impl Presentation {
     pub fn to_value(&self) -> Value {
         let mut m = BTreeMap::from([
-            ("tick".to_string(), Value::from(self.tick)),
-            ("event_type".to_string(), self.event_type.as_str().into()),
-            ("payload".to_string(), self.payload.clone()),
+            ("tick".into(), Value::from(self.tick)),
+            ("event_type".into(), self.event_type.as_str().into()),
+            ("payload".into(), self.payload.clone()),
             (
-                "subject_ids".to_string(),
+                "subject_ids".into(),
                 Value::List(self.subject_ids.iter().map(|s| s.as_str().into()).collect()),
             ),
             (
-                "cause_event_ids".to_string(),
+                "cause_event_ids".into(),
                 Value::List(
                     self.cause_event_ids
                         .iter()
@@ -85,12 +86,12 @@ impl Presentation {
                         .collect(),
                 ),
             ),
-            ("visibility".to_string(), self.visibility.as_str().into()),
+            ("visibility".into(), self.visibility.as_str().into()),
         ]);
         if let Some(c) = &self.correlation_id {
             m.insert("correlation_id".into(), c.as_str().into());
         }
-        Value::Map(m)
+        Value::Map(m.into())
     }
 
     pub fn from_value(v: &Value) -> Result<Self> {
@@ -117,7 +118,7 @@ impl Presentation {
 struct StepTrace {
     collected: Option<Vec<Intent>>,
     world_frontier: Option<Frontier>,
-    world_events: Option<Vec<Event>>,
+    world_events: Option<Vec<Shared<Event>>>,
     agency_ran: bool,
     narrative_ran: bool,
     narrative_inputs: Vec<RecordedNarrativeInput>,
@@ -176,13 +177,13 @@ impl OutstandingRequest {
 
     fn to_value(&self) -> Value {
         let mut m = BTreeMap::from([
-            ("request_id".to_string(), self.request_id.as_str().into()),
+            ("request_id".into(), self.request_id.as_str().into()),
             (
-                "operation_id".to_string(),
+                "operation_id".into(),
                 self.operation_id.as_str().into(),
             ),
-            ("tick".to_string(), self.tick.into()),
-            ("status".to_string(), self.status.as_str().into()),
+            ("tick".into(), self.tick.into()),
+            ("status".into(), self.status.as_str().into()),
         ]);
         if let Some(c) = &self.correlation_id {
             m.insert("correlation_id".into(), c.as_str().into());
@@ -213,7 +214,7 @@ impl OutstandingRequest {
         if self.tracks_status {
             m.insert("tracks_status".into(), true.into());
         }
-        Value::Map(m)
+        Value::Map(m.into())
     }
 
     /// Reads an entry; a checkpoint written before the trace or lifecycle fields were kept restores cleanly.
@@ -226,7 +227,7 @@ impl OutstandingRequest {
         };
         let optional_text = |key: &str| match v.get(key) {
             None | Some(Value::Null) => Ok(None),
-            Some(Value::Str(s)) if !s.is_empty() => Ok(Some(s.clone())),
+            Some(Value::Str(s)) if !s.is_empty() => Ok(Some(s.to_string())),
             Some(_) => Err(bad(&format!("{key} is text, or absent"))),
         };
         let optional_bool = |key: &str, default: bool| match v.get(key) {
@@ -306,7 +307,7 @@ pub struct TickReport {
     /// The final receipts delivered to the agency at B4 for intents the world queued at B3 (NEXUS §9, §12.2):
     /// the outcomes the world committed since, this tick's and earlier ones'.
     pub final_receipts: Vec<Receipt>,
-    pub world_events: Vec<Event>,
+    pub world_events: Vec<Shared<Event>>,
     pub narrative_epoch: Option<Value>,
     pub narrative_requests: Vec<Value>,
     /// Narrative requests routed to the world this tick (`request_id`, `operation_id`, outcome), and the outcomes
@@ -580,13 +581,13 @@ impl IntentTrace {
                 Value::List(self.causes.iter().map(|s| s.as_str().into()).collect()),
             );
         }
-        Value::Map(m)
+        Value::Map(m.into())
     }
 
     fn from_value(v: &Value) -> Result<Self> {
         let correlation = match v.get("correlation_id") {
             None | Some(Value::Null) => None,
-            Some(Value::Str(s)) if !s.is_empty() => Some(s.clone()),
+            Some(Value::Str(s)) if !s.is_empty() => Some(s.to_string()),
             Some(_) => {
                 return Err(NexusError::new(
                     ErrorCode::InvalidSchema,
@@ -906,10 +907,10 @@ impl Composition {
     fn journal_receipt_traced(&mut self, tick: Tick, r: &Receipt, trace: Option<&IntentTrace>) {
         let mut said = BTreeMap::from([
             (
-                "operation_id".to_string(),
+                "operation_id".into(),
                 Value::from(r.operation_id.as_str()),
             ),
-            ("status".to_string(), r.status.as_str().into()),
+            ("status".into(), r.status.as_str().into()),
         ]);
         if let Some(code) = r.code {
             said.insert("code".into(), code.as_str().into());
@@ -930,7 +931,7 @@ impl Composition {
             event::RECEIPT_DELIVERED,
             &correlation,
             causes,
-            Value::Map(said),
+            Value::Map(said.into()),
         );
     }
 
@@ -969,7 +970,7 @@ impl Composition {
             schema_version: 1,
         });
         routed.push(entry);
-        Some(committed.event_id)
+        Some(committed.event_id.clone())
     }
 
     /// Whether an error says nothing about whether the receiver took the operation (NEXUS §9; I-13): a provider that
@@ -1039,7 +1040,7 @@ impl Composition {
             correlation_id: shown.correlation_id,
             visibility: shown.visibility,
             schema_version: 1,
-        }))
+        }).into_inner())
     }
 
     /// The journal the composition keeps under `scope`, or `UnknownReference`: the world's, the decision and the
@@ -1192,7 +1193,7 @@ impl Composition {
         for symbol in vocabulary.of_kind(SymbolKind::Action) {
             let scopes = match symbol.definition.get("authority") {
                 None | Some(Value::Null) => continue,
-                Some(Value::Str(s)) if !s.is_empty() => vec![s.clone()],
+                Some(Value::Str(s)) if !s.is_empty() => vec![s.to_string()],
                 Some(Value::List(l))
                     if !l.is_empty()
                         && l.iter().all(|x| x.as_str().is_some_and(|s| !s.is_empty())) =>
@@ -1236,7 +1237,7 @@ impl Composition {
         };
         let holder = match d.get("holder") {
             None | Some(Value::Null) => return Ok(Vec::new()),
-            Some(Value::Str(h)) if !h.is_empty() => h.clone(),
+            Some(Value::Str(h)) if !h.is_empty() => h.to_string(),
             Some(_) => {
                 return Err(invalid(
                     "`holder` names the graph or executor that holds the authority",
@@ -1249,7 +1250,7 @@ impl Composition {
         let names = |field: &str| -> Result<Option<Vec<String>>> {
             match d.get(field) {
                 None | Some(Value::Null) => Ok(None),
-                Some(Value::Str(s)) if !s.is_empty() => Ok(Some(vec![s.clone()])),
+                Some(Value::Str(s)) if !s.is_empty() => Ok(Some(vec![s.to_string()])),
                 Some(Value::List(l))
                     if !l.is_empty()
                         && l.iter().all(|x| x.as_str().is_some_and(|s| !s.is_empty())) =>
@@ -1538,12 +1539,12 @@ impl Composition {
     ) -> Result<()> {
         let refuse = |message: String, holder: Option<&str>| {
             let mut details = BTreeMap::from([
-                ("operation".to_string(), Value::from(action_type)),
+                ("operation".into(), Value::from(action_type)),
                 (
-                    "authority".to_string(),
+                    "authority".into(),
                     Authority::Execution.as_str().into(),
                 ),
-                ("refused".to_string(), executor.into()),
+                ("refused".into(), executor.into()),
             ]);
             if let Some(a) = actor {
                 details.insert("actor".into(), a.into());
@@ -1552,7 +1553,7 @@ impl Composition {
                 details.insert("holder".into(), h.into());
             }
             Err(NexusError::new(ErrorCode::NotAuthorised, message)
-                .with_details(Value::Map(details)))
+                .with_details(Value::Map(details.into())))
         };
         if executor.is_empty() || action_type.is_empty() || actor == Some("") {
             return refuse(
@@ -3084,7 +3085,7 @@ impl Composition {
                 Value::Map(
                     self.intent_traces
                         .iter()
-                        .map(|(op, t)| (op.clone(), t.to_value()))
+                        .map(|(op, t)| (op.into(), t.to_value()))
                         .collect(),
                 ),
             ),
@@ -3097,7 +3098,7 @@ impl Composition {
                 Value::Map(
                     self.terminal_requests
                         .iter()
-                        .map(|(id, st)| (id.clone(), st.as_str().into()))
+                        .map(|(id, st)| (id.into(), st.as_str().into()))
                         .collect(),
                 ),
             ),
@@ -3108,18 +3109,18 @@ impl Composition {
                 {
                     let mut lm = BTreeMap::from([
                         (
-                            "max_in_flight".to_string(),
+                            "max_in_flight".into(),
                             (self.coordinator.limits.max_in_flight as i64).into(),
                         ),
                         (
-                            "max_queue_depth".to_string(),
+                            "max_queue_depth".into(),
                             (self.coordinator.limits.max_queue_depth as i64).into(),
                         ),
                     ]);
                     if let Some(cap) = self.max_deferred_intents {
                         lm.insert("max_deferred_intents".into(), (cap as i64).into());
                     }
-                    Value::Map(lm)
+                    Value::Map(lm.into())
                 },
             ),
         ]);
@@ -3359,7 +3360,7 @@ impl Composition {
                                 format!("terminal_requests.{rid} must be a terminal request status"),
                             )
                         })?;
-                    terminal_requests.insert(rid.clone(), st);
+                    terminal_requests.insert(rid.to_string(), st);
                 }
             }
             Some(_) => {
@@ -3376,7 +3377,7 @@ impl Composition {
             None | Some(Value::Null) => {}
             Some(Value::Map(m)) => {
                 for (op, t) in m {
-                    intent_traces.insert(op.clone(), IntentTrace::from_value(t)?);
+                    intent_traces.insert(op.to_string(), IntentTrace::from_value(t)?);
                 }
             }
             Some(_) => {
@@ -3433,7 +3434,7 @@ impl Composition {
                                 execution_partitions.insert(
                                     key,
                                     PartitionGrant {
-                                        holder: h.clone(),
+                                        holder: h.to_string(),
                                         epoch,
                                     },
                                 );
@@ -3726,8 +3727,8 @@ impl Composition {
     fn tick_failed(e: NexusError, cancelled: Vec<Value>) -> NexusError {
         let mut details = match e.details {
             Value::Map(m) => m,
-            Value::Null => BTreeMap::new(),
-            native => BTreeMap::from([("native".to_string(), native)]),
+            Value::Null => BTreeMap::new().into(),
+            native => BTreeMap::from([("native".into(), native)]).into(),
         };
         details.insert("cancelled".into(), Value::List(cancelled));
         NexusError {
@@ -3945,18 +3946,18 @@ impl Composition {
                 {
                     let mut lm = BTreeMap::from([
                         (
-                            "max_in_flight".to_string(),
+                            "max_in_flight".into(),
                             count(self.coordinator.limits.max_in_flight),
                         ),
                         (
-                            "max_queue_depth".to_string(),
+                            "max_queue_depth".into(),
                             count(self.coordinator.limits.max_queue_depth),
                         ),
                     ]);
                     if let Some(cap) = self.max_deferred_intents {
                         lm.insert("max_deferred_intents".into(), count(cap));
                     }
-                    Value::Map(lm)
+                    Value::Map(lm.into())
                 },
             ),
             ("ownership", self.ownership.to_value()),
@@ -4031,7 +4032,7 @@ impl Composition {
                 .iter()
                 .map(|(op, scopes)| {
                     (
-                        op.clone(),
+                        op.into(),
                         Value::List(scopes.iter().map(|s| s.as_str().into()).collect()),
                     )
                 })
@@ -4044,7 +4045,7 @@ impl Composition {
         Value::Map(
             self.identities
                 .iter()
-                .map(|(entity, actor)| (entity.clone(), actor.as_str().into()))
+                .map(|(entity, actor)| (entity.into(), actor.as_str().into()))
                 .collect(),
         )
     }
@@ -4062,7 +4063,7 @@ impl Composition {
                 .as_list()
                 .ok_or_else(|| invalid("an operation's scopes are a list"))?;
             operation_scopes.insert(
-                op.clone(),
+                op.to_string(),
                 list.iter()
                     .map(|s| {
                         s.as_str()
@@ -4096,13 +4097,13 @@ impl Composition {
             if actor.is_empty() {
                 return Err(invalid("an identity's actor must not be empty"));
             }
-            if let Some(other_entity) = seen_actors.insert(actor.to_string(), entity.clone()) {
+            if let Some(other_entity) = seen_actors.insert(actor.to_string(), entity.to_string()) {
                 return Err(NexusError::new(
                     ErrorCode::DuplicateConflict,
                     format!("identities: actor {actor} is mapped to both world entity {other_entity} and {entity}"),
                 ));
             }
-            identities.insert(entity.clone(), actor.to_string());
+            identities.insert(entity.to_string(), actor.to_string());
         }
         Ok(identities)
     }
@@ -4115,10 +4116,10 @@ impl Composition {
             (ScheduledPart::Narrative, &self.narrative_schedule),
         ] {
             if let Some(s) = schedule {
-                schedules.insert(part.as_str().to_string(), s.to_value());
+                schedules.insert(part.as_str().into(), s.to_value());
             }
         }
-        Value::Map(schedules)
+        Value::Map(schedules.into())
     }
 
     /// The wakes owed, by part name, each with its reasons in the order asked.
@@ -4128,7 +4129,7 @@ impl Composition {
                 .iter()
                 .map(|(part, reasons)| {
                     (
-                        part.as_str().to_string(),
+                        part.as_str().into(),
                         Value::List(reasons.iter().map(|r| r.as_str().into()).collect()),
                     )
                 })
@@ -4199,7 +4200,7 @@ impl Composition {
             }
             let (input, want, have) = match (want.as_map(), have.as_map()) {
                 (Some(w), Some(h)) => {
-                    let keys: BTreeSet<&String> = w.keys().chain(h.keys()).collect();
+                    let keys: BTreeSet<&str> = w.keys().chain(h.keys()).map(|k| k.as_str()).collect();
                     let key = keys
                         .into_iter()
                         .find(|k| w.get(*k) != h.get(*k))
@@ -4210,7 +4211,7 @@ impl Composition {
                         h.get(key).cloned().unwrap_or(Value::Null),
                     )
                 }
-                _ => (field.clone(), want.clone(), have),
+                _ => (field.to_string(), want.clone(), have),
             };
             let report = DivergenceReport {
                 tick,
@@ -4421,16 +4422,16 @@ impl Composition {
     {
         let r = self.submit_as(issuer, state_family, partition, world, intent);
         let mut args = BTreeMap::from([
-            ("issuer".to_string(), Value::from(issuer)),
-            ("state_family".to_string(), state_family.into()),
-            ("intent".to_string(), intent.to_value()),
+            ("issuer".into(), Value::from(issuer)),
+            ("state_family".into(), state_family.into()),
+            ("intent".into(), intent.to_value()),
         ]);
         if let Some(p) = partition {
             args.insert("partition".into(), p.into());
         }
         record.entries.push(RunEntry::Input(RecordedInput {
             call: input::SUBMIT.into(),
-            args: Value::Map(args),
+            args: Value::Map(args.into()),
             result: result_value(&r, Receipt::to_value),
             world_hash: Some(world.state_hash()),
             component_hashes: BTreeMap::new(),
@@ -5541,7 +5542,7 @@ impl Composition {
         // deferred intents intact and leaks no aborted provisional B2 intents or traces.
         let prior_deferred_count = self.deferred_intents.len();
         let mut queued_raw: Vec<Intent> = self.deferred_intents.iter().cloned().collect();
-        queued_raw.extend(collected.iter().cloned());
+        queued_raw.extend(collected);
         let mut staged_traces: BTreeMap<String, IntentTrace> = BTreeMap::new();
         let mut collected: Vec<Intent> = Vec::with_capacity(queued_raw.len());
         for raw in &queued_raw {
@@ -5717,10 +5718,11 @@ impl Composition {
                 // The tick's record is caused by what caused the intents it submitted (NX-R01.T3; NEXUS §10): a tick
                 // stands for the decisions it committed.
                 let mut tick_causes: Vec<String> = Vec::new();
+                let mut cited: BTreeSet<&str> = BTreeSet::new();
                 for i in &collected {
                     if let Some(trace) = self.intent_traces.get(&i.operation_id) {
                         for c in &trace.causes {
-                            if !tick_causes.contains(c) {
+                            if cited.insert(c) {
                                 tick_causes.push(c.clone());
                             }
                         }
@@ -5753,6 +5755,7 @@ impl Composition {
                 let owe = |pending: &mut Vec<String>,
                            owed: &mut BTreeMap<String, Receipt>,
                            receipts: &[Receipt]| {
+                    let mut known: BTreeSet<String> = pending.iter().cloned().collect();
                     for r in receipts {
                         // An intent held back by the queue depth (a `Reconciling` hold receipt) was not submitted: its
                         // outcome is not owed until it is (INT-03.T5).
@@ -5761,7 +5764,7 @@ impl Composition {
                         {
                             continue;
                         }
-                        if !pending.iter().any(|p| p == &r.operation_id) {
+                        if known.insert(r.operation_id.clone()) {
                             pending.push(r.operation_id.clone());
                         }
                         if made_here.contains(&r.operation_id) {
@@ -5772,6 +5775,9 @@ impl Composition {
                         // cleaned for the world, and leaves when the receipt is delivered.
                     }
                 };
+                // The operations owed from before, and those this tick owes: each is owed once.
+                let owed_before: BTreeSet<String> = self.pending_outcomes.iter().cloned().collect();
+                let mut owed_now: BTreeSet<&str> = BTreeSet::new();
                 if let Some(ag) = agency.as_deref_mut().filter(|_| agency_active) {
                     // A commit that fails after the world committed is owed, not dropped (NX-03.T4): it is retried at the
                     // next step, and every receipt of this tick is owed to the agency, applied once after the commit.
@@ -5804,7 +5810,7 @@ impl Composition {
                                 self.journal_receipt_traced(target_tick, r, trace.as_ref());
                                 self.intent_traces.remove(&r.operation_id);
                             }
-                        } else if !self.pending_outcomes.iter().any(|p| p == &r.operation_id) {
+                        } else if !owed_before.contains(&r.operation_id) && owed_now.insert(&r.operation_id) {
                             self.pending_outcomes.push(r.operation_id.clone());
                         }
                     }
@@ -5814,7 +5820,7 @@ impl Composition {
                             && !(r.code == Some(ErrorCode::WorkLimitReached)
                                 && r.status == Status::Reconciling)
                     }) {
-                        if !self.pending_outcomes.iter().any(|p| p == &r.operation_id) {
+                        if !owed_before.contains(&r.operation_id) && owed_now.insert(&r.operation_id) {
                             self.pending_outcomes.push(r.operation_id.clone());
                         }
                     }
@@ -5857,13 +5863,12 @@ impl Composition {
                 if let Some(ag) = agency.as_deref_mut().filter(|_| agency_active) {
                     // The agency is shown what its observer may read (NEXUS 8, I-06), by the one rule; the cursor still
                     // moves past the rest (I-16).
-                    let shown: Vec<Event> = page
-                        .events
-                        .iter()
-                        .filter(|e| crate::provider::event_readable(e, &agency_observer))
-                        .cloned()
-                        .collect();
-                    if !shown.is_empty() {
+                    let readable = |e: &&Shared<Event>| crate::provider::event_readable(e, &agency_observer);
+                    let shown = page.events.iter().filter(readable).count();
+                    if shown == page.events.len() && shown > 0 {
+                        ag.observe_events(&page.events)?;
+                    } else if shown > 0 {
+                        let shown: Vec<Shared<Event>> = page.events.iter().filter(readable).cloned().collect();
                         ag.observe_events(&shown)?;
                     }
                 }
@@ -5875,14 +5880,14 @@ impl Composition {
             Err(gap) if matches!(gap.code, ErrorCode::HistoryGap | ErrorCode::StaleCursor) => {
                 let frontier = world.get_frontier(journal::WORLD)?;
                 let mut said = BTreeMap::from([
-                    ("code".to_string(), Value::from(gap.code.as_str())),
-                    ("message".to_string(), gap.message.as_str().into()),
-                    ("cursor".to_string(), (self.world_cursor as i64).into()),
+                    ("code".into(), Value::from(gap.code.as_str())),
+                    ("message".into(), gap.message.as_str().into()),
+                    ("cursor".into(), (self.world_cursor as i64).into()),
                     (
-                        "frontier_cursor".to_string(),
+                        "frontier_cursor".into(),
                         (frontier.cursor as i64).into(),
                     ),
-                    ("frontier_tick".to_string(), frontier.tick.into()),
+                    ("frontier_tick".into(), frontier.tick.into()),
                 ]);
                 let resolved = match agency.as_deref_mut() {
                     // No dependent consumer: the cursor follows the world.
@@ -5904,7 +5909,7 @@ impl Composition {
                     }
                 }
                 said.insert("resynchronized".into(), resynchronized.into());
-                let said = Value::Map(said);
+                let said = Value::Map(said.into());
                 self.journal(
                     target_tick,
                     event::HISTORY_GAP,

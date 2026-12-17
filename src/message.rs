@@ -3,6 +3,7 @@
 use crate::error::{ErrorCode, NexusError, Result};
 use crate::id::{QualifiedId, Tick};
 use crate::json;
+use crate::text::Text;
 use crate::value::Value;
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -45,7 +46,7 @@ pub fn str_list(v: &Value, key: &str) -> Result<Vec<String>> {
 }
 
 fn strs(v: &[String]) -> Value {
-    Value::List(v.iter().map(|s| Value::Str(s.clone())).collect())
+    Value::List(v.iter().map(|s| Value::Str(s.into())).collect())
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -181,7 +182,7 @@ pub const INTENT_CAUSATION_KEY: &str = "causation_refs";
 
 impl Intent {
     pub fn to_value(&self) -> Value {
-        let mut m: BTreeMap<String, Value> = BTreeMap::new();
+        let mut m: BTreeMap<Text, Value> = BTreeMap::new();
         m.insert("operation_id".into(), self.operation_id.as_str().into());
         m.insert("issuer_id".into(), self.issuer_id.as_str().into());
         m.insert("action_type".into(), self.action_type.as_str().into());
@@ -194,12 +195,12 @@ impl Intent {
             m.insert("effective_tick".into(), t.into());
         }
         if !self.expected_revisions.is_empty() {
-            m.insert("expected_revisions".into(), Value::Map(self.expected_revisions.iter().map(|(k, v)| (k.clone(), v.as_str().into())).collect()));
+            m.insert("expected_revisions".into(), Value::Map(self.expected_revisions.iter().map(|(k, v)| (k.into(), v.as_str().into())).collect()));
         }
         if let Some(ep) = self.execution_epoch {
             m.insert("execution_epoch".into(), (ep as i64).into());
         }
-        Value::Map(m)
+        Value::Map(m.into())
     }
 
     pub fn from_value(v: &Value) -> Result<Intent> {
@@ -218,11 +219,11 @@ impl Intent {
             effective_tick: v.get("effective_tick").and_then(Value::as_int),
             expected_revisions: match v.get("expected_revisions") {
                 None | Some(Value::Null) => BTreeMap::new(),
-                Some(Value::Map(m)) => m.iter().filter_map(|(k, v)| v.as_str().map(|s| (k.clone(), s.to_string()))).collect(),
+                Some(Value::Map(m)) => m.iter().filter_map(|(k, v)| v.as_str().map(|s| (k.into(), s.to_string()))).collect(),
                 Some(_) => return Err(NexusError::new(ErrorCode::InvalidSchema, "expected_revisions must be an object of strings")),
             },
             execution_epoch,
-            parameters: v.get("parameters").cloned().unwrap_or(Value::Map(BTreeMap::new())),
+            parameters: v.get("parameters").cloned().unwrap_or(Value::Map(BTreeMap::new().into())),
         };
         // The tracing fields are validated where they are read (NEXUS §5: the receiver validates before decoding).
         intent.correlation_id()?;
@@ -272,7 +273,7 @@ impl Intent {
     /// This intent, traced under `correlation` (non-empty text; an empty one clears it).
     pub fn with_correlation(mut self, correlation: impl Into<String>) -> Self {
         let c = correlation.into();
-        self.parameters = Self::with_key(self.parameters, INTENT_CORRELATION_KEY, if c.is_empty() { None } else { Some(Value::Str(c)) });
+        self.parameters = Self::with_key(self.parameters, INTENT_CORRELATION_KEY, if c.is_empty() { None } else { Some(Value::Str(c.into())) });
         self
     }
 
@@ -280,30 +281,31 @@ impl Intent {
     pub fn with_causation(mut self, causes: Vec<String>) -> Self {
         let mut seen = BTreeSet::new();
         let causes: Vec<String> = causes.into_iter().filter(|c| !c.is_empty() && seen.insert(c.clone())).collect();
-        self.parameters = Self::with_key(self.parameters, INTENT_CAUSATION_KEY, if causes.is_empty() { None } else { Some(Value::List(causes.iter().map(|c| Value::Str(c.clone())).collect())) });
+        self.parameters = Self::with_key(self.parameters, INTENT_CAUSATION_KEY, if causes.is_empty() { None } else { Some(Value::List(causes.iter().map(|c| Value::Str(c.into())).collect())) });
         self
     }
 
     /// This intent with no tracing fields.
     pub fn without_tracing(mut self) -> Self {
-        self.parameters = Self::with_key(self.parameters, INTENT_CAUSATION_KEY, None);
-        self.parameters = Self::with_key(self.parameters, INTENT_CORRELATION_KEY, None);
+        self.parameters = if self.parameters == Value::Null { Value::map([]) } else { self.domain_parameters() };
         self
     }
 
     fn with_key(parameters: Value, key: &str, value: Option<Value>) -> Value {
         let mut m = match parameters {
             Value::Map(m) => m,
-            Value::Null => BTreeMap::new(),
+            Value::Null => BTreeMap::new().into(),
             other => return other,
         };
         match value {
             Some(v) => {
                 m.insert(key.into(), v);
             }
-            None => {
+            // Looked for first: parameters that do not say it are shared, not copied.
+            None if m.contains_key(key) => {
                 m.remove(key);
             }
+            None => {}
         }
         Value::Map(m)
     }
@@ -432,7 +434,7 @@ impl Receipt {
     }
 
     pub fn to_value(&self) -> Value {
-        let mut m: BTreeMap<String, Value> = BTreeMap::new();
+        let mut m: BTreeMap<Text, Value> = BTreeMap::new();
         m.insert("operation_id".into(), self.operation_id.as_str().into());
         m.insert("status".into(), self.status.as_str().into());
         m.insert("message".into(), self.message.as_str().into());
@@ -447,7 +449,7 @@ impl Receipt {
         if let Some(tid) = &self.external_task_id {
             m.insert("external_task_id".into(), tid.as_str().into());
         }
-        Value::Map(m)
+        Value::Map(m.into())
     }
 }
 
@@ -491,12 +493,17 @@ impl Event {
 
     /// The observers a `witnessed` event names (`crate::provider::WITNESSED`), in the order it lists them.
     pub fn witnesses(&self) -> Vec<String> {
-        self.payload.get("witnesses").and_then(Value::as_list).map(|l| l.iter().filter_map(|w| w.as_str().map(str::to_string)).collect()).unwrap_or_default()
+        self.witnessed_by().map(str::to_string).collect()
+    }
+
+    /// As [`witnesses`](Self::witnesses), to be read.
+    pub fn witnessed_by(&self) -> impl Iterator<Item = &str> {
+        self.payload.get("witnesses").and_then(Value::as_list).unwrap_or(&[]).iter().filter_map(Value::as_str)
     }
 
     /// Projects entity references in the event to actor IDs using the consumer's bindings.
     /// Call on an observer-scoped event. The committed payload and visibility stay intact.
-    pub fn actor_fields(&self, mut actor_of: impl FnMut(&str) -> Option<String>) -> BTreeMap<String, Value> {
+    pub fn actor_fields(&self, mut actor_of: impl FnMut(&str) -> Option<String>) -> BTreeMap<Text, Value> {
         let mut fields: BTreeMap<_, _> = self.payload.as_map().into_iter().flatten()
             .filter_map(|(field, value)| Some((field.clone(), actor_of(value.as_str()?)?.into())))
             .collect();
@@ -507,7 +514,7 @@ impl Event {
     }
 
     pub fn to_value(&self) -> Value {
-        let mut m: BTreeMap<String, Value> = BTreeMap::new();
+        let mut m: BTreeMap<Text, Value> = BTreeMap::new();
         m.insert("event_id".into(), self.event_id.as_str().into());
         m.insert("source".into(), self.source.as_str().into());
         m.insert("sequence".into(), (self.sequence as i64).into());
@@ -524,7 +531,7 @@ impl Event {
         if let Some(c) = &self.correlation_id {
             m.insert("correlation_id".into(), c.as_str().into());
         }
-        Value::Map(m)
+        Value::Map(m.into())
     }
 
     pub fn from_value(v: &Value) -> Result<Event> {

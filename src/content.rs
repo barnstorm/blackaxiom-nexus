@@ -4,6 +4,7 @@ use crate::error::{ErrorCode, NexusError, Result};
 use crate::id::QualifiedId;
 use crate::json;
 use crate::message::{req_str};
+use crate::text::Text;
 use crate::value::Value;
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -21,7 +22,7 @@ pub struct ContentManifest {
     /// Definition paths mapped to their canonical content hashes (NEXUS §15).
     pub definitions: BTreeMap<String, String>,
     /// Per-engine sections declared by this package (NEXUS §15).
-    pub engine_sections: BTreeMap<String, Value>,
+    pub engine_sections: BTreeMap<Text, Value>,
 }
 
 impl ContentManifest {
@@ -50,20 +51,20 @@ impl ContentManifest {
 
     /// Registers an engine section in this manifest (NEXUS §15).
     pub fn add_engine_section(&mut self, section: impl Into<String>, data: Value) {
-        self.engine_sections.insert(section.into(), data);
+        self.engine_sections.insert(section.into().into(), data);
     }
 
     pub fn to_value(&self) -> Value {
         Value::map([
             ("pack_id", self.pack_id.as_str().into()),
             ("version", self.version.as_str().into()),
-            ("schema_versions", Value::Map(self.schema_versions.iter().map(|(k, v)| (k.clone(), Value::Int(*v))).collect())),
-            ("dependencies", Value::Map(self.dependencies.iter().map(|(k, v)| (k.clone(), v.as_str().into())).collect())),
+            ("schema_versions", Value::Map(self.schema_versions.iter().map(|(k, v)| (k.into(), Value::Int(*v))).collect())),
+            ("dependencies", Value::Map(self.dependencies.iter().map(|(k, v)| (k.into(), v.as_str().into())).collect())),
             ("content_hash", self.content_hash.as_str().into()),
             ("required_capabilities", Value::List(self.required_capabilities.iter().map(|s| s.as_str().into()).collect())),
             ("extensions", Value::List(self.extensions.iter().map(|s| s.as_str().into()).collect())),
-            ("definitions", Value::Map(self.definitions.iter().map(|(k, v)| (k.clone(), v.as_str().into())).collect())),
-            ("engine_sections", Value::Map(self.engine_sections.clone())),
+            ("definitions", Value::Map(self.definitions.iter().map(|(k, v)| (k.into(), v.as_str().into())).collect())),
+            ("engine_sections", Value::Map(self.engine_sections.clone().into())),
         ])
     }
 
@@ -72,13 +73,13 @@ impl ContentManifest {
         if let Some(Value::Map(sv)) = v.get("schema_versions") {
             for (k, val) in sv {
                 let n = val.as_int().ok_or_else(|| NexusError::new(ErrorCode::InvalidSchema, "schema_version must be int"))?;
-                m.schema_versions.insert(k.clone(), n);
+                m.schema_versions.insert(k.to_string(), n);
             }
         }
         if let Some(Value::Map(deps)) = v.get("dependencies") {
             for (k, val) in deps {
                 let s = val.as_str().ok_or_else(|| NexusError::new(ErrorCode::InvalidSchema, "dependency version must be string"))?;
-                m.dependencies.insert(k.clone(), s.to_string());
+                m.dependencies.insert(k.to_string(), s.to_string());
             }
         }
         if let Some(Value::List(caps)) = v.get("required_capabilities") {
@@ -100,7 +101,7 @@ impl ContentManifest {
                 if path.is_empty() || h.is_empty() {
                     return Err(NexusError::new(ErrorCode::InvalidSchema, "definition path and hash must not be empty"));
                 }
-                m.definitions.insert(path.clone(), h.to_string());
+                m.definitions.insert(path.to_string(), h.to_string());
             }
         }
         if let Some(sections) = v.get("engine_sections") {
@@ -181,13 +182,13 @@ impl ContentRegistry {
     /// Validates that every definition path declared in `pack_id`'s manifest is present in `definitions` and
     /// matches its pinned canonical hash (NEXUS §15). Refuses missing definitions with [`ErrorCode::UnknownReference`]
     /// and hash mismatches with [`ErrorCode::InvalidSchema`].
-    pub fn validate_definitions(&self, pack_id: &str, definitions: &BTreeMap<String, Value>) -> Result<()> {
+    pub fn validate_definitions(&self, pack_id: &str, definitions: &BTreeMap<Text, Value>) -> Result<()> {
         let manifest = self
             .packs
             .get(pack_id)
             .ok_or_else(|| NexusError::new(ErrorCode::UnknownReference, format!("unknown content pack {pack_id}")))?;
         for (path, expected_hash) in &manifest.definitions {
-            let def = definitions.get(path).ok_or_else(|| {
+            let def = definitions.get(path.as_str()).ok_or_else(|| {
                 NexusError::new(
                     ErrorCode::UnknownReference,
                     format!("pack {pack_id} requires definition {path}, which was not provided"),

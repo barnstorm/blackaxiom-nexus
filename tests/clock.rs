@@ -137,7 +137,7 @@ impl Provider for ClockWorld {
         let next_cursor = events.last().map(|e| e.sequence).unwrap_or(cursor);
         Ok(EventPage {
             frontier: self.frontier(),
-            events,
+            events: events.into_iter().map(Into::into).collect(),
             next_cursor,
         })
     }
@@ -255,7 +255,7 @@ impl DecisionCollector for TrackingAgency {
         Ok(())
     }
 
-    fn observe_events(&mut self, events: &[Event]) -> Result<()> {
+    fn observe_events(&mut self, events: &[nexus::Shared<Event>]) -> Result<()> {
         self.observed_sequences
             .extend(events.iter().map(|e| e.sequence));
         Ok(())
@@ -614,7 +614,7 @@ fn a_lossy_tick_unit_mapping_for_a_deadline_is_refused() {
             ("target_adapter", "world".into()),
             ("action_type", "example:act".into()),
             ("deadline_tick", deadline.into()),
-            ("parameters", Value::Map(BTreeMap::new())),
+            ("parameters", Value::Map(BTreeMap::new().into())),
         ])
     };
     narrative.requests = vec![request("req:lossy", 7), request("req:exact", 10)];
@@ -729,7 +729,7 @@ impl DecisionCollector for ActingAgency {
     fn abort_decisions(&mut self, _tx_id: &str) -> Result<()> {
         Ok(())
     }
-    fn observe_events(&mut self, events: &[Event]) -> Result<()> {
+    fn observe_events(&mut self, events: &[nexus::Shared<Event>]) -> Result<()> {
         self.shown.extend(events.iter().map(|e| e.sequence));
         Ok(())
     }
@@ -1033,7 +1033,7 @@ impl DecisionCollector for RecordingAgency {
     fn abort_decisions(&mut self, _tx_id: &str) -> Result<()> {
         Ok(())
     }
-    fn observe_events(&mut self, events: &[Event]) -> Result<()> {
+    fn observe_events(&mut self, events: &[nexus::Shared<Event>]) -> Result<()> {
         let run = self.runs.last().map_or(0, |(t, _)| *t);
         self.shown
             .extend(events.iter().map(|e| (e.sequence, e.tick, run)));
@@ -1500,7 +1500,7 @@ fn advance_to_steps_the_world_one_of_its_ticks_at_a_time_and_equals_stepping_by_
 }
 
 /// The wakes the coordinator's checkpoint holds, by part name.
-fn wakes_owed(comp: &Composition) -> BTreeMap<String, Value> {
+fn wakes_owed(comp: &Composition) -> BTreeMap<nexus::Text, Value> {
     comp.checkpoint()
         .get("payload")
         .and_then(|p| p.get("wakes"))
@@ -1715,7 +1715,7 @@ impl DecisionCollector for CommitFailingAgency {
         self.deciding = None;
         Ok(())
     }
-    fn observe_events(&mut self, _events: &[Event]) -> Result<()> {
+    fn observe_events(&mut self, _events: &[nexus::Shared<Event>]) -> Result<()> {
         Ok(())
     }
     fn apply_outcome(&mut self, _receipt: &Receipt) -> Result<()> {

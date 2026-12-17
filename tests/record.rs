@@ -144,7 +144,7 @@ impl Provider for BranchableWorld {
         let next_cursor = events.last().map(|e| e.sequence).unwrap_or(cursor);
         Ok(nexus::provider::EventPage {
             frontier: self.frontier(),
-            events,
+            events: events.into_iter().map(Into::into).collect(),
             next_cursor,
         })
     }
@@ -290,7 +290,7 @@ impl DecisionCollector for HostAgency {
         Ok(())
     }
 
-    fn observe_events(&mut self, events: &[Event]) -> Result<()> {
+    fn observe_events(&mut self, events: &[nexus::Shared<Event>]) -> Result<()> {
         self.calls += 1;
         self.observed
             .extend(events.iter().map(|e| e.event_id.clone()));
@@ -823,7 +823,7 @@ fn i18_a_run_record_holds_every_nondeterministic_input_and_replays_with_no_live_
         let composite = nexus::json::hash(&Value::Map(
             s.component_hashes
                 .iter()
-                .map(|(k, v)| (k.clone(), v.as_str().into()))
+                .map(|(k, v)| (k.into(), v.as_str().into()))
                 .collect(),
         ));
         assert_eq!(s.composite_hash, composite);
@@ -1385,7 +1385,7 @@ impl DecisionCollector for ProviderAgency {
         self.provisional.remove(tx_id);
         Ok(())
     }
-    fn observe_events(&mut self, events: &[Event]) -> Result<()> {
+    fn observe_events(&mut self, events: &[nexus::Shared<Event>]) -> Result<()> {
         self.seen.extend(events.iter().map(|e| e.event_id.clone()));
         Ok(())
     }
@@ -1621,7 +1621,7 @@ impl DecisionCollector for EntityAgency {
     fn abort_decisions(&mut self, _tx_id: &str) -> Result<()> {
         Ok(())
     }
-    fn observe_events(&mut self, _events: &[Event]) -> Result<()> {
+    fn observe_events(&mut self, _events: &[nexus::Shared<Event>]) -> Result<()> {
         Ok(())
     }
     fn apply_outcome(&mut self, _receipt: &Receipt) -> Result<()> {
@@ -2483,7 +2483,7 @@ impl Provider for PostB3World {
         let next_cursor = events.last().map(|e| e.sequence).unwrap_or(cursor);
         Ok(nexus::provider::EventPage {
             frontier: self.frontier(),
-            events,
+            events: events.into_iter().map(Into::into).collect(),
             next_cursor,
         })
     }
@@ -2602,7 +2602,7 @@ impl Checkpoint for PostB3World {
         let partitions = Value::Map(
             self.partition_epochs
                 .iter()
-                .map(|((s, o), e)| (format!("{s}#{o}"), (*e as i64).into()))
+                .map(|((s, o), e)| (format!("{s}#{o}").into(), (*e as i64).into()))
                 .collect(),
         );
         Ok(Value::map([
@@ -2716,7 +2716,7 @@ impl DecisionCollector for PostB3Agency {
         Ok(())
     }
 
-    fn observe_events(&mut self, events: &[Event]) -> Result<()> {
+    fn observe_events(&mut self, events: &[nexus::Shared<Event>]) -> Result<()> {
         if let Some(t) = self.fail_observe_at_tick {
             if events.iter().any(|e| e.tick == t) {
                 self.fail_observe_at_tick = None;

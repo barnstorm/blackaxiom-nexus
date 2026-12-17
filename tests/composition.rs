@@ -330,7 +330,7 @@ impl Provider for ExternalWorld {
             None => {}
         }
         Ok(nexus::provider::EventPage {
-            events,
+            events: events.into_iter().map(Into::into).collect(),
             next_cursor: next,
             frontier: self.frontier(),
         })
@@ -512,7 +512,7 @@ impl DecisionCollector for MockAgency {
         Ok(())
     }
 
-    fn observe_events(&mut self, events: &[Event]) -> Result<()> {
+    fn observe_events(&mut self, events: &[nexus::Shared<Event>]) -> Result<()> {
         self.observed_events
             .extend(events.iter().map(|e| e.event_type.clone()));
         Ok(())
@@ -562,7 +562,7 @@ impl NarrativeRunner for MockNarrative {
             ("request_id", format!("req:{}", self.epochs).into()),
             ("target_adapter", "world".into()),
             ("action_type", "example:narrow".into()),
-            ("parameters", Value::Map(BTreeMap::new())),
+            ("parameters", Value::Map(BTreeMap::new().into())),
         ]));
         Ok(Value::map([("epoch", (self.epochs as i64).into())]))
     }
@@ -774,7 +774,7 @@ fn i05_auth001_auth005_ownership_rejects_overlap_and_non_owner_writes() {
         effective_tick: Some(1),
         expected_revisions: Default::default(),
         execution_epoch: None,
-        parameters: Value::Map(BTreeMap::new()),
+        parameters: Value::Map(BTreeMap::new().into()),
     };
     // Non-owner write refused (AUTH-001).
     assert_eq!(
@@ -1504,7 +1504,7 @@ impl DecisionCollector for AnsweringAgency {
     fn abort_decisions(&mut self, _tx_id: &str) -> Result<()> {
         Ok(())
     }
-    fn observe_events(&mut self, _events: &[Event]) -> Result<()> {
+    fn observe_events(&mut self, _events: &[nexus::Shared<Event>]) -> Result<()> {
         Ok(())
     }
     fn apply_outcome(&mut self, _receipt: &Receipt) -> Result<()> {
@@ -1528,14 +1528,14 @@ fn two_requests() -> Vec<Value> {
             ("request_id", "req:open".into()),
             ("target_adapter", "world".into()),
             ("action_type", "example:narrow".into()),
-            ("parameters", Value::Map(BTreeMap::new())),
+            ("parameters", Value::Map(BTreeMap::new().into())),
         ]),
         Value::map([
             ("request_id", "req:actor".into()),
             ("target_adapter", "world".into()),
             ("action_type", "example:deliver".into()),
             ("actor_id", "actor:1".into()),
-            ("parameters", Value::Map(BTreeMap::new())),
+            ("parameters", Value::Map(BTreeMap::new().into())),
         ]),
     ]
 }
@@ -2122,7 +2122,7 @@ impl DecisionCollector for FailingAgency {
         Ok(())
     }
 
-    fn observe_events(&mut self, _events: &[Event]) -> Result<()> {
+    fn observe_events(&mut self, _events: &[nexus::Shared<Event>]) -> Result<()> {
         self.calls.push(("observe".into(), String::new()));
         if self.fail == Some(FailAt::Observe) {
             return Err(NexusError::new(
@@ -2185,7 +2185,7 @@ impl NarrativeRunner for FailingNarrative {
             ("target_adapter", "world".into()),
             ("action_type", "example:narrow".into()),
             ("actor_id", "actor:1".into()),
-            ("parameters", Value::Map(BTreeMap::new())),
+            ("parameters", Value::Map(BTreeMap::new().into())),
         ])]
     }
 
@@ -2368,6 +2368,7 @@ fn a_failure_at_b2_b4_b5_or_b6_records_the_transaction_and_aborts_the_agency_bef
         let journal = journal_page(&comp, nexus::journal::COORDINATOR, 0);
         let of_tx: Vec<&Event> = journal
             .iter()
+            .map(|e| &**e)
             .filter(|e| e.correlation_id.as_deref() == Some(tx.as_str()))
             .collect();
         let last = of_tx.last().unwrap_or_else(|| {
@@ -2754,7 +2755,7 @@ fn a_request_whose_submit_fails_is_not_left_outstanding_for_ever() {
         ("request_id", "req:open".into()),
         ("target_adapter", "world".into()),
         ("action_type", "example:narrow".into()),
-        ("parameters", Value::Map(BTreeMap::new())),
+        ("parameters", Value::Map(BTreeMap::new().into())),
     ]);
     // The narrative's request at B6 is the tick's first submit: there is no agency.
     let mut world = ExternalWorld::new("ext:world");
@@ -2899,7 +2900,7 @@ impl NarrativeRunner for GapNarrative {
                 ("request_id", format!("req:{}", self.epochs).into()),
                 ("target_adapter", "world".into()),
                 ("action_type", "example:narrow".into()),
-                ("parameters", Value::Map(BTreeMap::new())),
+                ("parameters", Value::Map(BTreeMap::new().into())),
             ]));
         }
         Ok(Value::map([
@@ -3617,7 +3618,7 @@ fn the_in_flight_limit_refuses_a_submit_beyond_it_with_a_defined_outcome_and_not
             ("request_id", id.into()),
             ("target_adapter", "world".into()),
             ("action_type", "example:narrow".into()),
-            ("parameters", Value::Map(BTreeMap::new())),
+            ("parameters", Value::Map(BTreeMap::new().into())),
         ])
     };
     let mut narrative = AskingNarrative {
@@ -3784,7 +3785,7 @@ fn b4_a_failing_submit_narrative_input_keeps_outstanding_requests_and_a_failing_
             ("request_id", id.into()),
             ("target_adapter", "world".into()),
             ("action_type", "example:narrow".into()),
-            ("parameters", Value::Map(BTreeMap::new())),
+            ("parameters", Value::Map(BTreeMap::new().into())),
         ])
     };
     let mut narrative = FlakyNarrative {
@@ -3930,7 +3931,7 @@ fn a_refused_narrative_request_routed_entry_carries_its_status() {
         ("graph_id", "graph:story".into()),
         ("actor_id", "actor:1".into()),
         ("action_type", "example:attend".into()),
-        ("parameters", Value::Map(BTreeMap::new())),
+        ("parameters", Value::Map(BTreeMap::new().into())),
     ]);
     let mut narrative = AskingNarrative {
         requests: vec![request],
@@ -4171,7 +4172,7 @@ impl DecisionCollector for ResyncAgency {
     fn abort_decisions(&mut self, _tx_id: &str) -> Result<()> {
         Ok(())
     }
-    fn observe_events(&mut self, events: &[Event]) -> Result<()> {
+    fn observe_events(&mut self, events: &[nexus::Shared<Event>]) -> Result<()> {
         self.shown.extend(events.iter().map(|e| e.sequence));
         Ok(())
     }
@@ -4614,7 +4615,7 @@ fn a_pending_request_that_breaks_the_pinned_shape_has_a_defined_outcome_and_the_
             ("request_id", id.into()),
             ("target_adapter", "world".into()),
             ("action_type", "example:narrow".into()),
-            ("parameters", Value::Map(BTreeMap::new())),
+            ("parameters", Value::Map(BTreeMap::new().into())),
         ])
     };
     let requests = vec![
@@ -4748,15 +4749,15 @@ fn a_narrative_request_for_an_action_the_world_does_not_register_is_refused_befo
     let obs = Observer::unrestricted("coord");
     let request = |id: &str, action: &str, actor: Option<&str>| {
         let mut m = BTreeMap::from([
-            ("request_id".to_string(), Value::from(id)),
-            ("target_adapter".to_string(), "world".into()),
-            ("graph_id".to_string(), "graph:1".into()),
-            ("action_type".to_string(), action.into()),
+            ("request_id".into(), Value::from(id)),
+            ("target_adapter".into(), "world".into()),
+            ("graph_id".into(), "graph:1".into()),
+            ("action_type".into(), action.into()),
         ]);
         if let Some(a) = actor {
             m.insert("actor_id".into(), a.into());
         }
-        Value::Map(m)
+        Value::Map(m.into())
     };
     let requests = vec![
         request("req:known", "example:narrow", None),
@@ -4871,7 +4872,7 @@ fn a_narrative_request_for_an_action_the_world_does_not_register_is_refused_befo
 
 // ------------------------------------------------------------------------- NEXUS 10: the coordinator's and the presentation journal
 
-fn journal_page(comp: &Composition, scope: &str, after: Cursor) -> Vec<Event> {
+fn journal_page(comp: &Composition, scope: &str, after: Cursor) -> Vec<nexus::Shared<Event>> {
     Provider::read_events(
         comp,
         scope,
@@ -5656,7 +5657,7 @@ fn i12_a_request_outstanding_at_the_world_is_not_routed_again_while_the_narrativ
             ("request_id", "req:slow".into()),
             ("target_adapter", "world".into()),
             ("action_type", "example:slow".into()),
-            ("parameters", Value::Map(BTreeMap::new())),
+            ("parameters", Value::Map(BTreeMap::new().into())),
         ])],
         results: Vec::new(),
     };
@@ -5746,7 +5747,7 @@ fn a_tick_repeated_after_it_failed_while_routing_tells_the_narrative_what_the_ti
                 ("request_id", id.into()),
                 ("target_adapter", "world".into()),
                 ("action_type", "example:slow".into()),
-                ("parameters", Value::Map(BTreeMap::new())),
+                ("parameters", Value::Map(BTreeMap::new().into())),
             ])
         };
         let mut narrative = Told {
@@ -5843,7 +5844,7 @@ impl DecisionCollector for ScriptedAgency {
         self.aborted.push(tx_id.into());
         Ok(())
     }
-    fn observe_events(&mut self, _events: &[Event]) -> Result<()> {
+    fn observe_events(&mut self, _events: &[nexus::Shared<Event>]) -> Result<()> {
         Ok(())
     }
     fn apply_outcome(&mut self, receipt: &Receipt) -> Result<()> {
@@ -6189,7 +6190,7 @@ impl DecisionCollector for FlakyCommitAgency {
         self.aborted.push(tx_id.into());
         Ok(())
     }
-    fn observe_events(&mut self, _events: &[Event]) -> Result<()> {
+    fn observe_events(&mut self, _events: &[nexus::Shared<Event>]) -> Result<()> {
         Ok(())
     }
     fn apply_outcome(&mut self, receipt: &Receipt) -> Result<()> {
@@ -6388,7 +6389,7 @@ impl DecisionCollector for TickAgency {
         self.aborted.push(tx_id.into());
         Ok(())
     }
-    fn observe_events(&mut self, _events: &[Event]) -> Result<()> {
+    fn observe_events(&mut self, _events: &[nexus::Shared<Event>]) -> Result<()> {
         Ok(())
     }
     fn apply_outcome(&mut self, receipt: &Receipt) -> Result<()> {
@@ -6651,7 +6652,7 @@ impl DecisionCollector for WatchingAgency {
     fn abort_decisions(&mut self, _tx_id: &str) -> Result<()> {
         Ok(())
     }
-    fn observe_events(&mut self, events: &[Event]) -> Result<()> {
+    fn observe_events(&mut self, events: &[nexus::Shared<Event>]) -> Result<()> {
         self.shown
             .extend(events.iter().map(|e| e.event_type.clone()));
         Ok(())
@@ -6985,7 +6986,7 @@ impl DecisionCollector for OwedAgency {
         self.aborted.push(tx_id.into());
         Ok(())
     }
-    fn observe_events(&mut self, _events: &[Event]) -> Result<()> {
+    fn observe_events(&mut self, _events: &[nexus::Shared<Event>]) -> Result<()> {
         Ok(())
     }
     fn apply_outcome(&mut self, receipt: &Receipt) -> Result<()> {
@@ -8539,7 +8540,7 @@ impl FencedWorld {
                                 .epoch
                         }
                     };
-                    epochs.insert(op.clone(), Value::from(epoch as i64));
+                    epochs.insert(op.into(), Value::from(epoch as i64));
                 }
                 let mut r = Receipt::new(&intent.operation_id, Status::Completed);
                 let distinct: BTreeSet<i64> = epochs.values().filter_map(Value::as_int).collect();
@@ -8547,7 +8548,7 @@ impl FencedWorld {
                     r.authority_revision =
                         Some(format!("epoch:{}", distinct.into_iter().next().unwrap()));
                 }
-                r.details = Value::map([("epochs", Value::Map(epochs))]);
+                r.details = Value::map([("epochs", Value::Map(epochs.into()))]);
                 Ok(r)
             }
         }
@@ -8703,7 +8704,7 @@ impl Provider for FencedWorld {
             }
         }
         Ok(nexus::provider::EventPage {
-            events,
+            events: events.into_iter().map(Into::into).collect(),
             next_cursor: next,
             frontier: self.frontier(),
         })
@@ -8984,7 +8985,7 @@ impl DecisionCollector for ScriptedFencedAgency {
         self.aborted_txs.push(tx_id.into());
         Ok(())
     }
-    fn observe_events(&mut self, _events: &[Event]) -> Result<()> {
+    fn observe_events(&mut self, _events: &[nexus::Shared<Event>]) -> Result<()> {
         if let Some(code) = self.fail_observe {
             return Err(NexusError::new(code, "injected fault at B4 observe_events"));
         }
@@ -19565,7 +19566,7 @@ fn nx03_t3_restore_and_replay_reject_malformed_identities_and_cross_name_authori
             .unwrap();
 
         let mutate_step_scheduling = |rec: &nexus::record::RunRecord,
-                                      f: &dyn Fn(&mut BTreeMap<String, Value>)|
+                                      f: &dyn Fn(&mut BTreeMap<nexus::Text, Value>)|
          -> nexus::record::RunRecord {
             let mut copy = rec.clone();
             if let nexus::record::RunEntry::Step(step) = &mut copy.entries[0] {
@@ -19926,7 +19927,7 @@ impl Provider for TracingWorld {
             }
         }
         Ok(nexus::provider::EventPage {
-            events,
+            events: events.into_iter().map(Into::into).collect(),
             next_cursor: next,
             frontier: self.frontier(),
         })
@@ -20008,8 +20009,8 @@ impl DecisionCollector for TracingAgency {
         Ok(())
     }
 
-    fn observe_events(&mut self, events: &[Event]) -> Result<()> {
-        self.observed.extend(events.iter().cloned());
+    fn observe_events(&mut self, events: &[nexus::Shared<Event>]) -> Result<()> {
+        self.observed.extend(events.iter().map(|e| (**e).clone()));
         Ok(())
     }
 
@@ -20547,7 +20548,7 @@ fn nx_r01_t3_correlation_and_causal_references_propagate_b2_to_b6_and_coordinato
         .is_empty());
 
     // Malformed metadata is rejected atomically with InvalidSchema (NX-03.T3: no partial restore).
-    let bad = |edit: &dyn Fn(&mut BTreeMap<String, Value>)| {
+    let bad = |edit: &dyn Fn(&mut BTreeMap<nexus::Text, Value>)| {
         let mut cp = cp_now.clone();
         if let Value::Map(ref mut top) = cp {
             if let Some(Value::Map(ref mut payload)) = top.get_mut("payload") {
@@ -20759,7 +20760,7 @@ impl Provider for FaultyWorld {
             }
         }
         Ok(nexus::provider::EventPage {
-            events,
+            events: events.into_iter().map(Into::into).collect(),
             next_cursor: next,
             frontier: self.frontier(),
         })
@@ -20826,7 +20827,7 @@ fn narrative_request(request_id: &str, action: &str) -> Value {
         ("request_id", request_id.into()),
         ("target_adapter", "world".into()),
         ("action_type", action.into()),
-        ("parameters", Value::Map(BTreeMap::new())),
+        ("parameters", Value::Map(BTreeMap::new().into())),
         ("correlation_id", format!("corr:{request_id}").into()),
     ])
 }
@@ -21562,7 +21563,7 @@ fn int_03_t5_max_queue_depth_applies_backpressure_without_loss_or_reordering_acr
         fn abort_decisions(&mut self, _tx_id: &str) -> Result<()> {
             Ok(())
         }
-        fn observe_events(&mut self, _events: &[Event]) -> Result<()> {
+        fn observe_events(&mut self, _events: &[nexus::Shared<Event>]) -> Result<()> {
             Ok(())
         }
         fn apply_outcome(&mut self, receipt: &Receipt) -> Result<()> {
@@ -21910,7 +21911,7 @@ fn int_03_t1_b3_pre_commit_abort_rolls_back_deferred_intents_and_intent_traces_w
             self.aborted.push(tx_id.into());
             Ok(())
         }
-        fn observe_events(&mut self, _events: &[Event]) -> Result<()> {
+        fn observe_events(&mut self, _events: &[nexus::Shared<Event>]) -> Result<()> {
             Ok(())
         }
         fn apply_outcome(&mut self, _receipt: &Receipt) -> Result<()> {
@@ -21925,7 +21926,7 @@ fn int_03_t1_b3_pre_commit_abort_rolls_back_deferred_intents_and_intent_traces_w
             .get("payload")
             .and_then(|p| p.get("intent_traces"))
             .and_then(Value::as_map)
-            .map(|m| m.keys().cloned().collect())
+            .map(|m| m.keys().map(|k| k.to_string()).collect())
             .unwrap_or_default()
     };
 
@@ -22109,7 +22110,7 @@ fn int_03_t5_deferred_intents_hard_bound_and_b6_backpressure_survive_restore() {
         fn abort_decisions(&mut self, _tx_id: &str) -> Result<()> {
             Ok(())
         }
-        fn observe_events(&mut self, _events: &[Event]) -> Result<()> {
+        fn observe_events(&mut self, _events: &[nexus::Shared<Event>]) -> Result<()> {
             Ok(())
         }
         fn apply_outcome(&mut self, receipt: &Receipt) -> Result<()> {
@@ -22257,7 +22258,7 @@ fn int_03_t5_deferred_intents_hard_bound_and_b6_backpressure_survive_restore() {
             ("request_id", id.into()),
             ("target_adapter", "world".into()),
             ("action_type", "example:narrow".into()),
-            ("parameters", Value::Map(BTreeMap::new())),
+            ("parameters", Value::Map(BTreeMap::new().into())),
         ])
     };
     let mut nar = SimpleOutboxNar {
@@ -22520,7 +22521,7 @@ fn int_03_t2_t3_b4_reconciling_unknown_reference_preserves_outstanding_requests_
             ("target_adapter", "world".into()),
             ("action_type", "example:act".into()),
             ("correlation_id", corr.into()),
-            ("parameters", Value::Map(BTreeMap::new())),
+            ("parameters", Value::Map(BTreeMap::new().into())),
         ])
     };
     let mut nar = FaultyResultNar {
@@ -22724,7 +22725,7 @@ fn nx_r01_t3_failed_refused_and_reconciled_narrative_results_preserve_correlatio
             self.aborted.push(tx_id.into());
             Ok(())
         }
-        fn observe_events(&mut self, _: &[Event]) -> Result<()> {
+        fn observe_events(&mut self, _: &[nexus::Shared<Event>]) -> Result<()> {
             Ok(())
         }
         fn apply_outcome(&mut self, _: &Receipt) -> Result<()> {
@@ -22801,7 +22802,7 @@ fn nx_r01_t3_failed_refused_and_reconciled_narrative_results_preserve_correlatio
                 ("deadline_tick", 5.into()),
                 ("correlation_id", "corr:lossy".into()),
                 ("causation_refs", Value::List(vec!["ext:world:world:9".into()])),
-                ("parameters", Value::Map(BTreeMap::new())),
+                ("parameters", Value::Map(BTreeMap::new().into())),
             ])],
             results: Vec::new(),
         };
@@ -22824,18 +22825,18 @@ fn nx_r01_t3_failed_refused_and_reconciled_narrative_results_preserve_correlatio
 
     let mk = |id: &str, action: &str, actor: Option<&str>, corr: &str, cause: &str| {
         let mut m = BTreeMap::from([
-            ("request_id".to_string(), Value::from(id)),
+            ("request_id".into(), Value::from(id)),
             ("target_adapter".into(), "world".into()),
             ("action_type".into(), action.into()),
             ("graph_id".into(), "graph:story".into()),
             ("correlation_id".into(), corr.into()),
             ("causation_refs".into(), Value::List(vec![cause.into()])),
-            ("parameters".into(), Value::Map(BTreeMap::new())),
+            ("parameters".into(), Value::Map(BTreeMap::new().into())),
         ]);
         if let Some(a) = actor {
             m.insert("actor_id".into(), a.into());
         }
-        Value::Map(m)
+        Value::Map(m.into())
     };
     let mut nar = ResultCaptureNar {
         open: vec![
@@ -23119,7 +23120,7 @@ fn om_r02_t4_narrative_outbox_lifecycle_dispatch_cancel_late_result_retry_and_re
                         ("action_type", "example:work".into()),
                         ("correlation_id", corr.as_str().into()),
                         ("status", st.as_str().into()),
-                        ("parameters", Value::Map(BTreeMap::new())),
+                        ("parameters", Value::Map(BTreeMap::new().into())),
                     ])
                 })
                 .collect()
@@ -23516,7 +23517,7 @@ fn om_r02_t4_narrative_outbox_lifecycle_dispatch_cancel_late_result_retry_and_re
             ("request_id", "req:opt".into()),
             ("target_adapter", "world".into()),
             ("action_type", "example:work".into()),
-            ("parameters", Value::Map(BTreeMap::new())),
+            ("parameters", Value::Map(BTreeMap::new().into())),
         ])],
         completed: 0,
     };

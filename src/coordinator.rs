@@ -5,6 +5,7 @@ use crate::error::{ErrorCode, NexusError, Result};
 use crate::id::{Cursor, Frontier, Revision, Tick};
 use crate::json;
 use crate::message::{req, req_int, req_str, str_list};
+use crate::text::Text;
 use crate::value::Value;
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -282,14 +283,14 @@ impl Coordinator {
         let mut m = BTreeMap::from([
             ("tick".into(), self.tick.into()),
             ("barrier".into(), (self.barrier as u8 as i64).into()),
-            ("tx_decisions".into(), Value::Map(self.tx_decisions.iter().map(|(tx, d)| (tx.clone(), d.as_str().into())).collect())),
+            ("tx_decisions".into(), Value::Map(self.tx_decisions.iter().map(|(tx, d)| (tx.into(), d.as_str().into())).collect())),
             ("in_flight".into(), Value::List(self.in_flight.iter().map(|op| op.as_str().into()).collect())),
             ("suspended_scopes".into(), Value::List(self.suspended_scopes.iter().map(|s| s.as_str().into()).collect())),
         ]);
         if let Some(owner) = &self.clock_owner {
             m.insert("clock_owner".into(), owner.as_str().into());
         }
-        Value::Map(m)
+        Value::Map(m.into())
     }
 
     /// Restores what [`to_value`](Self::to_value) wrote into this coordinator, whose session id and limits stay.
@@ -303,13 +304,13 @@ impl Coordinator {
         let mut tx_decisions = BTreeMap::new();
         for (tx, d) in req(state, "tx_decisions")?.as_map().ok_or_else(|| invalid("tx_decisions must be an object"))? {
             let decision = d.as_str().and_then(TxDecision::parse).ok_or_else(|| invalid(format!("unknown transaction decision {d:?} for {tx}")))?;
-            tx_decisions.insert(tx.clone(), decision);
+            tx_decisions.insert(tx.to_string(), decision);
         }
         let in_flight: BTreeSet<String> = str_list(state, "in_flight")?.into_iter().collect();
         let suspended_scopes: BTreeSet<String> = str_list(state, "suspended_scopes")?.into_iter().collect();
         let clock_owner = match state.get("clock_owner") {
             None | Some(Value::Null) => None,
-            Some(Value::Str(s)) => Some(s.clone()),
+            Some(Value::Str(s)) => Some(s.to_string()),
             Some(_) => return Err(invalid("clock_owner must be a string")),
         };
         self.tick = tick;
@@ -388,12 +389,12 @@ impl CoordinatedCheckpoint {
     }
 
     pub fn encode(&self) -> String {
-        let comps: BTreeMap<String, Value> = self.components.iter().map(|(k, v)| (k.clone(), v.to_value())).collect();
+        let comps: BTreeMap<Text, Value> = self.components.iter().map(|(k, v)| (k.into(), v.to_value())).collect();
         let body = Value::map([
             ("manifest_version", 1.into()),
             ("session_id", self.session_id.as_str().into()),
             ("tick", self.tick.into()),
-            ("components", Value::Map(comps)),
+            ("components", Value::Map(comps.into())),
         ]);
         let checksum = json::hash(&body);
         json::encode(&Value::map([("body", body), ("checksum", checksum.as_str().into())]))
@@ -415,7 +416,7 @@ impl CoordinatedCheckpoint {
         let mut components = BTreeMap::new();
         for (id, cv) in comps_map {
             let cc = ComponentCheckpoint::from_value(cv)?;
-            if let Some(exp_hash) = expected_content_hashes.get(id) {
+            if let Some(exp_hash) = expected_content_hashes.get(id.as_str()) {
                 if &cc.content_hash != exp_hash {
                     return Err(NexusError::new(
                         ErrorCode::IncompatibleVersion,
@@ -423,7 +424,7 @@ impl CoordinatedCheckpoint {
                     ));
                 }
             }
-            components.insert(id.clone(), cc);
+            components.insert(id.to_string(), cc);
         }
         Ok(CoordinatedCheckpoint { session_id, tick, components })
     }

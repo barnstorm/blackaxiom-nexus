@@ -275,7 +275,7 @@ fn ed_r01_t1_topology_queries_and_response_shapes_round_trip_and_validate_strict
 struct PlaceRecord {
     info: TopologyLocation,
     visibility: Option<String>,
-    conditions: BTreeMap<String, Value>,
+    conditions: BTreeMap<nexus::Text, Value>,
     /// `(activity, who) -> permitted`; absent means unknown (`None`, never `true`).
     permissions: BTreeMap<(String, String), bool>,
 }
@@ -1203,7 +1203,7 @@ impl DecisionCollector for TopologyAwareAgency {
     }
     fn commit_decisions(&mut self, _tx_id: &str) -> Result<()> { Ok(()) }
     fn abort_decisions(&mut self, _tx_id: &str) -> Result<()> { Ok(()) }
-    fn observe_events(&mut self, _events: &[Event]) -> Result<()> { Ok(()) }
+    fn observe_events(&mut self, _events: &[nexus::Shared<Event>]) -> Result<()> { Ok(()) }
     fn apply_outcome(&mut self, _receipt: &Receipt) -> Result<()> { Ok(()) }
 }
 

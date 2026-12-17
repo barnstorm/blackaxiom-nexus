@@ -38,8 +38,8 @@ fn a_manifest_names_its_definitions_their_hashes_and_its_engine_sections() {
     let mut reg = ContentRegistry::new();
     reg.add(restored).unwrap();
     let loaded = BTreeMap::from([
-        ("defs/entities.json".to_string(), entities_def),
-        ("defs/actions.json".to_string(), actions_def),
+        ("defs/entities.json".into(), entities_def),
+        ("defs/actions.json".into(), actions_def),
     ]);
     reg.validate_definitions("example:pack", &loaded).unwrap();
 }
@@ -58,12 +58,12 @@ fn a_definition_that_does_not_match_its_hash_is_refused() {
     reg.add(manifest).unwrap();
 
     // Tampered definition is refused with InvalidSchema.
-    let bad = BTreeMap::from([("defs/actions.json".to_string(), tampered_def)]);
+    let bad = BTreeMap::from([("defs/actions.json".into(), tampered_def)]);
     let err = reg.validate_definitions("example:pack", &bad).unwrap_err();
     assert_eq!(err.code, ErrorCode::InvalidSchema);
 
     // Missing definition is refused with UnknownReference.
-    let empty: BTreeMap<String, Value> = BTreeMap::new();
+    let empty: BTreeMap<nexus::Text, Value> = BTreeMap::new();
     let err_missing = reg.validate_definitions("example:pack", &empty).unwrap_err();
     assert_eq!(err_missing.code, ErrorCode::UnknownReference);
 }

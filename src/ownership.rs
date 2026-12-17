@@ -18,6 +18,7 @@ use crate::message::{req, req_int, req_str};
 use crate::value::Value;
 use crate::vocabulary::{Symbol, SymbolKind, Vocabulary};
 use std::collections::BTreeSet;
+use std::ops::Bound;
 
 pub const OWNERSHIP_FORMAT: &str = "blackaxiom.ownership";
 pub const OWNERSHIP_FORMAT_VERSION: i64 = 1;
@@ -137,16 +138,59 @@ pub struct Grant {
     pub owner: String,
 }
 
+/// Where a grant stands among the others, as it is held or as a lookup names it, so that a lookup copies no name.
+trait GrantPlace {
+    fn place(&self) -> (&str, Authority, Option<&str>, &str);
+}
+
+impl GrantPlace for Grant {
+    fn place(&self) -> (&str, Authority, Option<&str>, &str) {
+        (&self.family, self.authority, self.partition.as_deref(), &self.owner)
+    }
+}
+
+impl GrantPlace for (&str, Authority, Option<&str>, &str) {
+    fn place(&self) -> (&str, Authority, Option<&str>, &str) {
+        *self
+    }
+}
+
+impl<'a> std::borrow::Borrow<dyn GrantPlace + 'a> for Grant {
+    fn borrow(&self) -> &(dyn GrantPlace + 'a) {
+        self
+    }
+}
+
+impl PartialEq for dyn GrantPlace + '_ {
+    fn eq(&self, other: &Self) -> bool {
+        self.place() == other.place()
+    }
+}
+
+impl Eq for dyn GrantPlace + '_ {}
+
+impl PartialOrd for dyn GrantPlace + '_ {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl Ord for dyn GrantPlace + '_ {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        self.place().cmp(&other.place())
+    }
+}
+
 impl Grant {
     pub fn to_value(&self) -> Value {
         let mut m = std::collections::BTreeMap::new();
-        m.insert("family".to_string(), self.family.as_str().into());
-        m.insert("authority".to_string(), self.authority.as_str().into());
+        m.insert("family".into(), self.family.as_str().into());
+        m.insert("authority".into(), self.authority.as_str().into());
         if let Some(p) = &self.partition {
-            m.insert("partition".to_string(), p.as_str().into());
+            m.insert("partition".into(), p.as_str().into());
         }
-        m.insert("owner".to_string(), self.owner.as_str().into());
-        Value::Map(m)
+        m.insert("owner".into(), self.owner.as_str().into());
+        Value::Map(m.into())
     }
 }
 
@@ -250,8 +294,8 @@ impl OwnershipMap {
         }
         // The grants stand in the order family, authority, partition, owner: the first from here on is the one, or none is.
         let held = |want: Option<&str>| {
-            let from = Grant { family: family.into(), authority, partition: want.map(str::to_string), owner: String::new() };
-            self.grants.range(from..).next().filter(|g| g.family == family && g.authority == authority && g.partition.as_deref() == want)
+            let from = (family, authority, want, "");
+            self.grants.range::<dyn GrantPlace, _>((Bound::Included(&from as &dyn GrantPlace), Bound::Unbounded)).next().filter(|g| g.family == family && g.authority == authority && g.partition.as_deref() == want)
         };
         held(partition).or_else(|| held(None)).map(|g| g.owner.as_str())
     }

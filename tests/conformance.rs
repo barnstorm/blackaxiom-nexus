@@ -281,11 +281,11 @@ fn the_shape_of_pending_requests_is_pinned_in_the_contract_and_the_conformance_k
         let mut m = full.as_map().unwrap().clone();
         for (k, v) in changes {
             match v {
-                Some(v) => m.insert(k.to_string(), v.clone()),
+                Some(v) => m.insert(k.into(), v.clone()),
                 None => m.remove(*k),
             };
         }
-        Value::Map(m)
+        Value::Map(m.into())
     };
     // No actor: the optional fields absent or null, parameters absent.
     let plain = with(&[
@@ -1317,7 +1317,7 @@ impl DecisionCollector for OneAgency {
     fn abort_decisions(&mut self, _tx_id: &str) -> nexus::Result<()> {
         Ok(())
     }
-    fn observe_events(&mut self, _events: &[nexus::Event]) -> nexus::Result<()> {
+    fn observe_events(&mut self, _events: &[nexus::Shared<nexus::Event>]) -> nexus::Result<()> {
         Ok(())
     }
     fn apply_outcome(&mut self, receipt: &nexus::Receipt) -> nexus::Result<()> {

@@ -6,6 +6,7 @@
 use crate::error::{ErrorCode, NexusError, Result};
 use crate::id::Tick;
 use crate::message::{req, req_int, req_str};
+use crate::text::Text;
 use crate::value::Value;
 use std::collections::BTreeMap;
 
@@ -45,7 +46,7 @@ impl Fact {
         m.insert("effective_tick".into(), self.effective_tick.into());
         m.insert("revision".into(), self.revision.as_str().into());
         m.insert("authority".into(), self.authority.as_str().into());
-        Value::Map(m)
+        Value::Map(m.into())
     }
 
     pub fn from_value(v: &Value) -> Result<Self> {
@@ -111,7 +112,7 @@ impl SharedQuery {
                 if let Some(p) = predicate {
                     m.insert("predicate".into(), p.as_str().into());
                 }
-                Value::Map(m)
+                Value::Map(m.into())
             }
             SharedQuery::EntitiesOfType { entity_type } => Value::map([("kind", "entities_of_type".into()), ("entity_type", entity_type.as_str().into())]),
             SharedQuery::EntityAvailable { entity_id } => Value::map([("kind", "entity_available".into()), ("entity_id", entity_id.as_str().into())]),
@@ -129,7 +130,7 @@ impl SharedQuery {
                 if let Some(s) = subject {
                     m.insert("subject".into(), s.as_str().into());
                 }
-                Value::Map(m)
+                Value::Map(m.into())
             }
             SharedQuery::Beliefs { holder, subject } => {
                 let mut m = BTreeMap::new();
@@ -138,7 +139,7 @@ impl SharedQuery {
                 if let Some(s) = subject {
                     m.insert("subject".into(), s.as_str().into());
                 }
-                Value::Map(m)
+                Value::Map(m.into())
             }
             SharedQuery::Goals { holder, name } => {
                 let mut m = BTreeMap::new();
@@ -147,7 +148,7 @@ impl SharedQuery {
                 if let Some(n) = name {
                     m.insert("name".into(), n.as_str().into());
                 }
-                Value::Map(m)
+                Value::Map(m.into())
             }
         }
     }
@@ -264,7 +265,7 @@ fn req_non_empty(v: &Value, key: &str) -> Result<String> {
 fn opt_non_empty(v: &Value, key: &str) -> Result<Option<String>> {
     match v.get(key) {
         None | Some(Value::Null) => Ok(None),
-        Some(Value::Str(s)) if !s.is_empty() => Ok(Some(s.clone())),
+        Some(Value::Str(s)) if !s.is_empty() => Ok(Some(s.to_string())),
         Some(Value::Str(_)) => Err(NexusError::new(ErrorCode::InvalidSchema, format!("field {key:?} must not be empty"))),
         Some(_) => Err(NexusError::new(ErrorCode::InvalidSchema, format!("field {key:?} must be a string"))),
     }
@@ -339,10 +340,10 @@ fn req_non_empty_str_list(v: &Value, key: &str) -> Result<Vec<String>> {
         .collect()
 }
 
-fn opt_map(v: &Value, key: &str) -> Result<BTreeMap<String, Value>> {
+fn opt_map(v: &Value, key: &str) -> Result<BTreeMap<Text, Value>> {
     match v.get(key) {
         None | Some(Value::Null) => Ok(BTreeMap::new()),
-        Some(Value::Map(m)) => Ok(m.clone()),
+        Some(Value::Map(m)) => Ok(m.clone().into_inner()),
         Some(_) => Err(NexusError::new(ErrorCode::InvalidSchema, format!("field {key:?} must be a map"))),
     }
 }
@@ -539,7 +540,7 @@ impl TopologyQuery {
                 }
             }
         }
-        Value::Map(m)
+        Value::Map(m.into())
     }
 
     /// Parses a topology query when `v` names one of the six canonical topology `kind` values.
@@ -619,7 +620,7 @@ pub struct TopologyLocation {
     pub access: Vec<String>,
     pub hazards: Vec<String>,
     pub tags: Vec<String>,
-    pub policies: BTreeMap<String, Value>,
+    pub policies: BTreeMap<Text, Value>,
 }
 
 impl TopologyLocation {
@@ -666,9 +667,9 @@ impl TopologyLocation {
             m.insert("tags".into(), str_list_val(&self.tags));
         }
         if !self.policies.is_empty() {
-            m.insert("policies".into(), Value::Map(self.policies.clone()));
+            m.insert("policies".into(), Value::Map(self.policies.clone().into()));
         }
-        Value::Map(m)
+        Value::Map(m.into())
     }
 
     pub fn from_value(v: &Value) -> Result<Self> {
@@ -724,7 +725,7 @@ impl TopologyLink {
         if let Some(r) = &self.restriction {
             m.insert("restriction".into(), r.as_str().into());
         }
-        Value::Map(m)
+        Value::Map(m.into())
     }
 
     pub fn from_value(v: &Value) -> Result<Self> {
@@ -773,7 +774,7 @@ impl TopologyRoute {
         if let Some(r) = self.risk {
             m.insert("risk".into(), r.into());
         }
-        Value::Map(m)
+        Value::Map(m.into())
     }
 
     pub fn from_value(v: &Value) -> Result<Self> {
@@ -816,7 +817,7 @@ impl TopologyProximity {
         if let Some(r) = self.risk {
             m.insert("risk".into(), r.into());
         }
-        Value::Map(m)
+        Value::Map(m.into())
     }
 
     pub fn from_value(v: &Value) -> Result<Self> {
@@ -844,8 +845,8 @@ impl TopologyProximity {
 pub struct TopologyConditions {
     pub location: String,
     pub hazards: Vec<String>,
-    pub policies: BTreeMap<String, Value>,
-    pub conditions: BTreeMap<String, Value>,
+    pub policies: BTreeMap<Text, Value>,
+    pub conditions: BTreeMap<Text, Value>,
     pub permitted: Option<bool>,
 }
 
@@ -856,15 +857,15 @@ impl TopologyConditions {
             m.insert("hazards".into(), str_list_val(&self.hazards));
         }
         if !self.policies.is_empty() {
-            m.insert("policies".into(), Value::Map(self.policies.clone()));
+            m.insert("policies".into(), Value::Map(self.policies.clone().into()));
         }
         if !self.conditions.is_empty() {
-            m.insert("conditions".into(), Value::Map(self.conditions.clone()));
+            m.insert("conditions".into(), Value::Map(self.conditions.clone().into()));
         }
         if let Some(p) = self.permitted {
             m.insert("permitted".into(), p.into());
         }
-        Value::Map(m)
+        Value::Map(m.into())
     }
 
     pub fn from_value(v: &Value) -> Result<Self> {
@@ -920,7 +921,7 @@ impl TopologyOpportunity {
         if !self.tags.is_empty() {
             m.insert("tags".into(), str_list_val(&self.tags));
         }
-        Value::Map(m)
+        Value::Map(m.into())
     }
 
     pub fn from_value(v: &Value) -> Result<Self> {

@@ -7,7 +7,7 @@ use nexus::vocabulary::{builtin_vocabulary, FieldType, Reference, Symbol, Symbol
 use nexus::{json, ErrorCode, Value};
 
 fn def(pairs: &[(&str, Value)]) -> Value {
-    Value::Map(pairs.iter().map(|(k, v)| (k.to_string(), v.clone())).collect())
+    Value::Map(pairs.iter().map(|(k, v)| (k.into(), v.clone())).collect())
 }
 
 fn sym(kind: SymbolKind, id: &str, definition: Value) -> Symbol {
@@ -140,7 +140,7 @@ fn malformed_symbols_and_files_are_refused() {
     v.define(sym(SymbolKind::Unit, "example:crate", def(&[]))).unwrap();
     let good = v.to_file("example:pack", "1");
 
-    let with = |f: &dyn Fn(&mut std::collections::BTreeMap<String, Value>)| {
+    let with = |f: &dyn Fn(&mut std::collections::BTreeMap<nexus::Text, Value>)| {
         let Value::Map(mut m) = good.clone() else { unreachable!() };
         f(&mut m);
         Value::Map(m)
