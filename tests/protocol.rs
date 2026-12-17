@@ -997,3 +997,33 @@ fn nx_r01_t3_intent_carries_correlation_and_causation_refs() {
         ErrorCode::InvalidSchema
     );
 }
+
+/// The hash is written straight from the intent. It is that of the canonical encoding of what the operation does.
+#[test]
+fn a_payload_hash_is_the_hash_of_the_intent_less_its_id_tick_revisions_and_trace() {
+    let mut intents = Vec::new();
+    for actor in [None, Some("actor:\"a\"\\\n\u{1}é".to_string())] {
+        for execution_epoch in [None, Some(0), Some(7), Some(u64::MAX)] {
+            for parameters in [
+                Value::map([]),
+                Value::Null,
+                Value::map([("a", 1.into()), ("correlation_id", "c".into()), ("z", Value::List(vec![Value::Unknown, (-5i64).into()])), ("causation_refs", Value::List(vec!["e".into()]))]),
+                Value::map([("correlation_id", "c".into()), ("say \"so\"", Value::map([("correlation_id", "kept".into())]))]),
+            ] {
+                let mut i = Intent { operation_id: "op".into(), issuer_id: "issuer\t".into(), actor_ref: actor.clone(), action_type: "go".into(), schema_version: 3, effective_tick: None, expected_revisions: BTreeMap::new(), execution_epoch, parameters };
+                intents.push(i.clone());
+                i.effective_tick = Some(4);
+                i.expected_revisions.insert("world".into(), "r1".into());
+                intents.push(i);
+            }
+        }
+    }
+    for i in intents {
+        let mut v = i.to_value().as_map().unwrap().clone();
+        for traced in ["operation_id", "effective_tick", "expected_revisions"] {
+            v.remove(traced);
+        }
+        v.insert("parameters".into(), i.domain_parameters());
+        assert_eq!(i.payload_hash(), json::hash(&Value::Map(v)), "{i:?}");
+    }
+}

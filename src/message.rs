@@ -313,14 +313,28 @@ impl Intent {
     /// a new tick, new expected revisions or another trace and still be the same operation; a different payload under
     /// the same id is refused).
     pub fn payload_hash(&self) -> String {
-        let mut v = self.to_value();
-        if let Value::Map(m) = &mut v {
-            m.remove("operation_id");
-            m.remove("effective_tick");
-            m.remove("expected_revisions");
-            m.insert("parameters".into(), self.domain_parameters());
+        // The canonical encoding of `to_value` less those fields, written without building it.
+        let mut out = String::with_capacity(256);
+        let mut text = |before: &str, value: &str| {
+            out.push_str(before);
+            json::write_str(value, &mut out);
+        };
+        text("{\"action_type\":", &self.action_type);
+        if let Some(actor) = &self.actor_ref {
+            text(",\"actor_ref\":", actor);
         }
-        json::hash(&v)
+        if let Some(epoch) = self.execution_epoch {
+            out.push_str(&format!(",\"execution_epoch\":{}", epoch as i64));
+        }
+        out.push_str(",\"issuer_id\":");
+        json::write_str(&self.issuer_id, &mut out);
+        out.push_str(",\"parameters\":");
+        match &self.parameters {
+            Value::Map(m) => json::write_fields(m.iter().map(|(k, v)| (k.as_str(), v)).filter(|(k, _)| !matches!(*k, INTENT_CORRELATION_KEY | INTENT_CAUSATION_KEY)), &mut out),
+            other => out.push_str(&json::encode(other)),
+        }
+        out.push_str(&format!(",\"schema_version\":{}}}", self.schema_version as i64));
+        json::sha256_hex(out.as_bytes())
     }
 }
 

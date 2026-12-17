@@ -3,6 +3,7 @@
 
 use crate::error::{ErrorCode, NexusError, Result};
 use crate::value::Value;
+use std::fmt::Write as _;
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 
@@ -20,7 +21,7 @@ fn write(v: &Value, out: &mut String) {
         Value::Null => out.push_str("null"),
         Value::Unknown => out.push_str("{\"$unknown\":true}"),
         Value::Bool(b) => out.push_str(if *b { "true" } else { "false" }),
-        Value::Int(i) => out.push_str(&i.to_string()),
+        Value::Int(i) => write!(out, "{i}").expect("a string takes any text"),
         Value::Str(s) => write_str(s, out),
         Value::List(l) => {
             out.push('[');
@@ -32,24 +33,33 @@ fn write(v: &Value, out: &mut String) {
             }
             out.push(']');
         }
-        Value::Map(m) => {
-            out.push('{');
-            // BTreeMap<String,_> orders by UTF-8 bytes, which is the canonical order.
-            for (i, (k, x)) in m.iter().enumerate() {
-                if i > 0 {
-                    out.push(',');
-                }
-                write_str(k, out);
-                out.push(':');
-                write(x, out);
-            }
-            out.push('}');
-        }
+        // BTreeMap<String,_> orders by UTF-8 bytes, which is the canonical order.
+        Value::Map(m) => write_fields(m.iter().map(|(k, x)| (k.as_str(), x)), out),
     }
 }
 
-fn write_str(s: &str, out: &mut String) {
+/// The canonical encoding of the object that has `fields`, which come in canonical order.
+pub(crate) fn write_fields<'a>(fields: impl Iterator<Item = (&'a str, &'a Value)>, out: &mut String) {
+    out.push('{');
+    for (i, (k, x)) in fields.enumerate() {
+        if i > 0 {
+            out.push(',');
+        }
+        write_str(k, out);
+        out.push(':');
+        write(x, out);
+    }
+    out.push('}');
+}
+
+pub(crate) fn write_str(s: &str, out: &mut String) {
     out.push('"');
+    // Nearly every text has nothing to escape.
+    if !s.bytes().any(|b| b < 0x20 || b == b'"' || b == b'\\') {
+        out.push_str(s);
+        out.push('"');
+        return;
+    }
     for c in s.chars() {
         match c {
             '"' => out.push_str("\\\""),
