@@ -15,6 +15,7 @@ pub mod ownership;
 pub mod provider;
 pub mod query;
 pub mod record;
+pub mod shared;
 pub mod value;
 pub mod vocabulary;
 
@@ -46,5 +47,6 @@ pub use query::{
     topology, Balance, BalanceQuery, Fact, SharedQuery, TopologyConditions, TopologyLink,
     TopologyLocation, TopologyOpportunity, TopologyProximity, TopologyQuery, TopologyRoute,
 };
+pub use shared::{Shared, SharedMap};
 pub use value::{Value, FIXED_SCALE};
 pub use vocabulary::{builtin_vocabulary, FieldType, Reference, Symbol, SymbolKind, Vocabulary};
