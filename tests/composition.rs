@@ -3340,6 +3340,68 @@ fn a_suspended_scope_takes_no_part_in_a_tick_and_the_others_complete_it() {
     );
 }
 
+/// A narrative that could not read the world on the epochs named, and says so in its result (OMEN 22.2).
+struct UnreadNarrative {
+    unread: BTreeSet<usize>,
+    epochs: usize,
+}
+
+impl NarrativeRunner for UnreadNarrative {
+    fn run_epoch(&mut self, _: &dyn Provider, _: &Observer, _: usize) -> Result<Value> {
+        self.epochs += 1;
+        Ok(Value::map([(
+            "code",
+            if self.unread.contains(&self.epochs) {
+                ErrorCode::ProviderUnavailable.as_str().into()
+            } else {
+                Value::Null
+            },
+        )]))
+    }
+    fn pending_requests(&self) -> Vec<Value> {
+        Vec::new()
+    }
+    fn submit_narrative_input(&mut self, op: &str, _: &str, _: Value) -> Result<Receipt> {
+        Ok(Receipt::new(op, Status::Completed))
+    }
+}
+
+#[test]
+fn a_narrative_that_could_not_read_the_world_completes_the_tick_and_is_still_owed_its_evaluation() {
+    // NEXUS 20: "Suspend dependent scopes when providers fail. Continue independent scopes. Report ...
+    // `PROVIDER_UNAVAILABLE`"; NX-02.T2. The narrative answers that the world could not be read: it has not failed, so the
+    // tick completes and the report carries its code; it has evaluated nothing, so the wake stays owed and is spent at the
+    // epoch that reads; and a narrative the host has suspended is not resumed by it.
+    use nexus::{PartSchedule, ScheduledPart};
+    let obs = Observer::unrestricted("coord");
+    let mut world = ExternalWorld::new("ext:world");
+    let mut comp = Composition::new("sess:un", &full_slots(), &[&world]).unwrap();
+    comp.set_schedule(ScheduledPart::Narrative, PartSchedule::every(10).unwrap());
+    let mut narrative = UnreadNarrative { unread: BTreeSet::from([1, 3]), epochs: 0 };
+    let mut agency = MockAgency::new();
+    let owed = |comp: &Composition| nexus::json::encode(&comp.checkpoint()).contains("host:look");
+
+    comp.wake(ScheduledPart::Narrative, "host:look");
+    let r = comp.step_tick(&mut world, Some(&mut agency), Some(&mut narrative), &obs, 1, 100).unwrap();
+    assert_eq!(r.world_frontier.map(|f| f.tick), Some(1), "the world's tick commits");
+    let code = r.narrative_epoch.as_ref().and_then(|e| e.get("code")).and_then(Value::as_str);
+    assert_eq!(code, Some("PROVIDER_UNAVAILABLE"), "and the report says the narrative read nothing");
+    assert!(owed(&comp), "the evaluation it was woken for is still owed");
+
+    comp.step_tick(&mut world, Some(&mut agency), Some(&mut narrative), &obs, 2, 100).unwrap();
+    assert_eq!(narrative.epochs, 2, "so it is asked again at the next tick, though its interval is ten");
+    comp.step_tick(&mut world, Some(&mut agency), Some(&mut narrative), &obs, 3, 100).unwrap();
+    assert_eq!(narrative.epochs, 2, "and the wake was spent by the epoch that read");
+
+    comp.coordinator.suspend_scope("narrative:1");
+    comp.wake(ScheduledPart::Narrative, "host:look");
+    comp.step_tick(&mut world, Some(&mut agency), Some(&mut narrative), &obs, 4, 100).unwrap();
+    assert_eq!(narrative.epochs, 3);
+    assert!(comp.coordinator.is_scope_suspended("narrative:1"), "an epoch that read nothing resumes nothing");
+    comp.step_tick(&mut world, Some(&mut agency), Some(&mut narrative), &obs, 5, 100).unwrap();
+    assert!(!comp.coordinator.is_scope_suspended("narrative:1"), "the one that reads does");
+}
+
 #[test]
 fn a_suspended_narrative_whose_epoch_still_fails_does_not_fail_the_tick() {
     // I-23: the failure of a suspended scope is contained. An epoch of a narrative that is not suspended fails the
@@ -5637,6 +5699,70 @@ fn i12_a_request_outstanding_at_the_world_is_not_routed_again_while_the_narrativ
         Some("completed")
     );
     assert!(narrative.open.is_empty() && outstanding(&comp).is_empty());
+}
+
+#[test]
+fn a_tick_repeated_after_it_failed_while_routing_tells_the_narrative_what_the_tick_would_have() {
+    // GEN-04; NEXUS 11; I-13. The world takes the narrative's first request at B6 and fails the registration the second
+    // needs. The tick is repeated. The world has not advanced, so the first request is as it was: the narrative is told
+    // nothing new about it, and a run that failed and recovered hears what a run that never failed hears.
+    struct Told {
+        open: Vec<Value>,
+        heard: Vec<(String, String)>,
+        fail_next_dispatch_of: Option<String>,
+    }
+    impl NarrativeRunner for Told {
+        fn run_epoch(&mut self, _: &dyn Provider, _: &Observer, _: usize) -> Result<Value> {
+            Ok(Value::Null)
+        }
+        fn pending_requests(&self) -> Vec<Value> {
+            self.open.clone()
+        }
+        fn submit_narrative_input(&mut self, op: &str, ty: &str, payload: Value) -> Result<Receipt> {
+            let id = payload.get("request_id").and_then(Value::as_str).unwrap_or_default().to_string();
+            if self.fail_next_dispatch_of.as_deref() == Some(id.as_str()) {
+                self.fail_next_dispatch_of = None;
+                return Err(NexusError::new(ErrorCode::ProviderUnavailable, "interrupted"));
+            }
+            if ty == nexus::contract::INPUT_RECORD_TASK_RESULT {
+                self.open.retain(|r| r.get("request_id").and_then(Value::as_str) != Some(id.as_str()));
+            }
+            self.heard.push((id, ty.to_string()));
+            Ok(Receipt::new(op, Status::Completed))
+        }
+    }
+    let run = |fails: bool| {
+        let mut world = ExternalWorld::new("ext:world");
+        world.queue_then_complete = true;
+        world.completes_after = 1;
+        let mut comp = Composition::new("sess:rep", &full_slots(), &[&world]).unwrap();
+        let ask = |id: &str| {
+            Value::map([
+                ("request_id", id.into()),
+                ("target_adapter", "world".into()),
+                ("action_type", "example:slow".into()),
+                ("parameters", Value::Map(BTreeMap::new())),
+            ])
+        };
+        let mut narrative = Told {
+            open: vec![ask("req:a"), ask("req:b")],
+            heard: Vec::new(),
+            fail_next_dispatch_of: fails.then(|| "req:b".to_string()),
+        };
+        let obs = Observer::unrestricted("coord");
+        let mut failed = 0;
+        for t in 1..=4 {
+            while comp.step_tick(&mut world, None, Some(&mut narrative), &obs, t, 100).is_err() {
+                failed += 1;
+                assert!(failed < 3, "the repeated tick completes");
+            }
+        }
+        (failed, narrative.heard.into_iter().filter(|(id, _)| id == "req:a").collect::<Vec<_>>())
+    };
+    let (steady, recovered) = (run(false), run(true));
+    assert_eq!((steady.0, recovered.0), (0, 1), "one tick failed, in one of the runs");
+    assert!(steady.1.len() >= 2, "{:?}", steady.1);
+    assert_eq!(recovered.1, steady.1, "the narrative hears the same of the first request");
 }
 
 #[test]

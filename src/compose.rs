@@ -3593,6 +3593,13 @@ impl Composition {
             || epoch.get("code").and_then(Value::as_str) == Some(ErrorCode::HistoryGap.as_str())
     }
 
+    /// Whether a narrative epoch's result says the world could not be read (`code` `PROVIDER_UNAVAILABLE`, OMEN 22.2).
+    /// The narrative has not failed and has evaluated nothing: the parts that do not depend on the read complete their
+    /// tick (NEXUS §20), the wake that asked for the evaluation stays owed, and a suspended narrative is not resumed.
+    fn world_unread(epoch: &Value) -> bool {
+        epoch.get("code").and_then(Value::as_str) == Some(ErrorCode::ProviderUnavailable.as_str())
+    }
+
     /// The refusal of a write to a world whose clock is observed.
     fn observed_world() -> NexusError {
         NexusError::new(
@@ -5978,6 +5985,17 @@ impl Composition {
             let mut outstanding = std::mem::take(&mut self.outstanding_requests).into_iter();
             let mut outcome: Result<()> = Ok(());
             while let Some(mut o) = outstanding.next() {
+                // A request this very tick put to the world, in a step that then failed and is now repeated, is asked
+                // about from the next tick on, as in the step that did not fail: the world has not advanced since, and
+                // the narrative is told the same either way (GEN-04).
+                if o.tick == target_tick
+                    && o.status == NarrativeRequestStatus::Dispatched
+                    && o.dispatch_reported
+                    && !o.reconciling
+                {
+                    still_open.push(o);
+                    continue;
+                }
                 // If cancellation was requested and not yet sent to the world, dispatch Provider::cancel now.
                 if o.status == NarrativeRequestStatus::CancelRequested
                     && !o.cancel_dispatched
@@ -6348,9 +6366,9 @@ impl Composition {
         let narrative_epoch = match narrative.as_deref_mut().filter(|_| narrative_due) {
             Some(nar) => match nar.run_epoch(world, observer, budget) {
                 Ok(epoch) => {
-                    // The narrative was evaluated: its wake is spent here, and only here (NX-02.T2). An epoch that fails,
-                    // or a tick that fails before B5, leaves it owed.
-                    if let Some(reasons) = &narrative_wake {
+                    // The narrative was evaluated: its wake is spent here, and only here (NX-02.T2). An epoch that fails or
+                    // could not read the world, or a tick that fails before B5, leaves it owed.
+                    if let Some(reasons) = narrative_wake.as_ref().filter(|_| !Self::world_unread(&epoch)) {
                         // The narrative's wake cites the commit of the tick it was spent in and the world events that tick
                         // delivered, the inputs of the epoch it asked for.
                         let mut causes: Vec<String> = vec![tick_committed_id.clone()];
@@ -6397,7 +6415,7 @@ impl Composition {
                     true,
                     ErrorCode::HistoryGap.as_str(),
                 );
-            } else if self.coordinator.is_scope_suspended(&scope) {
+            } else if self.coordinator.is_scope_suspended(&scope) && !Self::world_unread(epoch) {
                 self.coordinator.resume_scope(&scope);
                 self.journal_scope(target_tick, &tx_id, &scope, false, "epoch without a gap");
             }

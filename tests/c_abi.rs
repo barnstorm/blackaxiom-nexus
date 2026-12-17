@@ -317,6 +317,37 @@ fn sys_r01_header_constants_match_rust_abi() {
     );
 }
 
+/// The directory that holds the library this test was built with.
+///
+/// `cargo test` builds the cdylib with the test but does not copy it up to `target/<profile>`; only `cargo build` does.
+/// So it is looked for where the build leaves it, under the nearest ancestor of this test's executable that holds one:
+/// the directory itself, `deps/` (the classic layout) and `build/<package>/<unit>/out/` (the build-directory layout, where
+/// the library's unit is a sibling of the test's). Of those the most recently built is the one this run built, so an
+/// older copy a past `cargo build` left in the profile directory is not preferred over it.
+fn library_dir(lib_name: &str) -> PathBuf {
+    let exe = std::env::current_exe().expect("current_exe");
+    for dir in exe.ancestors().skip(1) {
+        let mut found: Vec<PathBuf> = [dir.to_path_buf(), dir.join("deps")]
+            .into_iter()
+            .map(|d| d.join(lib_name))
+            .filter(|p| p.is_file())
+            .collect();
+        if let Ok(units) = std::fs::read_dir(dir.join("build").join(env!("CARGO_PKG_NAME"))) {
+            found.extend(
+                units
+                    .flatten()
+                    .map(|u| u.path().join("out").join(lib_name))
+                    .filter(|p| p.is_file()),
+            );
+        }
+        let built = |p: &PathBuf| std::fs::metadata(p).and_then(|m| m.modified()).ok();
+        if let Some(newest) = found.into_iter().max_by_key(built) {
+            return newest.parent().expect("a file has a directory").to_path_buf();
+        }
+    }
+    panic!("no {lib_name} built under any ancestor of {}", exe.display())
+}
+
 /// SYS-R01 (Lanes 1 & 12) / SYS-R04.T6 / NEXUS §16 / I-03: compile and run a real C11 consumer program
 /// (`tests/c_smoke.c`) against `include/nexus.h` and the built `nexus` cdylib, exercising resource ownership,
 /// buffer release, error handling, lifecycle, registered-owner restore (`tw 266`), and service routing/dispatch
@@ -336,18 +367,7 @@ fn sys_r01_compiled_c11_consumer_smoke_test() {
     #[cfg(all(unix, not(target_os = "macos")))]
     let lib_name = "libnexus.so";
 
-    let exe_path = std::env::current_exe().expect("current_exe");
-    let target_profile_dir = exe_path
-        .ancestors()
-        .skip(1)
-        .find(|dir| dir.join(lib_name).exists())
-        .map(PathBuf::from)
-        .unwrap_or_else(|| {
-            panic!(
-                "expected built cdylib {lib_name} in an ancestor of {}",
-                exe_path.display()
-            )
-        });
+    let target_profile_dir = library_dir(lib_name);
 
     let compiler = std::env::var("NEXUS_CC")
         .ok()
