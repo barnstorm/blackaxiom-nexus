@@ -457,6 +457,24 @@ pub struct Event {
 }
 
 impl Event {
+    /// This event saying `payload` instead, its own payload not copied.
+    pub fn with_payload(&self, payload: Value) -> Event {
+        Event {
+            event_id: self.event_id.clone(),
+            source: self.source.clone(),
+            sequence: self.sequence,
+            tick: self.tick,
+            event_type: self.event_type.clone(),
+            actor_id: self.actor_id.clone(),
+            subject_ids: self.subject_ids.clone(),
+            payload,
+            cause_event_ids: self.cause_event_ids.clone(),
+            correlation_id: self.correlation_id.clone(),
+            visibility: self.visibility.clone(),
+            schema_version: self.schema_version,
+        }
+    }
+
     /// The observers a `witnessed` event names (`crate::provider::WITNESSED`), in the order it lists them.
     pub fn witnesses(&self) -> Vec<String> {
         self.payload.get("witnesses").and_then(Value::as_list).map(|l| l.iter().filter_map(|w| w.as_str().map(str::to_string)).collect()).unwrap_or_default()
