@@ -48,7 +48,7 @@ pub use query::{
     topology, Balance, BalanceQuery, Fact, SharedQuery, TopologyConditions, TopologyLink,
     TopologyLocation, TopologyOpportunity, TopologyProximity, TopologyQuery, TopologyRoute,
 };
-pub use shared::{Shared, SharedMap};
+pub use shared::{Lead, Shared, SharedMap};
 pub use text::Text;
 pub use value::{Value, FIXED_SCALE};
 pub use vocabulary::{builtin_vocabulary, FieldType, Reference, Symbol, SymbolKind, Vocabulary};
