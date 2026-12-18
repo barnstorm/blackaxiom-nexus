@@ -1103,16 +1103,42 @@ impl Composition {
 
     /// Registers who holds decision authority for one actor (AUTH-005). Refuses a second active controller, including
     /// across an actor's registered agent id and world entity.
+    ///
+    /// The map is changed in place and only the grants that name this actor are read, so that registering one actor
+    /// does not cost a pass over every other. What the composition holds agrees across names: every change it makes
+    /// passes `check_names_agree` before it is kept. So a registration can only bring a clash that the new grant is
+    /// part of, and such a clash is keyed by `actor_id`. Where there is one, the whole check words the refusal and the
+    /// registration is undone. A clash written straight into the public `ownership` field, past the composition, is
+    /// not looked for here: only a clash about `actor_id` is.
     pub fn register_decision_controller(&mut self, actor_id: &str, controller: &str) -> Result<()> {
-        let mut ownership = self.ownership.clone();
-        ownership.register(
+        let had = self.ownership.holds(
+            family::DECISIONS,
+            Authority::Decision,
+            Some(actor_id),
+            controller,
+        );
+        self.ownership.register(
             family::DECISIONS,
             Authority::Decision,
             controller,
             Some(actor_id),
         )?;
-        Self::check_names_agree(&ownership, &self.identities)?;
-        self.ownership = ownership;
+        if self.names_clash_about(actor_id) {
+            let whole = Self::check_names_agree(&self.ownership, &self.identities);
+            debug_assert!(whole.is_err(), "a clash about {actor_id} that the whole check does not find");
+            if let Err(refusal) = whole {
+                if !had {
+                    self.ownership.remove_exact(
+                        family::DECISIONS,
+                        Authority::Decision,
+                        Some(actor_id),
+                        controller,
+                    );
+                }
+                return Err(refusal);
+            }
+        }
+        debug_assert!(Self::check_names_agree(&self.ownership, &self.identities).is_ok());
         Ok(())
     }
 
@@ -1898,6 +1924,52 @@ impl Composition {
         self.identities = identities;
     }
 
+    /// Whether `entities` is exactly `identities` the other way: no actor has two world entities, so the two maps are
+    /// the same size. [`register_identity`](Self::register_identity) keeps it so; only a restored state could not be.
+    fn identities_invert_exactly(&self) -> bool {
+        self.entities.len() == self.identities.len()
+    }
+
+    /// The world entities registered for `actor`: the one in `entities` or none where that map is exact, otherwise
+    /// every one that `identities` gives it, found by reading them all.
+    fn entities_of(&self, actor: &str) -> Vec<&str> {
+        if self.identities_invert_exactly() {
+            self.entities
+                .get(actor)
+                .map(String::as_str)
+                .into_iter()
+                .collect()
+        } else {
+            self.identities
+                .iter()
+                .filter(|(_, a)| a.as_str() == actor)
+                .map(|(e, _)| e.as_str())
+                .collect()
+        }
+    }
+
+    /// Whether two holders meet over a grant keyed by `name`: what [`check_names_agree`](Self::check_names_agree)
+    /// refuses, asked only of the grants that name `name` (AUTH-005, I-05). `name` is taken both ways. As a world
+    /// entity: an exclusive grant keyed by it, and another holder of the same family and authority keyed by its
+    /// actor. As an actor: an exclusive grant keyed by one of its world entities, and another holder keyed by `name`.
+    /// It reads the grants that name one partition and the grants at one place, never the whole map.
+    fn names_clash_about(&self, name: &str) -> bool {
+        let meet = |entity: &str, actor: &str| {
+            self.ownership
+                .partitioned(entity)
+                .filter(|g| g.authority.exclusive())
+                .any(|g| {
+                    self.ownership
+                        .grants_at(&g.family, g.authority, Some(actor))
+                        .any(|o| o.owner != g.owner)
+                })
+        };
+        self.identities
+            .get(name)
+            .is_some_and(|actor| meet(name, actor))
+            || self.entities_of(name).into_iter().any(|e| meet(e, name))
+    }
+
     /// Registers that `actor_id` is the world entity `entity` (the host's identity map: the symbol file's `bindings`),
     /// so that B3 judges an intent naming the entity as the actor's (NEXUS 7: one controller per agent, whichever
     /// identifier names it; NEXUS 13: "Preserve entity identity"), and so that an authority keyed by either name (a
@@ -1908,7 +1980,69 @@ impl Composition {
     /// The same pair again changes nothing; refused (`DuplicateConflict`), with nothing registered: an actor or an
     /// entity already registered with another, and a pair that would join two holders of one exclusive authority (one
     /// keyed by the agent id, the other by the entity; AUTH-005). An empty name is refused (`InvalidSchema`).
+    ///
+    /// The maps are changed in place and only the grants that name this pair are read, so that registering one actor
+    /// does not cost a pass over every other. What the composition holds agrees across names (every change it makes
+    /// passes `check_names_agree` before it is kept; see
+    /// [`register_decision_controller`](Self::register_decision_controller)), so a new pair can only bring a clash
+    /// over a grant keyed by `entity`. Where there is one, the whole check words the refusal and the pair is taken out
+    /// again. A state in which some actor has two world entities is registered the whole way
+    /// (`register_identity_whole`).
     pub fn register_identity(&mut self, actor_id: &str, entity: &str) -> Result<()> {
+        if !self.identities_invert_exactly() {
+            return self.register_identity_whole(actor_id, entity);
+        }
+        if actor_id.is_empty() || entity.is_empty() {
+            return Err(NexusError::new(
+                ErrorCode::InvalidSchema,
+                "an identity names an actor and its world entity",
+            ));
+        }
+        if let Some(held) = self
+            .identities
+            .get(entity)
+            .filter(|a| a.as_str() != actor_id)
+        {
+            return Err(NexusError::new(
+                ErrorCode::DuplicateConflict,
+                format!("world entity {entity} is actor {held}'s, not {actor_id}'s"),
+            ));
+        }
+        // No actor has two world entities here, so the one `entities` gives is the only one a scan could find.
+        if let Some(held) = self
+            .entities
+            .get(actor_id)
+            .filter(|e| e.as_str() != entity)
+        {
+            return Err(NexusError::new(
+                ErrorCode::DuplicateConflict,
+                format!("actor {actor_id} is world entity {held}, not {entity}"),
+            ));
+        }
+        // An entity already registered is this actor's (anyone else's was refused above): the same pair again.
+        if !self.identities.contains_key(entity) {
+            self.identities
+                .insert(entity.to_string(), actor_id.to_string());
+            self.entities
+                .insert(actor_id.to_string(), entity.to_string());
+            if self.names_clash_about(entity) {
+                let whole = Self::check_names_agree(&self.ownership, &self.identities);
+                debug_assert!(whole.is_err(), "a clash about {entity} that the whole check does not find");
+                if let Err(refusal) = whole {
+                    self.identities.remove(entity);
+                    self.entities.remove(actor_id);
+                    return Err(refusal);
+                }
+            }
+        }
+        self.prune_released_partitions();
+        debug_assert!(Self::check_names_agree(&self.ownership, &self.identities).is_ok());
+        Ok(())
+    }
+
+    /// [`register_identity`](Self::register_identity) by a copy of the identity map and the whole check: for a state
+    /// in which some actor has two world entities, where `entities` cannot be read for the entity of an actor.
+    fn register_identity_whole(&mut self, actor_id: &str, entity: &str) -> Result<()> {
         if actor_id.is_empty() || entity.is_empty() {
             return Err(NexusError::new(
                 ErrorCode::InvalidSchema,
