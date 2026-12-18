@@ -17,7 +17,7 @@ use crate::error::{ErrorCode, NexusError, Result};
 use crate::message::{req, req_int, req_str};
 use crate::value::Value;
 use crate::vocabulary::{Symbol, SymbolKind, Vocabulary};
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::ops::Bound;
 
 pub const OWNERSHIP_FORMAT: &str = "blackaxiom.ownership";
@@ -222,6 +222,10 @@ fn scope(family: &str, partition: Option<&str>) -> String {
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct OwnershipMap {
     grants: BTreeSet<Grant>,
+    /// The grants that name each partition, by its name, so that everything held over one actor is found without
+    /// reading the rest. Kept by `put` and `take` with `grants`, never written out, and with no empty set left in
+    /// it: equal grants give equal maps.
+    by_partition: BTreeMap<String, BTreeSet<Grant>>,
 }
 
 impl OwnershipMap {
@@ -257,8 +261,67 @@ impl OwnershipMap {
         Ok(map)
     }
 
+    /// Adds a grant. Every grant enters the map here, so that `by_partition` is kept with `grants`.
+    fn put(&mut self, grant: Grant) {
+        if let Some(p) = &grant.partition {
+            match self.by_partition.get_mut(p) {
+                Some(named) => {
+                    named.insert(grant.clone());
+                }
+                None => {
+                    self.by_partition.insert(p.clone(), BTreeSet::from([grant.clone()]));
+                }
+            }
+        }
+        self.grants.insert(grant);
+    }
+
+    /// Removes a grant and says whether it was held. Every grant leaves the map here.
+    fn take(&mut self, grant: &Grant) -> bool {
+        if let Some(p) = &grant.partition {
+            if let Some(named) = self.by_partition.get_mut(p) {
+                named.remove(grant);
+                if named.is_empty() {
+                    self.by_partition.remove(p);
+                }
+            }
+        }
+        self.grants.remove(grant)
+    }
+
+    /// The grants at exactly this place: this family, this authority and this partition (`None`: the grants over the
+    /// whole family), in the order they are held. The grants stand in the order family, authority, partition, owner,
+    /// so they are read from the first at that place on.
+    pub(crate) fn grants_at<'a>(&'a self, family: &'a str, authority: Authority, partition: Option<&'a str>) -> impl Iterator<Item = &'a Grant> {
+        let from = (family, authority, partition, "");
+        self.grants
+            .range::<dyn GrantPlace, _>((Bound::Included(&from as &dyn GrantPlace), Bound::Unbounded))
+            .take_while(move |g| g.family == family && g.authority == authority && g.partition.as_deref() == partition)
+    }
+
+    /// Every grant of this family and authority, whatever its partition, in the order they are held (those over the
+    /// whole family first).
     fn exclusive_grants<'a>(&'a self, family: &'a str, authority: Authority) -> impl Iterator<Item = &'a Grant> {
-        self.grants.iter().filter(move |g| g.family == family && g.authority == authority)
+        let from = (family, authority, None::<&str>, "");
+        self.grants
+            .range::<dyn GrantPlace, _>((Bound::Included(&from as &dyn GrantPlace), Bound::Unbounded))
+            .take_while(move |g| g.family == family && g.authority == authority)
+    }
+
+    /// The grants that name this partition, of any family and authority.
+    pub(crate) fn partitioned<'a>(&'a self, partition: &str) -> impl Iterator<Item = &'a Grant> {
+        self.by_partition.get(partition).into_iter().flatten()
+    }
+
+    /// Whether exactly this grant is held.
+    pub(crate) fn holds(&self, family: &str, authority: Authority, partition: Option<&str>, owner: &str) -> bool {
+        let place = (family, authority, partition, owner);
+        self.grants.contains::<dyn GrantPlace>(&place as &dyn GrantPlace)
+    }
+
+    /// Removes exactly this grant and says whether it was held: how a registration that is then refused is undone.
+    pub(crate) fn remove_exact(&mut self, family: &str, authority: Authority, partition: Option<&str>, owner: &str) -> bool {
+        self.take(&Grant { family: family.into(), authority, partition: partition.map(str::to_string), owner: owner.into() })
     }
 
     /// Registers `owner` for a family, or for one partition of it. A second, different owner of the same
@@ -268,7 +331,14 @@ impl OwnershipMap {
             return Err(invalid("a registration names a family and an owner; a partition, if given, has a name"));
         }
         if authority.exclusive() {
-            let clash = self.exclusive_grants(family, authority).find(|g| g.owner != owner && (g.partition.is_none() || partition.is_none() || g.partition.as_deref() == partition));
+            // Another owner clashes when it holds the whole family, when this registration asks for the whole family,
+            // or when both name the same partition. For a partition, those are the grants over the whole family and
+            // then the grants at that partition: the order they are held in, so the first found is the same one.
+            let another = |g: &&Grant| g.owner != owner;
+            let clash = match partition {
+                Some(_) => self.grants_at(family, authority, None).chain(self.grants_at(family, authority, partition)).find(another),
+                None => self.exclusive_grants(family, authority).find(another),
+            };
             if let Some(g) = clash {
                 return Err(NexusError::new(
                     ErrorCode::DuplicateConflict,
@@ -282,7 +352,7 @@ impl OwnershipMap {
                 ])));
             }
         }
-        self.grants.insert(Grant { family: family.into(), authority, partition: partition.map(str::to_string), owner: owner.into() });
+        self.put(Grant { family: family.into(), authority, partition: partition.map(str::to_string), owner: owner.into() });
         Ok(())
     }
 
@@ -336,13 +406,13 @@ impl OwnershipMap {
         }
         let held = self.exclusive_grants(family, authority).find(|g| g.partition.as_deref() == partition).cloned();
         if let Some(g) = &held {
-            self.grants.remove(g);
+            self.take(g);
         }
         match self.register(family, authority, to, partition) {
             Ok(()) => Ok(held.map(|g| g.owner)),
             Err(e) => {
                 if let Some(g) = held {
-                    self.grants.insert(g);
+                    self.put(g);
                 }
                 Err(e)
             }
@@ -355,7 +425,7 @@ impl OwnershipMap {
         let held = self.exclusive_grants(family, authority).find(|g| g.partition.as_deref() == partition).cloned();
         match held {
             Some(g) => {
-                self.grants.remove(&g);
+                self.take(&g);
                 Ok(Some(g.owner))
             }
             None => Err(NexusError::new(ErrorCode::UnknownReference, format!("no {} authority over {} to revoke", authority.as_str(), scope(family, partition)))),
