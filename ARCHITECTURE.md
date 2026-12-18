@@ -86,25 +86,50 @@ The host and every BlackAxiom part must be able to talk about the same things. T
   relationships, predicates, action signatures, result types, event schemas, capabilities, authority scopes and
   logical time types. Its rules AA-020 to AA-028 say how a symbol keeps its identity and owner.
 
-### 3. No competing machinery
+### 3. No competing machinery, and content is not code
 
-BlackAxiom does not rebuild, as JSON or as specialised Rust, what a game engine already does.
+The owner's words (2026-12-01), which stand: "we dont want to get into the business of building competing machinery
+in effing json and specialized machinery in rust to boot." The machinery it must not compete with is the game
+engine's: scripting, behaviour trees, pathfinding, animation, moment-to-moment behaviour.
 
-- Before adding an operator, a rule form, a scoring formula, a policy format or a scripting construct, ask whether
-  the host's engine already does that job: choosing, scripting, moment-to-moment behaviour. If it does, do not
-  build it. Give the thing a symbol and a message so that the host can do it.
-- Authored content says what exists, what is true and what may change. It is not a programming language.
-- The specifications do ask for some reference machinery:
-  - EDICT's default decision procedure (§14) and effect programs (addendum E5.1);
-  - ANIMUS's reference utility scoring and planner (§9.2, §10.2);
-  - ORACLE's algorithm libraries (§16);
-  - SCRIBE's binary package format (§17).
+Narrowed by decision D11 (2026-12-17). Until then this page read the rule more widely: as stricter than the
+specifications, governing where they differ, and as a reason to freeze condition operators, selection predicates,
+weights and other parts the specifications ask for. That reading was written before anything had been measured, and
+it is withdrawn.
 
-  Each is marked there as a replaceable reference, not a required mechanism. Do not extend any of them, or add
-  another, unless the project owner asks. Never make another part depend on one.
+What the systems are for, in their own words:
 
-This rule is the project owner's (2026-12-01) and is stricter than the specifications. Where they differ, it
-governs.
+- EDICT §2: "Resolve actions from goals, conditions, capabilities, and available resources." §3: it "shall not
+  require a particular game framework".
+- ANIMUS §1: it "must operate independently of a game engine". §2.1: the kernel is to "Select goals, plan actions,
+  schedule work". ARC-009: "A host adapter must not contain the only implementation of an agent decision rule."
+- OMEN §1: "Select eligible developments." OBJ-04: "Permit fixed and dynamic participant assignments." OBJ-12:
+  "Permit replacement of predicates, selection policies, and presentation adapters through defined interfaces."
+- SCRIBE AUT-003: "Authors shall be able to edit every supported declarative definition without writing executable
+  code."
+
+So each engine does its whole job alone, with no game engine present, and every part that chooses can be replaced.
+The wide reading took "a host could do it" to mean "do not build it". The specifications say: build it, and let the
+host replace it.
+
+The rule as narrowed:
+
+- Content says what exists, what is true and what may change, in the typed forms the specifications define:
+  conditions, comparisons, variables over declared types, derived values, weights. One declaration that serves
+  every entity it fits is declaring, not programming.
+- Content is never arbitrary code. EDICT §16.1: "Do not evaluate arbitrary content strings as executable source
+  code." OMEN §28: "Declarative content shall not execute arbitrary code."
+- What a specification asks for is to be built, and built to be fast. The reference machinery is part of its
+  specification: EDICT's decision procedure (§14); ANIMUS's utility scoring and planner (§9.2, §10.2); OMEN's role
+  selection and ranking (§11) and its scheduler score (§15.1); ORACLE's algorithm libraries (§16); SCRIBE's binary
+  package (§17). It may be completed to its specification and rewritten for speed.
+- One specified part comes close to a scripting language: EDICT's effect programs, with branches, bounded loops and
+  local variables (addendum E5.1). There the owner's words bite. Build the least that a game or a measurement needs,
+  and say which.
+- Each piece of reference machinery sits behind an interface that a host can answer in its place. No part may require another part's
+  reference machinery (rule 1).
+- Do not add an operator, a rule form, a formula or a format that no specification asks for, unless a game or a
+  measurement shows the need. Say which.
 
 ## Who owns which state
 
@@ -130,7 +155,12 @@ remain under the configured world authority. The kernel must not duplicate those
 
 ## What it adds up to
 
-Used together, the parts are three things at once:
+The suite is a set of libraries a game links to get simulation, game AI and conditional narrative, all speaking one
+set of symbols, so that a game builder can declare content and get mechanics that are large, dynamic and fast
+(project owner, 2026-12-17). Speed and size are part of the product.
+
+The table below is one use of the parts together. It is an example, not the definition of the suite. Used together
+in that way, the parts are three things at once:
 
 | | What it means | Where it comes from |
 |---|---|---|
@@ -372,12 +402,12 @@ animus `0d230fa`, omen `f3b1f19`, oracle `ff06cc4`, scribe `3952a64`, host `7159
   general-purpose state (SC-01). **Settlement** holds the cross-engine proofs of OR-04, ED-03, AN-01, AN-07 and OM-04.
 
 **Still open after BA-CAR-001.** The closure records list 13 of 41 records open after verify round 3 (each record names
-its findings and what closes it). Since then (fix round 4, D10 and verify round 5, 2026-12-10):
+its findings and what closes it). Since then (fix round 4, D11 and verify round 5, 2026-12-10):
 
-- **Approved (D10, `BA-CAR-001-decisions.md`).** Bill approved the budgets in `BUDGETS.md` for ED-01.T1, ED-02.T4,
+- **Approved (D11, `BA-CAR-001-decisions.md`).** Bill approved the budgets in `BUDGETS.md` for ED-01.T1, ED-02.T4,
   ED-04.T3, OM-03.T3 and SYS-09 as recorded, on 2026-12-10, with an optimization for later (Taskwarrior task
   "BA-CAR-001 budgets optimization"); and SCRIBE specification section 31 (SC-03, class E) as written at scribe
-  `5013db6` and later. The approvals came after implementation, and D10 says so. None of these awaits approval now.
+  `5013db6` and later. The approvals came after implementation, and D11 says so. None of these awaits approval now.
 - **Code closed in fix round 4.** Verify round 5 found every animus, oracle, edict and scribe criterion MET, AN-02.T3,
   OR-02.T3 and ED-04.T1 among them. NX-01.T2's other parts are done: EDICT's commands declare the state families they
   write, `core:set_belief` and `core:set_beliefs` `agent.beliefs` and `core:set_goal` `agent.goals` (edict `0186fd7`),
@@ -457,7 +487,7 @@ its findings and what closes it). Since then (fix round 4, D10 and verify round 
   (`family::ALL`, including `family::DECISIONS`) and empty names in `release_execution_authority` so whole-actor
   execution authority moves only via `hand_off` (NEXUS §13, AUTH-006).
   Corvasse's content declares the weekly-gallows `authority_scopes` entry (`Lowfantasyrpgarm/blackaxiom/project.json`,
-  D10), and EDICT (`727abad`) implements `operations` on `core:register_decision_provider`,
+  D11), and EDICT (`727abad`) implements `operations` on `core:register_decision_provider`,
   `core:revoke_decision_provider`, and `lease_fence` reading `effective`.
   **Closed** (2026-12-12): with the content migration, the patched project's 52 proof runs and 168 expectations pass
   (GEN-03 MET, 52 PASS / 0 FAIL, confirmed by the verifier in rounds 14 and 15:
@@ -468,13 +498,13 @@ its findings and what closes it). Since then (fix round 4, D10 and verify round 
 | Capability | Specified in | What the run-time does |
 |---|---|---|
 | Relationship changes made by rules on committed events, recording the cause | EDICT §11.2 | On `vision` (edict `072c9a8`): every dimension change records its cause and the change applied; any command or intent may carry `cause_event_id`; decay emits an event; a reciprocal change is an explicit rule written with the operators that exist (`edict/tests`, 105 pass) |
-| Filling an office by the institution's procedure: a vote, or the host deciding | EDICT §10.3, §10.5 | On `vision` (edict `f59d407`, D5): the office's appointment procedure puts the question as an external task with the candidates in fixed order; the host or any decision provider answers, the first candidate is the default. The vote procedures are frozen (D4) and untouched. Left: quorum, tie, abstention and expiry inside those procedures |
-| A selection condition and a ranking for who fills a narrative role | OMEN §11 | On `vision` (omen `bee71b7`, D5): who fills a role is put to a decision point with the candidates in fixed order as the default; the alternatives and their reason codes are returned. Left with the owner's reason (rule 3): a general selection predicate |
-| Conditions on membership, quantities, counts and comparisons; conditions on the event that was matched | OMEN §9.2, §9.3 | On `vision` (omen `98c76d8`): membership, quantity and count conditions are the world's predicates, asked through the shared query; comparisons on the event that matched are left with the reason "rule 3: new expression operator; the owner's decision" |
+| Filling an office by the institution's procedure: a vote, or the host deciding | EDICT §10.3, §10.5 | On `vision` (edict `f59d407`, D5): the office's appointment procedure puts the question as an external task with the candidates in fixed order; the host or any decision provider answers, the first candidate is the default. The vote procedures are untouched. Left to build (EDICT §10.3; no longer frozen, D11): quorum, tie, abstention and expiry inside those procedures |
+| A selection condition and a ranking for who fills a narrative role | OMEN §11 | On `vision` (omen `bee71b7`, D5): who fills a role is put to a decision point with the candidates in fixed order as the default; the alternatives and their reason codes are returned. Left to build (OMEN §11; no longer held back, D11): the selection predicate and the ranking expression as content, behind the same decision point |
+| Conditions on membership, quantities, counts and comparisons; conditions on the event that was matched | OMEN §9.2, §9.3 | On `vision` (omen `98c76d8`): membership, quantity and count conditions are the world's predicates, asked through the shared query; comparisons on the event that matched, and the general operators of OMEN §9.1 (ordered comparison, set membership, existence, bounded count), are left to build (no longer held back, D11) |
 | Repeat limits per binding (once per person) | OMEN §12.1 | On `vision` (omen `bcd2489`): a repeat may be scoped per binding with key roles (once per person); old content without a scope repeats per instance as before. SCRIBE authors it in the node's `repeat` object (`scope`, `key_roles`), which reaches the pack as written, and `scribe validate` reports a key role the node does not have at the node: the compiled pack is now put through OMEN's own content validation (scribe `b09ede3`). Since scribe `7e9e936` (2026-12-10) the narrative view's page edits every part of a graph OMEN's loader reads, a node's repetition, visibility, policy, cost, exclusion keys, timeout, failure policy and invalidation included |
 | Starting a graph instance with a context | OMEN §7.2, §22 | On `vision` (omen `432bdfb`): reachable through the input envelope. `blackaxiom-link` passed an empty context and is deleted (2026-12-05); the settlement composition still passes an empty context |
-| Use of episodic memory and of summaries of dealings with others | ANIMUS §8, addendum A8 | On `vision` (animus `8a46d37`): memory is saved (when non-empty), restored and read, and goes to the decision point with each goal and action candidate; relationship summaries are a projection written from the world's committed `relationship.dimension_changed` and changed only by asking the world (`AnimusKernel::request_relationship_update`, which submits `core:set_dimension` through the provider contract). Left for the owner: an assessment the actor computes (the frozen adaptation formula, D4) |
-| Inference rules, routines and activities in SCRIBE | ANIMUS §8, addendum A4 | Inference rules are the actors view's `inference_rules` section (scribe `fcaad16`); persistent activities and recurring routines are its `activities` and `routines` sections (scribe `66a4569`): an `ActivityDefinition` (the archetypes permitted to carry it out, the capabilities it requires as shared names, the goals it serves, the progress units that complete it, its conflict scope, whether it can be interrupted) and a `RoutineSpec` (every actor of an archetype or one named actor; the activity, interval, first tick, and the units, overlap and scope it overrides) load with the actor package, are validated against its goals, archetypes, actors and activities, register one routine per actor named, and gate which activities an actor may start (animus `0a6d8aa`). An entry that does not load is reported at its place (animus `cfb6db7`). Left for the owner's reason (rule 3, D4): the assignment rules and lifecycle conditions A4.1 names beyond these fields |
+| Use of episodic memory and of summaries of dealings with others | ANIMUS §8, addendum A8 | On `vision` (animus `8a46d37`): memory is saved (when non-empty), restored and read, and goes to the decision point with each goal and action candidate; relationship summaries are a projection written from the world's committed `relationship.dimension_changed` and changed only by asking the world (`AnimusKernel::request_relationship_update`, which submits `core:set_dimension` through the provider contract). Left to build (ANIMUS addendum A8; no longer frozen, D11): an assessment the actor computes (the adaptation formula) |
+| Inference rules, routines and activities in SCRIBE | ANIMUS §8, addendum A4 | Inference rules are the actors view's `inference_rules` section (scribe `fcaad16`); persistent activities and recurring routines are its `activities` and `routines` sections (scribe `66a4569`): an `ActivityDefinition` (the archetypes permitted to carry it out, the capabilities it requires as shared names, the goals it serves, the progress units that complete it, its conflict scope, whether it can be interrupted) and a `RoutineSpec` (every actor of an archetype or one named actor; the activity, interval, first tick, and the units, overlap and scope it overrides) load with the actor package, are validated against its goals, archetypes, actors and activities, register one routine per actor named, and gate which activities an actor may start (animus `0a6d8aa`). An entry that does not load is reported at its place (animus `cfb6db7`). Left to build (no longer held back, D11): the assignment rules and lifecycle conditions A4.1 names beyond these fields |
 | Hazards, access rules and space that does not depend on the provider | ANIMUS §6.4, §14.3 | On `vision` (animus `0fe513a`): a location exposes hazards, access rules, capacity, affordances and containment (`location.changed`); route estimates carry duration, risk and restriction; the world says which `topology.*` kinds it serves; the kernel asks the world on the actor's behalf and what it learns reaches the decision point. The `topology.*` names are the world's, owner `edict:topology`, ruled 2026-12-04 (D6): EDICT publishes them in its built-in vocabulary (edict `cfbaac6`) and ANIMUS's reference world republishes them, owning none (animus `110220b`). EDICT answers no location or route query through the contract yet, so it advertises none; answering them is a recorded task |
 | Adapters for each engine | NEXUS §12 | On `vision`, each engine speaks NEXUS's contract itself, in a module that links only NEXUS (owner ruling D2 (a)): EDICT answers the shared queries (`nexus::SharedQuery`) beside its own; ANIMUS takes any `nexus::Provider` as its world through `animus::NexusWorld`; OMEN reads any `nexus::Provider` through `omen::ProviderView`; and `nexus::compose::Composition` drives a tick over traits only (`tests/composition.rs` in NEXUS runs an external world that is not EDICT: I-01, I-02). EDICT's phase-6 hook now reads the committed world as a read-only `Provider` through the decision observer (`edict::PhaseView`, `edict/tests/phase6.rs`). Decision scope is registered per actor (`World::register_decision_provider`, ED-A020) and the reference module stands down for that actor only (`edict/tests/phase6.rs`); any `nexus::DecisionCollector` fills phase 6 through `edict::CollectorHook` (`settlement/tests/same_tick.rs`: ANIMUS decides inside EDICT's tick, I-07). ANIMUS and OMEN read `nexus::Event` directly: their own world-event types and the adapters that copied into them are gone (animus `884ee51`, omen `324d4f7`), and NEXUS owns the `witnessed` observer policy and `event_readable`, the one rule for who reads an event (nexus `8c23915`). Done 2026-12-05: `blackaxiom-link`, which called the engines directly, is deleted from the vision worktrees; its last consumer, the game's thin layer, went with godot `b7914a1` |
 | The shared registry of signatures and types | NEXUS §15 | On `vision`, Phase 1 is complete: NEXUS has `nexus::vocabulary` (14 kinds, fixed `FieldType`, `builtin_vocabulary()` owning the 25 families and the `public` and `witnessed` observer policies; EDICT's own `witnessed` definition is gone, one name and one owner), EDICT, ANIMUS and OMEN each publish `builtin_vocabulary()`, collect `references()` and check at load, and SCRIBE writes one `blackaxiom.symbols` v2 file for all 12+ kinds in both `export` and `bundle` and checks every enabled engine against it (warnings in drafts, AA-026; refused on export/bundle, AA-004). NEXUS's `ContentManifest` has the definition paths with their hashes and the engine sections §15 asks for (nexus `a79e100`), and SCRIBE pins imports by version and hash (SC-05) |
@@ -516,7 +546,7 @@ checkpoint and SCRIBE's replay inspector: the closure records say which, and the
 - SCRIBE links neither `blackaxiom-link` nor ORACLE (2026-12-04: scribe `8f70b0b`, `347161e`): its living runs run on
   `blackaxiom_host::Session`, the one session the Godot binding stands on, and its bundle is data a host reads (no
   `bindings`; `promotions` and `perceive_setup` at the top level; NEXUS's `BUNDLE_FORMAT` and `bundle_hash`, nexus
-  `1ffeda2`). The settlement composition links ORACLE (its frozen candidate table, D4) and no longer SCRIBE: it loads
+  `1ffeda2`). The settlement composition links ORACLE (its candidate table) and no longer SCRIBE: it loads
   the narrative as the readable pack with OMEN alone. The Godot binding stands on `blackaxiom-host` alone: `BlackAxiomLiving`, `BlackAxiomSettlement` and the `settlement`
   feature are removed (godot `b7914a1`, 2026-12-05), the live Corvasse game runs on `BlackAxiomSession` (branch
   `blackaxiom-session` in its repository: commits `71f7edc`, `50f5e93`, `ef6a83b`), and `blackaxiom-link` is deleted
@@ -550,8 +580,10 @@ checkpoint and SCRIBE's replay inspector: the closure records say which, and the
 - ANIMUS's README heads its coverage "Implemented (full specification coverage)", and several test headers
   name requirements the tests do not check. OMEN's and ORACLE's READMEs now say what is not built (OMEN: "Specified and
   not built"; ORACLE: "This is not full coverage of `SPECIFICATION.md`").
-- Parts of the content formats and the Rust have grown into what rule 3 warns against. None of it is to be extended
-  or removed without the project owner's decision:
+- The reference machinery below was frozen from 2026-12-02 to 2026-12-17 under decision D4 ("not extended, not
+  removed, no new part depends on it"). D11 withdrew the freeze. Each piece is reference machinery of its
+  specification: it may be completed to the specification and rewritten for speed, an engine may index its own
+  operators, and a host can replace it. The list is kept so that work that was held back can be found:
   - EDICT: the expression operators; the action score (six terms summed, with no weights) and the choice of the
     best-scoring action for each actor; the vote procedures; the exchange policy inside the reference scenario;
   - ANIMUS: utility weights written as data; the score weights of collectives; ranking of an action's targets;
@@ -672,13 +704,36 @@ The tasks are `tw project:blackaxiom +vision +decide`.
 |---|---|---|---|
 | **D1** Where ANIMUS's reference utility and GOAP planner live | **(a)** ANIMUS carries its own reference utility evaluator and GOAP planner, as ANIMUS 9.2, 10.2 and addendum A6 say. ANIMUS stops linking ORACLE. The decision point (`animus::decision`) stays in front of both. | (b) ANIMUS keeps only the decision point; GOAP plugs in from ORACLE through an optional adapter. Consequences not taken: ANIMUS alone could not plan; its planning tests would move out; the Corvasse host would have to load ORACLE. Cost accepted: two plan searches in the suite. | A second planner proves a maintenance burden, or a host wants one planner for every subject. |
 | **D2** Where the per-engine adapters of NEXUS 12 live | **(a)** Each engine speaks NEXUS's contract in a module that links only NEXUS (`edict::PhaseView`/`CollectorHook`, `animus::NexusWorld`, `omen::ProviderView`); NEXUS has the composition over the traits. NEXUS §2 still describes separate packages. The specification edit belongs to the owner. | (b) A separate optional adapter crate per engine (the letter of NEXUS 2). Consequence not taken: four more crates with the same code. The move is mechanical if wanted later. | A host needs an adapter for an engine it cannot rebuild. |
-| **D3** Which specified-and-not-built gaps are in scope for condition 8 | **(a)** The 18 rows on the page and whatever the nine conditions need. The rest stay in the backlog by group with the reason "not necessary for the nine conditions; the owner's ruling": transports and remote deployment; bindings beyond C and plugin loading; benchmarks; debugger, replay and batch tools; most of the EDICT Addendum 01; the ORACLE scheduler and pipelines. | (b) All ~250 gaps in scope. Consequence not taken: condition 8 open for a long time. | A game or a host needs a group. |
-| **D4** The existing machinery that breaks rule 3 | **(a)** Keep it frozen: not extended, not removed, no new part depends on it. The owner rules on each piece when a phase needs that piece, with the list of what depends on it. (2026-12-04: link's four pieces released; see below.) | (b) Rule now on every piece: keep, replace by a host message, or remove. Consequence not taken: a long ruling session before any piece is in the way. | A phase reaches a piece (the first will be link's action template, when SCRIBE's living runs leave link). |
-| **D5** The 32 capabilities that come down to choosing or scoring | Each is a message the host or a decision provider answers, with a fixed-order default and no formula. | A formula or a policy language per capability. | Never, unless rule 3 changes. |
+| **D3** Which specified-and-not-built gaps are in scope for condition 8 | **(a)** The 18 rows on the page and whatever the nine conditions need. The rest stay in the backlog by group with the reason "not necessary for the nine conditions; the owner's ruling": transports and remote deployment; bindings beyond C and plugin loading; benchmarks; debugger, replay and batch tools; most of the EDICT Addendum 01; the ORACLE scheduler and pipelines. **Amended 2026-12-17 (D11): benchmarks and speed budgets are in scope.** | (b) All ~250 gaps in scope. Consequence not taken: condition 8 open for a long time. | A game or a host needs a group. |
+| **D4** The machinery that broke the old rule 3 | **Withdrawn 2026-12-17 (D11).** Was: keep it frozen, not extended, not removed, no new part depending on it. Nothing is frozen now. | | |
+| **D5** The 32 capabilities that come down to choosing or scoring | **Amended 2026-12-17 (D11).** The decision points stay: the host or a decision provider can answer each one, with a fixed-order default. "No formula" is withdrawn: where a specification defines a selection condition, a ranking or a score, the engine may carry it as the reference answer behind the same decision point, and may ask in bulk. | A formula or a policy language that no specification asks for. | A capability needs a form no specification defines. |
 | **D6** Shared vocabulary questions | As recommended: keep the `core:` names with true owners `edict:core`/`omen:core`; one predicate symbol for a fact and a belief; keep unqualified built-in names; needs and preferences are attributes of the actor's entity type, archetypes are not shared; the actor's action is the shared action symbol and its definition names the world action that carries it out; attribute ids are bare keys with an optional `of` list. | Renaming built-ins (changes saved data and the game); a second symbol kind for beliefs. | A clash in the `core:` namespace, or a saved-data migration. |
 | **D7** Reference scenarios in engine crates | Keep them as neutral reference content; do not add to them. | Remove them from the engines. | A scenario grows game-specific content. |
-| **D8** Document disagreements found by the audit | They stand as reported. Where the documents are already aligned, the aligned reading applies and rules: a specification over ARCHITECTURE.md, a README and the code; rule 3 over a specification; the three rules over everything. No separate rulings. | A ruling per disagreement now. | A phase reaches a disagreement that the aligned reading does not settle. |
-| **D9** The BA-CAR-001 list in full (Bill, 2026-12-06: "100% the gap list - i need it done") | **(a)** Every exit criterion of every item of `blackaxiom-gap-correction-and-exit-criteria.md` is in scope, with the demonstrations SYS-01 to SYS-10. Where an item conflicts with D1 (a), D3 (a), D4 (a) or D5, this later ruling governs for that item: AN-04.T2, AN-05 and AN-06 take road (b) of D1 through an adapter outside the engines; the groups of D3 (a) that the list names are pulled forward; the frozen pieces the list needs are unfrozen for that work (the planner's heuristic, typed predicates, a provider model, a policy or a formula where a criterion needs it), built as the smallest that meets the criterion. The three rules of AGENTS.md stand without exception: every part stays optional and replaceable, one name for one thing, and nothing is built that a game engine does. Records and plan: `audit/ba-car-001/`. | Leaving the rulings as they were and closing the items as not applicable. | Only if the owner withdraws it. |
+| **D8** Document disagreements found by the audit | They stand as reported. Where the documents are already aligned, the aligned reading applies and rules: a specification over ARCHITECTURE.md, a README and the code. No separate rulings. **Amended 2026-12-17 (D11): "rule 3 over a specification" is withdrawn; the owner's decisions govern where they speak, the latest first.** | A ruling per disagreement now. | A phase reaches a disagreement that the aligned reading does not settle. |
+| **D9** The BA-CAR-001 list in full (Bill, 2026-12-06: "100% the gap list - i need it done") | **(a)** Every exit criterion of every item of `blackaxiom-gap-correction-and-exit-criteria.md` is in scope, with the demonstrations SYS-01 to SYS-10. Where an item conflicts with D1 (a), D3 (a), D4 (a) or D5, this later ruling governs for that item: AN-04.T2, AN-05 and AN-06 take road (b) of D1 through an adapter outside the engines; the groups of D3 (a) that the list names are pulled forward; the frozen pieces the list needs are unfrozen for that work (the planner's heuristic, typed predicates, a provider model, a policy or a formula where a criterion needs it), built as the smallest that meets the criterion. The three rules of AGENTS.md stand without exception: every part stays optional and replaceable, one name for one thing, and nothing is built that a game engine does (rule 3 is since restated by D11). Records and plan: `audit/ba-car-001/`. | Leaving the rulings as they were and closing the items as not applicable. | Only if the owner withdraws it. |
+| **D11** Constraints follow from what the systems are for (Bill, 2026-12-17) | Rule 3 is narrowed to the owner's own words: no competing with the game engine, and content is not code. It no longer holds back what a specification asks for. D4 is withdrawn. D5's "no formula" is withdrawn and its decision points stay. Benchmarks and speed budgets are in scope. "Rule 3 over a specification" is withdrawn. Rules 1 and 2 are unchanged. | Leaving the freezes in place and narrowing them one piece at a time. Not taken because the freezes were blocking the indexes and the declared forms that size and speed need. | The owner corrects this record, or a restated rule lets a scripting language grow in content. |
+
+**D11, constraints follow from what the systems are for (Bill, 2026-12-17).** The owner's words: the suite is "a set of
+external libs to help implement things like simulations, game ai and conditional narrative machinery that all use common
+symbols so giving game builders a way to build declaratively to get large dynamic and FAST game mechanics/content". Of the
+blockers in these documents: "that was written before I had performance or other behaviors understood", "we put a guardrail
+in a place that maybe was inappropriate given the goals", and the instruction: "look at the intent of the systems to help
+inform the direction and remove premature/confounding constraints from docs and things."
+
+This record was written by the agent that made the edits, from that instruction and from the purpose and objectives
+sections of the specifications. The owner has not yet read its wording and may correct it.
+
+- What it changes: rule 3 as narrowed above; D4 withdrawn; D5 and D3 (a) and D8 amended as their rows say. A constant in
+  the code (a search limit, a retention count, an order of iteration) is not a ruling and never was.
+- What it does not change: rules 1 and 2; that no engine reads another's state, links its crate or links a host; that
+  nothing requires ORACLE; the same results on every machine; history and causes kept; hidden things kept hidden.
+- D10 is the approval of the BA-CAR-001 budgets (2026-12-10, `audit/ba-car-001/BUDGETS.md`). Those budgets are 1.5 times
+  what was measured on 2026-12-06, and the owner noted then that they are "not targets derived from a frame budget".
+  They guard against getting slower. They do not say what fast is, and meeting them is not evidence of being fast. No
+  target has been set yet.
+- What it does not do: it lifts prohibitions and orders nothing built. What is built, and when, is ordinary scope: the
+  specifications, the release lists, and the performance work (`PERFORMANCE-AUDIT.md`,
+  `RESEARCH-STRUCTURES-AND-TRAVERSAL.md` section 7 in the workspace folder).
 
 **D9, the gap-correction list in full (Bill, 2026-12-06).** The owner asked for BA-CAR-001 to be done in full. The first pass closed the
 defects and put fifteen questions to him; twelve were withdrawn on reread as answered by a specification or a ruling, and the
@@ -710,7 +765,7 @@ frozen pieces in `blackaxiom-link` are released from D4 (a): they are not extend
 replacements are the ones the session already runs on: promotion as a host question with a fixed-order default, an
 action's `performs` from the vocabulary, the composition's routing of narrative requests, and no belief copy (beliefs are
 the world's). SCRIBE's living runs move onto the composition on them; link is deleted once the game has moved. Every
-other frozen piece on the list above stays frozen as D4 (a) says.
+other frozen piece on the list above stays frozen as D4 (a) says. (No longer: D11 withdrew D4 on 2026-12-17.)
 
 **D6 follow-up, `topology.*` (Bill, 2026-12-04: "it would seem that EDICT would know about and describe world facts" — "FIX IT").**
 The six `topology.*` capability names of ANIMUS 6.4 (locations, connectivity, route, proximity, conditions, opportunities)
@@ -733,8 +788,9 @@ Before proposing or building anything:
 4. Check the three rules:
    - Would it still work with another part absent, or with the game's own code in that slot?
    - Does it use the shared names, or does it add a second name or a second copy?
-   - Does a game engine already do it?
-5. Propose new machinery only for a piece that no part is responsible for and no host already does.
+   - Is it declared content in a typed form, or has it become code? Does a specification ask for it?
+5. Propose new machinery only for a piece that no specification covers, and show the need from a game or a
+   measurement.
 
 Keep the boundaries:
 
