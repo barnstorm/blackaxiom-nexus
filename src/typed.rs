@@ -31,7 +31,7 @@ use std::collections::BTreeMap;
 use std::sync::{Arc, RwLock};
 
 /// One declared field of a message: its name and what it holds. Its slot is its place in the schema.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct Field {
     pub name: Label,
     pub ty: FieldType,
@@ -69,6 +69,7 @@ pub struct Schemas {
     results: KeyMap<Label, Schema>,
     /// What a predicate or an attribute is declared to hold.
     types: KeyMap<Label, FieldType>,
+    batches: std::collections::HashMap<(MessageKind, Label, Label), Arc<[Field]>>,
 }
 
 impl Schemas {
@@ -150,6 +151,15 @@ impl Schemas {
         self.of_kind_mut(kind).entry(name).or_insert_with(|| Schema { name, fields: Vec::new(), open: true })
     }
 
+    /// Pack a declared list slot directly from row-major cells. No script
+    /// representation is needed on the path between native participants.
+    pub fn pack_rows(&self, kind: MessageKind, message: Label, field: Label, cells: Vec<Cell>) -> Result<Cell> {
+        self.batches.get(&(kind, message, field))
+            .and_then(|layout| crate::RowBatch::from_cells(layout, cells))
+            .map(|rows| Cell::Rows(Arc::new(rows)))
+            .ok_or_else(|| NexusError::new(ErrorCode::InvalidSchema, "undeclared or incomplete row batch"))
+    }
+
     /// What the predicate or attribute `name` is declared to hold; `any` when nothing declares it.
     pub fn value_type(&self, name: Label) -> FieldType {
         self.types.get(&name).copied().unwrap_or(FieldType::Any)
@@ -185,7 +195,13 @@ impl Row {
         let Value::Map(map) = payload else {
             return Row { slots: Vec::new(), rest: Some(payload.clone()) };
         };
-        let schema = schemas.schema_mut(kind, name);
+        let layouts = &schemas.batches;
+        let table = match kind {
+            MessageKind::Event => &mut schemas.events,
+            MessageKind::Action => &mut schemas.actions,
+            MessageKind::Result => &mut schemas.results,
+        };
+        let schema = table.entry(name).or_insert_with(|| Schema { name, fields: Vec::new(), open: true });
         let mut slots = vec![Cell::Absent; schema.fields.len()];
         let mut rest: Option<BTreeMap<Text, Value>> = None;
         for (key, value) in map.iter() {
@@ -204,7 +220,18 @@ impl Row {
                 None => None,
             });
             match slot {
-                Some(slot) => slots[slot] = Cell::typed(value, schema.fields[slot].ty, space),
+                Some(slot) => {
+                    let field = schema.fields[slot];
+                    let batch = match value {
+                        Value::List(items) if !layouts.is_empty() => layouts.get(&(kind, name, field.name))
+                            .and_then(|fields| crate::RowBatch::read(fields, items, space)),
+                        _ => None,
+                    };
+                    slots[slot] = match batch {
+                        Some(rows) => Cell::Rows(Arc::new(rows)),
+                        None => Cell::typed(value, field.ty, space),
+                    };
+                }
                 None => {
                     rest.get_or_insert_with(BTreeMap::new).insert(key.clone(), value.clone());
                 }
@@ -427,6 +454,38 @@ impl Wire {
 
     pub fn labels(&self) -> &Labels {
         &self.labels
+    }
+
+    /// Declare one repeated field at load. Two parts joining the same wire
+    /// must agree on column order and types. Rejoining is idempotent.
+    pub fn declare_rows(&self, kind: MessageKind, message: &str, field: &str, fields: &[(&str, FieldType)]) -> Result<()> {
+        let invalid = || NexusError::new(ErrorCode::InvalidSchema, format!("invalid or conflicting row layout for {message}.{field}"));
+        if message.is_empty() || field.is_empty() || fields.is_empty()
+            || fields.iter().enumerate().any(|(i, (name, _))| name.is_empty() || fields[..i].iter().any(|f| f.0 == *name)) {
+            return Err(invalid());
+        }
+        let mut schemas = self.schemas.write().unwrap_or_else(|e| e.into_inner());
+        self.labels.write(|space| {
+            let name = space.intern(message);
+            let column = space.intern(field);
+            let key = (kind, name, column);
+            if let Some(previous) = schemas.batches.get(&key) {
+                let same = previous.len() == fields.len() && previous.iter().zip(fields).all(|(f, (id, ty))| {
+                    f.ty == *ty && space.name(f.name) == *id
+                });
+                return if same { Ok(()) } else { Err(invalid()) };
+            }
+            let schema = schemas.schema_mut(kind, name);
+            match schema.slot_of(column) {
+                Some(at) if !matches!(schema.fields[at].ty, FieldType::List | FieldType::Any) => return Err(invalid()),
+                None if !schema.open => return Err(invalid()),
+                None => schema.fields.push(Field { name: column, ty: FieldType::List }),
+                _ => {}
+            }
+            let layout: Arc<[Field]> = fields.iter().map(|(id, ty)| Field { name: space.intern(id), ty: *ty }).collect();
+            schemas.batches.insert(key, layout);
+            Ok(())
+        })
     }
 
     /// Reads the schemas.

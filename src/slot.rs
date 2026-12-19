@@ -28,6 +28,8 @@ pub enum Cell {
     Label(Label),
     /// Free text, a list or a map, as it was given.
     Data(Arc<Value>),
+    /// A list whose item layout was declared when the sender or receiver joined.
+    Rows(Arc<crate::RowBatch>),
 }
 
 impl Cell {
@@ -79,6 +81,7 @@ impl Cell {
             Cell::Int(i) => Value::Int(*i),
             Cell::Label(label) => Value::Str(space.name(*label).into()),
             Cell::Data(value) => (**value).clone(),
+            Cell::Rows(batch) => batch.to_value(space),
         })
     }
 
@@ -125,6 +128,10 @@ impl Cell {
             Cell::Data(value) => value.as_str(),
             _ => None,
         }
+    }
+
+    pub fn rows(&self) -> Option<&crate::RowBatch> {
+        if let Cell::Rows(rows) = self { Some(rows) } else { None }
     }
 
     pub fn as_data(&self) -> Option<&Value> {

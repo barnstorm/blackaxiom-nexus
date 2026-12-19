@@ -20,6 +20,8 @@ pub mod record;
 pub mod shared;
 pub mod slot;
 pub mod text;
+mod batch;
+pub use batch::RowBatch;
 pub mod typed;
 pub mod value;
 pub mod vocabulary;

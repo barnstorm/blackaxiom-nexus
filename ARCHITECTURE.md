@@ -195,12 +195,15 @@ Most of what looks missing is specified and not built. Look in the specification
 - NEXUS supplies labels, typed messages and hook keys. Some providers still project messages through
   text at the boundaries between parts. A provider that cannot report every change forces its consumers
   to invalidate all dependencies for that query.
-- ANIMUS compiles profile programs, fixed belief slots and sensor routes. Grounded plan steps, observation
-  queues and parts of the intent and actor records still carry text. Dynamic subjects need a keyed lookup.
-- EDICT compiles rule programs and keeps entity, resource and record tables. Some mutations still
-  materialise whole records, and undeclared fields have to be discovered at runtime.
-- OMEN compiles node conditions, outcomes and triggers. Its scheduler reads graph rows. Some effects and
-  transitions still write a text record and rebuild the row. Some trigger and trace state uses text keys.
+- ANIMUS compiles profile programs, fixed belief slots, sensor routes and bound plan steps. Observation
+  queues carry labels. Dynamic subjects need keyed lookup. Parts of the intent, actor and journal records
+  and some world projections still carry text.
+- EDICT compiles rule programs and keeps declared entity attributes in columns per type. Legacy attributes
+  use label-sorted pairs. Some mutations still materialise whole records. Some stabilization conditions
+  still enumerate matching entities at the boundary.
+- OMEN compiles node conditions, outcomes and triggers. Its scheduler reads graph rows. Deferred reasons,
+  selection traces and trigger deduplication use local tables. Some transitions still write a text record
+  and rebuild the row. Volatile predicates still poll when changes or due times cannot be determined.
 - The implementation gaps are tracked with `tw project:blackaxiom +structures` and
   `tw project:blackaxiom +vision`. See `verify/scribe-constraints.md` in the workspace for authoring limits.
 
