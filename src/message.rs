@@ -291,6 +291,17 @@ impl Intent {
         self
     }
 
+    /// Whether the form the world reads of this message differs from the message itself: its parameters carry
+    /// either tracing field, or are the null value (which `without_tracing` normalizes to an empty object). A
+    /// sender makes the domain form only when this holds; otherwise the message is sent as it is, uncopied.
+    pub(crate) fn needs_domain_form(&self) -> bool {
+        match &self.parameters {
+            Value::Map(m) => m.contains_key(INTENT_CORRELATION_KEY) || m.contains_key(INTENT_CAUSATION_KEY),
+            Value::Null => true,
+            _ => false,
+        }
+    }
+
     fn with_key(parameters: Value, key: &str, value: Option<Value>) -> Value {
         let mut m = match parameters {
             Value::Map(m) => m,

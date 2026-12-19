@@ -561,9 +561,10 @@ pub struct Composition {
     /// The agency's intents the composition holds back at B3 because the queues are at `max_queue_depth` (NEXUS §20:
     /// "Apply backpressure before hard limits. Preserve mandatory receipts and committed outcomes"; §11: "Bound
     /// immediate reaction queues; retain continuation state when the budget is exhausted"; I-20; INT-03.T5): not
-    /// submitted and not refused, in the order collected, each submitted at the first later B3 with room. Kept in the
-    /// checkpoint, so a restored composition holds and drains the same queue.
-    deferred_intents: VecDeque<Intent>,
+    /// submitted and not refused, in the order collected, each submitted at the first later B3 with room. Each is
+    /// held behind a shared handle: nothing copies a message to queue it. Kept in the checkpoint, so a restored
+    /// composition holds and drains the same queue.
+    deferred_intents: VecDeque<Shared<Intent>>,
     /// Optional hard capacity bound on [`deferred_intents`](Self::deferred_intents) (NEXUS §20: backpressure
     /// before hard limits; INT-03.T5). Defaults to `coordinator.limits.max_queue_depth` when `None`.
     max_deferred_intents: Option<usize>,
@@ -2193,7 +2194,7 @@ impl Composition {
     /// The intents held back at B3 by `max_queue_depth`, in the order they were collected (see
     /// [`queue_depth`](Self::queue_depth)).
     pub fn deferred_intents(&self) -> Vec<Intent> {
-        self.deferred_intents.iter().cloned().collect()
+        self.deferred_intents.iter().map(|i| (**i).clone()).collect()
     }
 
     /// The hard capacity bound on [`deferred_intents`](Self::deferred_intents) (NEXUS §20: apply backpressure
@@ -3248,7 +3249,7 @@ impl Composition {
             ),
             (
                 "deferred_intents",
-                Value::List(self.deferred_intents.iter().map(Intent::to_value).collect()),
+                Value::List(self.deferred_intents.iter().map(|i| i.to_value()).collect()),
             ),
             (
                 "terminal_requests",
@@ -3482,11 +3483,11 @@ impl Composition {
         };
         // The intents deferred at B3 by the queue depth (INT-03.T5). A checkpoint written before they were kept has
         // none.
-        let deferred_intents: VecDeque<Intent> = match p.get("deferred_intents") {
+        let deferred_intents: VecDeque<Shared<Intent>> = match p.get("deferred_intents") {
             None | Some(Value::Null) => VecDeque::new(),
             Some(Value::List(l)) => l
                 .iter()
-                .map(Intent::from_value)
+                .map(|v| Intent::from_value(v).map(Shared::new))
                 .collect::<Result<VecDeque<_>>>()?,
             Some(_) => {
                 return Err(NexusError::new(
@@ -5698,11 +5699,13 @@ impl Composition {
         // or `self.intent_traces` until `world.advance_to` commits, so any pre-commit abort leaves previously
         // deferred intents intact and leaks no aborted provisional B2 intents or traces.
         let prior_deferred_count = self.deferred_intents.len();
-        let mut queued_raw: Vec<Intent> = self.deferred_intents.iter().cloned().collect();
-        queued_raw.extend(collected);
+        // The queue this tick, in order: the intents held back before, behind their shared handles (no message is
+        // copied to be queued; a held intent is the message it came as), then the agency's. The form the world
+        // reads of a message is made where it is sent, below, not here.
+        let mut queued: Vec<Shared<Intent>> = self.deferred_intents.iter().cloned().collect();
+        queued.extend(collected.into_iter().map(Shared::new));
         let mut staged_traces: BTreeMap<String, IntentTrace> = BTreeMap::new();
-        let mut collected: Vec<Intent> = Vec::with_capacity(queued_raw.len());
-        for raw in &queued_raw {
+        for raw in &queued {
             let correlation = match raw.correlation_id() {
                 Ok(c) => c.map(str::to_string),
                 Err(e) => {
@@ -5724,17 +5727,16 @@ impl Composition {
             if trace.correlation.is_some() || !trace.causes.is_empty() {
                 staged_traces.insert(raw.operation_id.clone(), trace);
             }
-            collected.push(raw.clone().without_tracing());
         }
-        let mut next_deferred: VecDeque<Intent> = VecDeque::new();
+        let mut next_deferred: VecDeque<Shared<Intent>> = VecDeque::new();
         let hard_deferred_cap = self.max_deferred_intents();
-        let mut submitted_receipts = Vec::with_capacity(collected.len());
+        let mut submitted_receipts = Vec::with_capacity(queued.len());
         // The operations whose receipt is the composition's own: the world never saw them (NX-03.T4).
         let mut made_here: BTreeSet<String> = BTreeSet::new();
         // The depth this B3 adds: the intents taken so far whose receipt is not final are owed from this tick on.
         let depth_before = self.queue_depth();
         let mut taken_now = 0_usize;
-        for (idx, intent) in collected.iter().enumerate() {
+        for (idx, intent) in queued.iter().enumerate() {
             if observed {
                 submitted_receipts.push(Receipt::rejected(
                     &intent.operation_id,
@@ -5749,7 +5751,7 @@ impl Composition {
             // refused with `WorkLimitReached`.
             if depth_before + taken_now >= self.coordinator.limits.max_queue_depth {
                 if idx < prior_deferred_count || next_deferred.len() < hard_deferred_cap {
-                    next_deferred.push_back(queued_raw[idx].clone());
+                    next_deferred.push_back(Shared::clone(&queued[idx]));
                     staged_traces.remove(&intent.operation_id);
                     let mut r = Receipt::new(&intent.operation_id, Status::Reconciling);
                     r.code = Some(ErrorCode::WorkLimitReached);
@@ -5780,8 +5782,18 @@ impl Composition {
                 made_here.insert(intent.operation_id.clone());
                 continue;
             }
+            // The form the world reads of this message: it without the tracing fields (NEXUS §9: the world
+            // correlates an operation by its id; the trace is the composition's to keep). The form is made only
+            // where the message differs from it: a message with no tracing field is sent as it is, uncopied.
+            let domain_form;
+            let send: &Intent = if intent.needs_domain_form() {
+                domain_form = (**intent).clone().without_tracing();
+                &domain_form
+            } else {
+                &**intent
+            };
             let receipt = match self.coordinator.track_in_flight(&intent.operation_id) {
-                Ok(()) => match self.send_intent(world, intent) {
+                Ok(()) => match self.send_intent(world, send) {
                     Ok(r) => r,
                     Err(e) => {
                         // The world did not take this one: it is not in flight.
@@ -5876,7 +5888,7 @@ impl Composition {
                 // stands for the decisions it committed.
                 let mut tick_causes: Vec<String> = Vec::new();
                 let mut cited: BTreeSet<&str> = BTreeSet::new();
-                for i in &collected {
+                for i in &queued {
                     if let Some(trace) = self.intent_traces.get(&i.operation_id) {
                         for c in &trace.causes {
                             if cited.insert(c) {
