@@ -59,7 +59,7 @@ impl Cell {
     }
 
     /// The cell for a value that holds no name.
-    fn plain(value: &Value) -> Cell {
+    pub fn plain(value: &Value) -> Cell {
         match value {
             Value::Null => Cell::Null,
             Value::Unknown => Cell::Unknown,

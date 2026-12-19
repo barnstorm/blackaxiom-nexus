@@ -462,6 +462,7 @@ impl<'a> ExecutionGrant<'a> {
 pub struct Composition {
     pub coordinator: Coordinator,
     pub ownership: OwnershipMap,
+    wire: crate::Wire,
     world_cursor: Cursor,
     tx_counter: u64,
     /// Narrative requests sent to the world and not yet answered (NEXUS §12.3), with the trace that ties the answer
@@ -626,6 +627,17 @@ impl IntentTrace {
 }
 
 impl Composition {
+    /// Install the shared vocabulary before the first tick. A standalone composition
+    /// without a vocabulary numbers open message fields on first use.
+    pub fn join_wire(&mut self, wire: &crate::Wire) {
+        self.wire = wire.clone();
+    }
+
+    fn send_intent<W: Provider + ?Sized>(&self, world: &mut W, intent: &Intent) -> Result<Receipt> {
+        let message = self.wire.intent(intent)?;
+        world.submit_typed(&message, &self.wire)
+    }
+
     /// Builds a composition from the filled slots and the participating providers' descriptors.
     /// Registers each provider's declared `authority_scopes` as `Write` grants on top of the
     /// reference profile; overlapping writers without disjoint partitions are refused (I-05).
@@ -696,6 +708,7 @@ impl Composition {
             coordinator,
             ownership,
             content_hash,
+            wire: crate::Wire::open(crate::Labels::default()),
             world_cursor: 0,
             tx_counter: 0,
             outstanding_requests: Vec::new(),
@@ -3798,7 +3811,7 @@ impl Composition {
     /// not before `after`, and the events are in sequence order, each after `after` and none beyond `next_cursor`.
     /// Sequences may skip (a filtered stream passes events the observer may not read, I-16). A page that does not
     /// continue is `HISTORY_GAP`, with what was wrong in the details.
-    fn page_continues(after: Cursor, page: &crate::provider::EventPage) -> Result<()> {
+    fn page_continues(after: Cursor, page: &crate::provider::TypedPage) -> Result<()> {
         let gap = |what: String| {
             Err(NexusError::new(
                 ErrorCode::HistoryGap,
@@ -5758,7 +5771,7 @@ impl Composition {
                 continue;
             }
             let receipt = match self.coordinator.track_in_flight(&intent.operation_id) {
-                Ok(()) => match world.submit(intent) {
+                Ok(()) => match self.send_intent(world, intent) {
                     Ok(r) => r,
                     Err(e) => {
                         // The world did not take this one: it is not in flight.
@@ -5982,34 +5995,39 @@ impl Composition {
         // its scope is suspended with the cursor where it was, and the other parts complete the tick (NEXUS §20).
         self.coordinator.advance_barrier(Barrier::B4DeliverEvents)?;
         let read = world
-            .read_events(
+            .read_typed(
                 journal::WORLD,
                 self.world_cursor,
                 None,
                 &EventFilter::any(),
                 observer,
                 budget,
+                &self.wire,
             )
             .and_then(|page| Self::page_continues(self.world_cursor, &page).map(|()| page));
         let (world_events, history_gap) = match read {
             Ok(page) => {
-                trace.world_events = Some(page.events.clone());
+                // The report and replay transcript are script-facing. Use this same projection
+                // for witnessed visibility, including witnesses named only in the payload.
+                let report: Vec<_> = page.events.iter()
+                    .map(|event| Shared::new(self.wire.text_event(event))).collect();
+                trace.world_events = Some(report.clone());
                 if let Some(ag) = agency.as_deref_mut().filter(|_| agency_active) {
-                    // The agency is shown what its observer may read (NEXUS 8, I-06), by the one rule; the cursor still
-                    // moves past the rest (I-16).
-                    let readable = |e: &&Shared<Event>| crate::provider::event_readable(e, &agency_observer);
-                    let shown = page.events.iter().filter(readable).count();
-                    if shown == page.events.len() && shown > 0 {
-                        ag.observe_events(&page.events)?;
-                    } else if shown > 0 {
-                        let shown: Vec<Shared<Event>> = page.events.iter().filter(readable).cloned().collect();
-                        ag.observe_events(&shown)?;
+                    let readable = |e: &Shared<Event>| crate::provider::event_readable(e, &agency_observer);
+                    if !report.is_empty() && report.iter().all(readable) {
+                        ag.observe_typed(&page.events, &self.wire)?;
+                    } else {
+                        let shown: Vec<_> = page.events.iter().zip(&report)
+                            .filter(|(_, e)| readable(e)).map(|(e, _)| e.clone()).collect();
+                        if !shown.is_empty() {
+                            ag.observe_typed(&shown, &self.wire)?;
+                        }
                     }
                 }
                 if agency.is_none() || agency_active {
                     self.world_cursor = page.next_cursor;
                 }
-                (page.events, None)
+                (report, None)
             }
             Err(gap) if matches!(gap.code, ErrorCode::HistoryGap | ErrorCode::StaleCursor) => {
                 let frontier = world.get_frontier(journal::WORLD)?;
@@ -7411,7 +7429,7 @@ impl Composition {
                     );
                     Ok(None)
                 }
-                Ok(()) => world.submit(&intent.without_tracing()).map(Some),
+                Ok(()) => self.send_intent(world, &intent.without_tracing()).map(Some),
             };
             match submitted {
                 // Held over: its entry is already in the report.

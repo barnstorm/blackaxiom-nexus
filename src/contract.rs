@@ -43,6 +43,11 @@ pub trait DecisionCollector {
     fn abort_decisions(&mut self, tx_id: &str) -> Result<()>;
     /// Delivers committed world events at B4.
     fn observe_events(&mut self, events: &[Shared<Event>]) -> Result<()>;
+    /// B4 delivery over the composition's wire. Script collectors may keep the text contract.
+    fn observe_typed(&mut self, events: &[Shared<crate::TypedEvent>], wire: &crate::Wire) -> Result<()> {
+        let text: Vec<_> = events.iter().map(|e| Shared::new(wire.text_event(e))).collect();
+        self.observe_events(&text)
+    }
     /// Delivers a terminal or progress receipt for a submitted intent.
     fn apply_outcome(&mut self, receipt: &Receipt) -> Result<()>;
     /// Rebuilds what the agency projects from the world's journal, after a gap in it (NEXUS §10: "Suspend dependent
@@ -109,6 +114,12 @@ impl<T: DecisionCollector + ?Sized> DecisionCollector for &mut T {
         budget: usize,
     ) -> Result<Vec<Intent>> {
         (**self).collect_decisions(tx_id, tick, world, observer, budget)
+    }
+    fn join_wire(&mut self, wire: &crate::Wire) {
+        (**self).join_wire(wire)
+    }
+    fn observe_typed(&mut self, events: &[Shared<crate::TypedEvent>], wire: &crate::Wire) -> Result<()> {
+        (**self).observe_typed(events, wire)
     }
     fn commit_decisions(&mut self, tx_id: &str) -> Result<()> {
         (**self).commit_decisions(tx_id)

@@ -279,6 +279,8 @@ impl Labels {
     }
 
     /// The space, to read: for an edge that turns many labels back into text at once.
+    /// Drop the guard before calling any other method that locks Labels or Wire.
+    /// A waiting writer can block even a second read on the same thread.
     pub fn read(&self) -> RwLockReadGuard<'_, LabelSpace> {
         self.0.read().unwrap_or_else(|poisoned| poisoned.into_inner())
     }
