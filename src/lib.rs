@@ -8,15 +8,19 @@ pub mod content;
 pub mod contract;
 pub mod coordinator;
 pub mod error;
+pub mod hook;
 pub mod id;
 pub mod json;
+pub mod label;
 pub mod message;
 pub mod ownership;
 pub mod provider;
 pub mod query;
 pub mod record;
 pub mod shared;
+pub mod slot;
 pub mod text;
+pub mod typed;
 pub mod value;
 pub mod vocabulary;
 
@@ -34,7 +38,9 @@ pub use coordinator::{
     Barrier, ComponentCheckpoint, CoordinatedCheckpoint, Coordinator, CoordinatorLimits, TxDecision,
 };
 pub use error::{ErrorCode, NexusError, Result};
+pub use hook::{Change, Handle, HookKey, HookKind, CHANGES_KEY};
 pub use id::{Cursor, Frontier, QualifiedId, RecordRef, Revision, Tick};
+pub use label::{KeyMap, KeySet, Label, LabelSpace, Labels};
 pub use message::{
     Envelope, Event, Intent, ProtocolVersion, Receipt, Status, INTENT_CAUSATION_KEY,
     INTENT_CORRELATION_KEY, PROTOCOL,
@@ -49,6 +55,8 @@ pub use query::{
     TopologyLocation, TopologyOpportunity, TopologyProximity, TopologyQuery, TopologyRoute,
 };
 pub use shared::{Lead, Shared, SharedMap};
+pub use slot::Cell;
 pub use text::Text;
+pub use typed::{Field, MessageKind, Row, Schema, Schemas, TypedEvent, TypedIntent};
 pub use value::{Value, FIXED_SCALE};
 pub use vocabulary::{builtin_vocabulary, FieldType, Reference, Symbol, SymbolKind, Vocabulary};
