@@ -57,6 +57,6 @@ pub use query::{
 pub use shared::{Lead, Shared, SharedMap};
 pub use slot::Cell;
 pub use text::Text;
-pub use typed::{Field, MessageKind, Row, Schema, Schemas, TypedEvent, TypedIntent};
+pub use typed::{Field, MessageKind, Row, Schema, Schemas, TypedEvent, TypedIntent, Wire};
 pub use value::{Value, FIXED_SCALE};
 pub use vocabulary::{builtin_vocabulary, FieldType, Reference, Symbol, SymbolKind, Vocabulary};

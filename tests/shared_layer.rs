@@ -310,3 +310,27 @@ fn a_cell_tells_absent_null_unknown_and_false_apart_and_reads_back_as_the_value_
     assert_eq!(place.as_label(), space.find("market"));
     assert_eq!(Cell::Data(std::sync::Arc::new("market".into())).label_in(&space), space.find("market"));
 }
+
+#[test]
+fn two_parts_on_one_wire_read_a_slot_as_the_same_field_even_of_a_type_nobody_declared() {
+    let wire = nexus::Wire::from_vocabulary(&vocabulary());
+    let (world, actors) = (wire.clone(), wire.clone());
+    assert!(world.labels().same_space(actors.labels()));
+    // One part writes an event of a type the vocabulary does not declare; the other reads it by slot.
+    let text = event("made:up", Value::map([("who", "person:4".into()), ("count", 3.into())]));
+    let typed = world.event(&text);
+    let slot = actors.schemas(|s| s.event(typed.event_type).and_then(|schema| schema.slot_of(actors.labels().find("count").unwrap()))).expect("the reader has the writer's schema");
+    assert_eq!(typed.row.slot(slot).as_int(), Some(3));
+    assert_eq!(actors.text_event(&typed), text, "and it is the same event in text again");
+    // An intent goes the other way.
+    let intent = Intent::from_value(&Value::map([
+        ("operation_id", "operation:1".into()),
+        ("issuer_id", "actors:1".into()),
+        ("action_type", "test:go".into()),
+        ("schema_version", 1.into()),
+        ("parameters", Value::map([("to", "bridge".into()), ("haste", 2.into())])),
+    ]))
+    .unwrap();
+    let typed = actors.intent(&intent).unwrap();
+    assert_eq!(world.text_intent(&typed), intent);
+}

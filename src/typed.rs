@@ -21,13 +21,14 @@
 use crate::error::{ErrorCode, NexusError, Result};
 use crate::hook::{Change, CHANGES_KEY};
 use crate::id::Tick;
-use crate::label::{KeyMap, Label, LabelSpace};
+use crate::label::{KeyMap, Label, LabelSpace, Labels};
 use crate::message::{Event, Intent};
 use crate::slot::Cell;
 use crate::text::Text;
 use crate::value::Value;
 use crate::vocabulary::{FieldType, SymbolKind, Vocabulary};
 use std::collections::BTreeMap;
+use std::sync::{Arc, RwLock};
 
 /// One declared field of a message: its name and what it holds. Its slot is its place in the schema.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -386,5 +387,61 @@ impl TypedIntent {
             Some(slot) => self.row.slot(slot),
             None => &ABSENT,
         }
+    }
+}
+
+/// What the two ends of a typed message share: the label space and the schemas. A composition makes one from the
+/// vocabulary and hands it to each part; a slot number means the same field at both ends because both read it here.
+/// A message type nobody declared gets its schema here the first time either end meets it.
+#[derive(Clone)]
+pub struct Wire {
+    labels: Labels,
+    schemas: Arc<RwLock<Schemas>>,
+}
+
+impl Wire {
+    /// The wire every part that loaded `vocabulary` shares.
+    pub fn from_vocabulary(vocabulary: &Vocabulary) -> Wire {
+        let mut space = LabelSpace::from_vocabulary(vocabulary);
+        let schemas = Schemas::from_vocabulary(vocabulary, &mut space);
+        Wire { labels: Labels::new(space), schemas: Arc::new(RwLock::new(schemas)) }
+    }
+
+    /// A wire over a label space the parts already share, with no schema declared.
+    pub fn open(labels: Labels) -> Wire {
+        Wire { labels, schemas: Arc::new(RwLock::new(Schemas::new())) }
+    }
+
+    pub fn labels(&self) -> &Labels {
+        &self.labels
+    }
+
+    /// Reads the schemas.
+    pub fn schemas<R>(&self, with: impl FnOnce(&Schemas) -> R) -> R {
+        with(&self.schemas.read().unwrap_or_else(|e| e.into_inner()))
+    }
+
+    /// The event in labels and slots.
+    pub fn event(&self, event: &Event) -> TypedEvent {
+        let mut schemas = self.schemas.write().unwrap_or_else(|e| e.into_inner());
+        self.labels.write(|space| TypedEvent::from_event(event, &mut schemas, space))
+    }
+
+    /// The event in text, as a script or a journal reads it.
+    pub fn text_event(&self, event: &TypedEvent) -> Event {
+        let schemas = self.schemas.read().unwrap_or_else(|e| e.into_inner());
+        event.to_event(&schemas, &self.labels.read())
+    }
+
+    /// The intent in labels and slots.
+    pub fn intent(&self, intent: &Intent) -> Result<TypedIntent> {
+        let mut schemas = self.schemas.write().unwrap_or_else(|e| e.into_inner());
+        self.labels.write(|space| TypedIntent::from_intent(intent, &mut schemas, space))
+    }
+
+    /// The intent in text.
+    pub fn text_intent(&self, intent: &TypedIntent) -> Intent {
+        let schemas = self.schemas.read().unwrap_or_else(|e| e.into_inner());
+        intent.to_intent(&schemas, &self.labels.read())
     }
 }

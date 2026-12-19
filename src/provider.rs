@@ -450,6 +450,15 @@ pub struct EventPage {
     pub frontier: Frontier,
 }
 
+/// A page of events in labels and typed slots ([`Provider::read_typed`]).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TypedPage {
+    pub events: Vec<Shared<crate::typed::TypedEvent>>,
+    /// Cursor to resume from; advances past invisible events too.
+    pub next_cursor: Cursor,
+    pub frontier: Frontier,
+}
+
 /// An append-only journal kept by one authority (NEXUS §10): sequences are assigned at commitment, an event is never
 /// rewritten, and reads follow the cursor contract of [`Provider::read_events`]. It keeps a bounded history (NEXUS
 /// §20: "Configure maximum ... retained history"): the oldest events beyond the retention are dropped, and a reader
@@ -692,11 +701,34 @@ pub trait Provider {
         limit: usize,
     ) -> Result<EventPage>;
 
+    /// As [`read_events`](Self::read_events), each event in labels and typed slots over `wire`
+    /// ([`crate::typed`]): what an engine reads without parsing text. A provider that keeps its journal in that form
+    /// answers from it; this makes the typed form from the text one, so every provider speaks both.
+    #[allow(clippy::too_many_arguments)]
+    fn read_typed(
+        &self,
+        scope: &str,
+        after: Cursor,
+        through: Option<Cursor>,
+        filter: &EventFilter,
+        observer: &Observer,
+        limit: usize,
+        wire: &crate::typed::Wire,
+    ) -> Result<TypedPage> {
+        let page = self.read_events(scope, after, through, filter, observer, limit)?;
+        Ok(TypedPage { events: page.events.iter().map(|event| Shared::new(wire.event(event))).collect(), next_cursor: page.next_cursor, frontier: page.frontier })
+    }
+
     fn validate(&self, _intent: &Intent) -> Result<ValidationResult> {
         Err(NexusError::new(ErrorCode::Unsupported, "validate"))
     }
     fn submit(&mut self, _intent: &Intent) -> Result<Receipt> {
         Err(NexusError::new(ErrorCode::Unsupported, "submit"))
+    }
+    /// As [`submit`](Self::submit), of an intent in labels and typed slots over `wire`. A provider that reads the
+    /// typed form takes it as it is; this hands it on in text.
+    fn submit_typed(&mut self, intent: &crate::typed::TypedIntent, wire: &crate::typed::Wire) -> Result<Receipt> {
+        self.submit(&wire.text_intent(intent))
     }
     fn status(&self, _operation_id: &str) -> Result<Receipt> {
         Err(NexusError::new(ErrorCode::Unsupported, "status"))
