@@ -1,6 +1,7 @@
 [package]
 name = "blackaxiom-nexus"
 version = "0.1.0"
+license = "MIT"
 edition = "2021"
 description = "NEXUS: shared protocol, identifiers, typed values, envelopes, provider contracts and native ABI conventions"
 
