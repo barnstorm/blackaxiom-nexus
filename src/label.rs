@@ -21,7 +21,8 @@
 //!
 //! - A label never changes and is never given to a second name.
 //! - Between two declared labels, the order of the numbers is the order of the text. Between any others it is not:
-//!   canonical order (NEXUS 5, EDICT 6.2, 18) is the order of the text, and [`LabelSpace::cmp_text`] gives it.
+//!   canonical order (NEXUS 5, EDICT 6.2, 18) is the order of the text. [`LabelSpace::cmp_text`] gives it by
+//!   comparing two numbers ([`LabelSpace::rank`]), so putting labels in canonical order reads no text.
 //! - Looking a name up ([`LabelSpace::find`]) never adds it. Only [`LabelSpace::intern`] does: a query that names
 //!   something unknown leaves the space as it was.
 
@@ -29,8 +30,9 @@ use crate::json;
 use crate::value::Value;
 use crate::vocabulary::Vocabulary;
 use std::cmp::Ordering;
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::fmt;
+use std::ops::Bound;
 use std::hash::{BuildHasherDefault, Hasher};
 use std::sync::{Arc, RwLock, RwLockReadGuard};
 
@@ -96,10 +98,18 @@ impl fmt::Debug for Label {
 #[derive(Clone, Debug, Default)]
 pub struct LabelSpace {
     names: Vec<Arc<str>>,
-    index: HashMap<Arc<str>, Label>,
+    /// The names in the order of their text, each with its label.
+    index: BTreeMap<Arc<str>, Label>,
+    /// For each label, a number that orders it among the others as its text does. The numbers leave room between
+    /// neighbours, so a new name takes one without moving any other; they are given again, all of them, only when two
+    /// neighbours have no room left between them.
+    ranks: Vec<u64>,
     declared: u32,
     declared_hash: String,
 }
+
+/// The room left between two neighbouring ranks when they are given out afresh.
+const RANK_GAP: u64 = 1 << 32;
 
 impl LabelSpace {
     /// A space with no declared names: every name is numbered as it is first met. What an engine running alone on
@@ -124,7 +134,8 @@ impl LabelSpace {
             hashed.push('\n');
         }
         let index = sorted.iter().enumerate().map(|(i, n)| (n.clone(), Label::from_index(i))).collect();
-        LabelSpace { declared: sorted.len() as u32, declared_hash: json::sha256_hex(hashed.as_bytes()), names: sorted, index }
+        let ranks = (1..=sorted.len() as u64).map(|i| i * RANK_GAP).collect();
+        LabelSpace { declared: sorted.len() as u32, declared_hash: json::sha256_hex(hashed.as_bytes()), names: sorted, index, ranks }
     }
 
     /// The space every engine that loaded `vocabulary` starts from. Declared: each symbol's name, the names of its
@@ -168,9 +179,39 @@ impl LabelSpace {
         assert!((self.names.len() as u64) < u64::from(Label::LIMIT), "the label space is full");
         let label = Label::from_index(self.names.len());
         let name: Arc<str> = Arc::from(name);
+        let rank = self.rank_between(&name);
         self.names.push(name.clone());
         self.index.insert(name, label);
+        match rank {
+            Some(rank) => self.ranks.push(rank),
+            None => {
+                // No room between its neighbours: every rank is given again, with room.
+                self.ranks.push(0);
+                for (i, label) in self.index.values().enumerate() {
+                    self.ranks[label.index()] = (i as u64 + 1) * RANK_GAP;
+                }
+            }
+        }
         label
+    }
+
+    /// A rank for a name not yet held, between those of the names before and after it; none when they leave no room.
+    fn rank_between(&self, name: &str) -> Option<u64> {
+        let before = self.index.range::<str, _>((Bound::Unbounded, Bound::Excluded(name))).next_back().map_or(0, |(_, l)| self.ranks[l.index()]);
+        match self.index.range::<str, _>((Bound::Excluded(name), Bound::Unbounded)).next() {
+            None => before.checked_add(RANK_GAP),
+            Some((_, after)) => {
+                let after = self.ranks[after.index()];
+                let middle = before + (after - before) / 2;
+                (middle > before).then_some(middle)
+            }
+        }
+    }
+
+    /// A number that orders `label` among the others as its text orders it. It holds until the next name is added:
+    /// compare ranks, and do not keep them.
+    pub fn rank(&self, label: Label) -> u64 {
+        self.ranks.get(label.index()).copied().unwrap_or(u64::MAX)
     }
 
     /// The text of `label`; empty for [`Label::NONE`] and for a number this space never gave.
@@ -183,15 +224,14 @@ impl LabelSpace {
         self.names.get(label.index())
     }
 
-    /// Canonical order: the order of the text. Two declared labels are compared as numbers.
+    /// Canonical order: the order of the text, found by comparing two numbers.
     pub fn cmp_text(&self, a: Label, b: Label) -> Ordering {
-        if a == b {
-            Ordering::Equal
-        } else if a.0 < self.declared && b.0 < self.declared {
-            a.0.cmp(&b.0)
-        } else {
-            self.name(a).cmp(self.name(b))
-        }
+        self.rank(a).cmp(&self.rank(b))
+    }
+
+    /// Every name with its label, in the order of the text.
+    pub fn in_text_order(&self) -> impl Iterator<Item = (&str, Label)> {
+        self.index.iter().map(|(name, label)| (&**name, *label))
     }
 
     /// The names numbered after the declared ones, in the order they were given: what a checkpoint keeps so that a

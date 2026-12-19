@@ -97,6 +97,36 @@ fn canonical_order_is_the_order_of_the_text_whatever_the_numbers_are() {
 }
 
 #[test]
+fn ranks_order_labels_as_their_text_does_however_the_names_arrive() {
+    // Names arriving in an order that leaves no room between neighbours make the ranks be given again; the order
+    // they give is the order of the text before and after.
+    let mut space = LabelSpace::declared(["m"]);
+    let mut seed = 7u64;
+    let mut names: Vec<String> = Vec::new();
+    for i in 0..3000u64 {
+        seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+        names.push(match i % 3 {
+            0 => format!("n{:05}", 99999 - i),
+            1 => format!("a{}", "a".repeat((i / 3) as usize % 60)),
+            _ => format!("k{}", seed >> 40),
+        });
+    }
+    for name in &names {
+        space.intern(name);
+    }
+    let mut by_rank: Vec<Label> = (0..space.len()).map(Label::from_index).collect();
+    by_rank.sort_by_key(|l| space.rank(*l));
+    let by_rank: Vec<&str> = by_rank.iter().map(|l| space.name(*l)).collect();
+    let mut by_text = by_rank.clone();
+    by_text.sort_unstable();
+    assert_eq!(by_rank, by_text);
+    assert_eq!(space.in_text_order().map(|(name, _)| name).collect::<Vec<_>>(), by_text);
+    for name in &names {
+        assert_eq!(space.name(space.find(name).unwrap()), name);
+    }
+}
+
+#[test]
 fn engines_in_one_process_share_one_space() {
     let world = Labels::new(LabelSpace::from_vocabulary(&vocabulary()));
     let actors = world.clone();
