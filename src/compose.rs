@@ -469,6 +469,58 @@ impl<'a> ExecutionGrant<'a> {
 }
 
 /// Drives barriers B0–B7 and enforces state ownership across contract-only providers.
+/// The operations whose final receipt is owed (NEXUS §9, §12.2), in the order they were owed: a list B4 walks
+/// in order, with the index that says whether an operation is already owed, kept where the list is written, so a
+/// tick tests membership without building a set of the ids it already holds.
+#[derive(Default)]
+struct OwedOperations {
+    order: Vec<String>,
+    owed: BTreeSet<String>,
+}
+
+impl OwedOperations {
+    fn len(&self) -> usize {
+        self.order.len()
+    }
+
+    fn is_empty(&self) -> bool {
+        self.order.is_empty()
+    }
+
+    fn contains(&self, op: &str) -> bool {
+        self.owed.contains(op)
+    }
+
+    /// Owes `op`, once: an operation already owed stays where it is in the order.
+    fn owe(&mut self, op: String) {
+        if self.owed.insert(op.clone()) {
+            self.order.push(op);
+        }
+    }
+
+    /// Keeps the operations `keep` says, in order.
+    fn retain(&mut self, mut keep: impl FnMut(&str) -> bool) {
+        self.order.retain(|op| {
+            let held = keep(op);
+            if !held {
+                self.owed.remove(op);
+            }
+            held
+        });
+    }
+
+    /// The operations owed, in order.
+    fn iter(&self) -> impl Iterator<Item = &str> {
+        self.order.iter().map(String::as_str)
+    }
+
+    /// The list a checkpoint restores: the order as it was written, the index beside it.
+    fn from_order(order: Vec<String>) -> OwedOperations {
+        let owed = order.iter().cloned().collect();
+        OwedOperations { order, owed }
+    }
+}
+
 pub struct Composition {
     pub coordinator: Coordinator,
     pub ownership: OwnershipMap,
@@ -480,7 +532,7 @@ pub struct Composition {
     outstanding_requests: Vec<OutstandingRequest>,
     /// Operation ids submitted at B3 whose receipt was not terminal: the world queued them, and the agency is owed
     /// the final receipt once the world commits it (NEXUS §9, §12.2). Read again at each B4.
-    pending_outcomes: Vec<String>,
+    pending_outcomes: OwedOperations,
     /// The receipts the composition made itself for operations owed in `pending_outcomes` (a B3 authority refusal, the
     /// in-flight limit's, an observed world's): the world never saw those intents and cannot answer their status, so the
     /// receipt is kept here and delivered at B4 in its place (NEXUS 20: "Preserve mandatory receipts and committed
@@ -723,7 +775,7 @@ impl Composition {
             world_cursor: 0,
             tx_counter: 0,
             outstanding_requests: Vec::new(),
-            pending_outcomes: Vec::new(),
+            pending_outcomes: OwedOperations::default(),
             owed_receipts: BTreeMap::new(),
             narrative_scope: slots.narrative.clone(),
             agency_scope: slots.agency.clone(),
@@ -3174,7 +3226,7 @@ impl Composition {
                 Value::List(
                     self.pending_outcomes
                         .iter()
-                        .map(|op| op.as_str().into())
+                        .map(|op| op.into())
                         .collect(),
                 ),
             ),
@@ -3373,7 +3425,7 @@ impl Composition {
         })? {
             outstanding_requests.push(OutstandingRequest::from_value(o)?);
         }
-        let pending_outcomes = str_list(p, "pending_outcomes")?;
+        let pending_outcomes = OwedOperations::from_order(str_list(p, "pending_outcomes")?);
         // The receipts the composition made itself and owes (NX-03.T4). A checkpoint written before they were kept has
         // none.
         let mut owed_receipts = BTreeMap::new();
@@ -3873,8 +3925,8 @@ impl Composition {
                 if matches!(cancel, Some("cancelled" | "final")) {
                     self.coordinator.complete_in_flight(op);
                     self.pending_outcomes.retain(|p| p != op);
-                } else if !self.pending_outcomes.iter().any(|p| p == op) {
-                    self.pending_outcomes.push(op.to_string());
+                } else {
+                    self.pending_outcomes.owe(op.to_string());
                 }
             }
         }
@@ -5921,10 +5973,9 @@ impl Composition {
                 // A receipt that is not terminal is progress, not the outcome (NEXUS §9): a world that resolves
                 // intents inside its tick answers `queued`, and the final receipt is read at the next B4.
                 // A receipt the composition made itself is kept with it: the world cannot answer its status (NX-03.T4).
-                let owe = |pending: &mut Vec<String>,
+                let owe = |pending: &mut OwedOperations,
                            owed: &mut BTreeMap<String, Receipt>,
                            receipts: &[Receipt]| {
-                    let mut known: BTreeSet<String> = pending.iter().cloned().collect();
                     for r in receipts {
                         // An intent held back by the queue depth (a `Reconciling` hold receipt) was not submitted: its
                         // outcome is not owed until it is (INT-03.T5).
@@ -5933,9 +5984,7 @@ impl Composition {
                         {
                             continue;
                         }
-                        if known.insert(r.operation_id.clone()) {
-                            pending.push(r.operation_id.clone());
-                        }
+                        pending.owe(r.operation_id.clone());
                         if made_here.contains(&r.operation_id) {
                             owed.insert(r.operation_id.clone(), r.clone());
                         }
@@ -5944,9 +5993,8 @@ impl Composition {
                         // cleaned for the world, and leaves when the receipt is delivered.
                     }
                 };
-                // The operations owed from before, and those this tick owes: each is owed once.
-                let owed_before: BTreeSet<String> = self.pending_outcomes.iter().cloned().collect();
-                let mut owed_now: BTreeSet<&str> = BTreeSet::new();
+                // The operations owed from before, and those this tick owes: each is owed once (the list's index
+                // answers, no set built for the tick).
                 if let Some(ag) = agency.as_deref_mut().filter(|_| agency_active) {
                     // A commit that fails after the world committed is owed, not dropped (NX-03.T4): it is retried at the
                     // next step, and every receipt of this tick is owed to the agency, applied once after the commit.
@@ -5979,8 +6027,8 @@ impl Composition {
                                 self.journal_receipt_traced(target_tick, r, trace.as_ref());
                                 self.intent_traces.remove(&r.operation_id);
                             }
-                        } else if !owed_before.contains(&r.operation_id) && owed_now.insert(&r.operation_id) {
-                            self.pending_outcomes.push(r.operation_id.clone());
+                        } else {
+                            self.pending_outcomes.owe(r.operation_id.clone());
                         }
                     }
                 } else {
@@ -5989,9 +6037,7 @@ impl Composition {
                             && !(r.code == Some(ErrorCode::WorkLimitReached)
                                 && r.status == Status::Reconciling)
                     }) {
-                        if !owed_before.contains(&r.operation_id) && owed_now.insert(&r.operation_id) {
-                            self.pending_outcomes.push(r.operation_id.clone());
-                        }
+                        self.pending_outcomes.owe(r.operation_id.clone());
                     }
                 }
                 f
@@ -6113,9 +6159,9 @@ impl Composition {
         // accepted leaves the list.
         let mut final_receipts: Vec<Receipt> = Vec::new();
         if let Some(ag) = agency.as_deref_mut().filter(|_| agency_active) {
-            let pending = std::mem::take(&mut self.pending_outcomes);
+            let mut pending = std::mem::take(&mut self.pending_outcomes);
             let mut outcome: Result<()> = Ok(());
-            for op in &pending {
+            for op in pending.iter() {
                 // A receipt the composition made itself is delivered as it was made; the world's is read from it. A
                 // status the world cannot answer now is not a loss: the operation stays owed and is asked again at the
                 // next B4 (INT-03.T3; NEXUS §9: the operation is reconciled, never issued again).
@@ -6146,10 +6192,8 @@ impl Composition {
                 .iter()
                 .map(|r| r.operation_id.as_str())
                 .collect();
-            self.pending_outcomes = pending
-                .into_iter()
-                .filter(|op| !delivered.contains(op.as_str()))
-                .collect();
+            pending.retain(|op| !delivered.contains(op));
+            self.pending_outcomes = pending;
             outcome?;
         }
 
