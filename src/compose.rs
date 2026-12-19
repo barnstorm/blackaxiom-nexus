@@ -116,12 +116,22 @@ impl Presentation {
 /// the inputs given to the narrative.
 #[derive(Default)]
 struct StepTrace {
+    /// Whether anything reads this trace: a recorded or replayed step does (the tick record and the divergence
+    /// comparison); an ordinary step does not, and keeps it empty so the tick copies nothing for it.
+    enabled: bool,
     collected: Option<Vec<Intent>>,
     world_frontier: Option<Frontier>,
     world_events: Option<Vec<Shared<Event>>>,
     agency_ran: bool,
     narrative_ran: bool,
     narrative_inputs: Vec<RecordedNarrativeInput>,
+}
+
+impl StepTrace {
+    /// A trace a recorded or replayed step is compared by: what it holds is copied as the step runs.
+    fn recording() -> StepTrace {
+        StepTrace { enabled: true, ..StepTrace::default() }
+    }
 }
 
 /// A narrative request the composition sent to the world and the world has not answered with a terminal receipt
@@ -4661,7 +4671,7 @@ impl Composition {
         let (with_agency, with_narrative) = (agency.is_some(), narrative.is_some());
         let mut agency = agency.map(RecordedCollector::new);
         let mut narrative = narrative.map(RecordedNarrative::new);
-        let mut trace = StepTrace::default();
+        let mut trace = StepTrace::recording();
         let result = {
             let ag: Option<&mut dyn DecisionCollector> =
                 agency.as_mut().map(|a| a as &mut dyn DecisionCollector);
@@ -5644,9 +5654,9 @@ impl Composition {
         };
         let collected = match collected {
             Ok(collected) => {
-                if agency.is_some() && agency_active {
+                if trace.enabled && agency.is_some() && agency_active {
                     trace.collected = Some(collected.clone());
-                }
+ }
                 collected
             }
             Err(e) => {
@@ -6011,7 +6021,9 @@ impl Composition {
                 // for witnessed visibility, including witnesses named only in the payload.
                 let report: Vec<_> = page.events.iter()
                     .map(|event| Shared::new(self.wire.text_event(event))).collect();
-                trace.world_events = Some(report.clone());
+                if trace.enabled {
+                    trace.world_events = Some(report.clone());
+ }
                 if let Some(ag) = agency.as_deref_mut().filter(|_| agency_active) {
                     let readable = |e: &Shared<Event>| crate::provider::event_readable(e, &agency_observer);
                     if !report.is_empty() && report.iter().all(readable) {
@@ -7880,7 +7892,7 @@ impl<'r> Replay<'r> {
             .map(Observer::from_value)
             .transpose()?;
         let (live_agency, live_narrative) = (agency.is_some(), narrative.is_some());
-        let mut trace = StepTrace::default();
+        let mut trace = StepTrace::recording();
         let result = {
             let ag: Option<&mut dyn DecisionCollector> = match (step.with_agency, agency.as_mut()) {
                 (false, _) => None,
