@@ -407,6 +407,12 @@ pub struct Wire {
 }
 
 impl Wire {
+    /// A row of an open schema can be read by slot only on the wire that
+    /// assigned its field positions. Equal label spaces alone do not suffice.
+    pub fn same_wire(&self, other: &Wire) -> bool {
+        Arc::ptr_eq(&self.schemas, &other.schemas)
+    }
+
     /// The wire every part that loaded `vocabulary` shares.
     pub fn from_vocabulary(vocabulary: &Vocabulary) -> Wire {
         let mut space = LabelSpace::from_vocabulary(vocabulary);

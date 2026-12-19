@@ -677,6 +677,13 @@ impl ValidationResult {
 }
 
 pub trait Provider {
+    /// Optional complete change feed for EntityAvailable and entity type
+    /// answers at this frontier. Return None on uncertainty, lost history,
+    /// access changes or a different label space. Only publish permitted keys.
+    fn entity_hooks(&self, _after: Option<crate::HookCursor>, _at: Option<&Frontier>, _observer: &Observer, _labels: &crate::Labels) -> Option<crate::EntityHooks> {
+        None
+    }
+
     fn describe(&self) -> ServiceDescriptor;
     fn get_frontier(&self, scope: &str) -> Result<Frontier>;
     fn query_at(

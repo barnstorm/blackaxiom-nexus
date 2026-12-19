@@ -540,6 +540,17 @@ impl<C: DecisionCollector> DecisionCollector for RecordedCollector<C> {
         r
     }
 
+    fn join_wire(&mut self, wire: &crate::Wire) {
+        self.inner.join_wire(wire);
+    }
+
+    fn observe_typed(&mut self, events: &[Shared<crate::TypedEvent>], wire: &crate::Wire) -> Result<()> {
+        let r = self.inner.observe_typed(events, wire);
+        let text: Vec<_> = events.iter().map(|e| Shared::new(wire.text_event(e))).collect();
+        self.record(call::OBSERVE_EVENTS, events_hash(&text), &r, |_| RecordedAnswer::Done);
+        r
+    }
+
     fn observe_events(&mut self, events: &[Shared<Event>]) -> Result<()> {
         let r = self.inner.observe_events(events);
         self.record(call::OBSERVE_EVENTS, events_hash(events), &r, |_| RecordedAnswer::Done);

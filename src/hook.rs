@@ -30,6 +30,27 @@ pub const CHANGES_KEY: &str = "changes";
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
 pub struct HookKey(u64);
 
+/// Opaque, process-local position in a provider's change stream. A branch
+/// shares the position only until its first write. Never persisted or hashed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct HookCursor(u64);
+
+impl HookCursor {
+    pub fn fresh() -> Self {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static NEXT: AtomicU64 = AtomicU64::new(1);
+        Self(NEXT.fetch_add(1, Ordering::Relaxed))
+    }
+}
+
+/// All subjects whose availability or entity type might have changed since
+/// the requested position, under the same observer and label space. A missing
+/// list invalidates every dependent row. An empty list invalidates none.
+pub struct EntityHooks {
+    pub through: HookCursor,
+    pub changed: Option<Vec<HookKey>>,
+}
+
 const KIND_SHIFT: u32 = 62;
 const HALF: u64 = (1 << 31) - 1;
 
