@@ -40,7 +40,7 @@ pub use coordinator::{
     Barrier, ComponentCheckpoint, CoordinatedCheckpoint, Coordinator, CoordinatorLimits, TxDecision,
 };
 pub use error::{ErrorCode, NexusError, Result};
-pub use hook::{Change, EntityHooks, HookCursor, Handle, HookKey, HookKind, CHANGES_KEY};
+pub use hook::{Change, EntityHooks, HookCursor, Handle, HookKey, HookKind, RelationHooks, RelationKey, CHANGES_KEY};
 pub use id::{Cursor, Frontier, QualifiedId, RecordRef, Revision, Tick};
 pub use label::{KeyMap, KeySet, Label, LabelSpace, Labels};
 pub use message::{

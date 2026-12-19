@@ -684,6 +684,12 @@ pub trait Provider {
         None
     }
 
+    /// Optional complete change feed for the answers to [`SharedQuery::Relationship`] at this frontier, under the
+    /// same terms as [`Self::entity_hooks`].
+    fn relation_hooks(&self, _after: Option<crate::HookCursor>, _at: Option<&Frontier>, _observer: &Observer, _labels: &crate::Labels) -> Option<crate::RelationHooks> {
+        None
+    }
+
     fn describe(&self) -> ServiceDescriptor;
     fn get_frontier(&self, scope: &str) -> Result<Frontier>;
     fn query_at(

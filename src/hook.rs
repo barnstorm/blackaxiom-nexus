@@ -51,6 +51,23 @@ pub struct EntityHooks {
     pub changed: Option<Vec<HookKey>>,
 }
 
+/// One directed relationship value: what `from` holds toward `to` in `dimension`. Three labels do not fit a
+/// [`HookKey`], and a key on fewer would wake every reader of a much-connected entity.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct RelationKey {
+    pub dimension: Label,
+    pub from: Handle,
+    pub to: Handle,
+}
+
+/// Every relationship value whose answer might have changed since the requested position, under the same observer
+/// and label space: written, decayed or removed, whether or not an event told of it. A missing list invalidates
+/// every dependent row. An empty list invalidates none.
+pub struct RelationHooks {
+    pub through: HookCursor,
+    pub changed: Option<Vec<RelationKey>>,
+}
+
 const KIND_SHIFT: u32 = 62;
 const HALF: u64 = (1 << 31) - 1;
 
