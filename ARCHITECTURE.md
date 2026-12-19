@@ -192,10 +192,17 @@ Most of what looks missing is specified and not built. Look in the specification
 
 ## Where the code departs from this design
 
-- Every engine stores its state in generic text-keyed maps of dynamic values (`nexus::Value`, `SharedMap`) and
-  interprets its content as trees on every use. Names are text at run time. Nothing is compiled at load. This is the
-  main defect, and it is to be replaced, not tuned.
-- Much of what the specifications ask for is not built. The task list holds it: `tw project:blackaxiom +vision`.
+- NEXUS supplies labels, typed messages and hook keys. Some providers still project messages through
+  text at the boundaries between parts. A provider that cannot report every change forces its consumers
+  to invalidate all dependencies for that query.
+- ANIMUS compiles profile programs, fixed belief slots and sensor routes. Grounded plan steps, observation
+  queues and parts of the intent and actor records still carry text. Dynamic subjects need a keyed lookup.
+- EDICT compiles rule programs and keeps entity, resource and record tables. Some mutations still
+  materialise whole records, and undeclared fields have to be discovered at runtime.
+- OMEN compiles node conditions, outcomes and triggers. Its scheduler reads graph rows. Some effects and
+  transitions still write a text record and rebuild the row. Some trigger and trace state uses text keys.
+- The implementation gaps are tracked with `tw project:blackaxiom +structures` and
+  `tw project:blackaxiom +vision`. See `verify/scribe-constraints.md` in the workspace for authoring limits.
 
 ## Rulings of the project owner
 
