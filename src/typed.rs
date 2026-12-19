@@ -155,6 +155,13 @@ impl Schemas {
         self.types.get(&name).copied().unwrap_or(FieldType::Any)
     }
 
+    /// The predicates and attributes declared to hold free text (`string`): their text is not a name.
+    pub fn text_valued(&self) -> Vec<Label> {
+        let mut text: Vec<Label> = self.types.iter().filter(|(_, ty)| matches!(ty, FieldType::String)).map(|(name, _)| *name).collect();
+        text.sort_unstable();
+        text
+    }
+
     /// Says what `name` holds, for a predicate or attribute the content declares and the vocabulary does not.
     pub fn declare_type(&mut self, name: Label, ty: FieldType) {
         self.types.insert(name, ty);

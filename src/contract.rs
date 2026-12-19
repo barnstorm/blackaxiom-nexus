@@ -35,6 +35,8 @@ pub trait DecisionCollector {
         observer: &Observer,
         budget: usize,
     ) -> Result<Vec<Intent>>;
+    /// Names things in the wire's label space from now on (see [`Provider::join_wire`]). The default does nothing.
+    fn join_wire(&mut self, _wire: &crate::typed::Wire) {}
     /// Commits provisional decision state after the world tick commits (B3).
     fn commit_decisions(&mut self, tx_id: &str) -> Result<()>;
     /// Discards or restores provisional decision state when the world tick fails (I-08).
@@ -401,6 +403,8 @@ pub fn lease_epoch(receipt: &Receipt) -> Option<u64> {
 
 /// Narrative epoch evaluation and request routing (`narrative.epoch`, NEXUS §11, §12.3).
 pub trait NarrativeRunner {
+    /// Names things in the wire's label space from now on (see [`Provider::join_wire`]). The default does nothing.
+    fn join_wire(&mut self, _wire: &crate::typed::Wire) {}
     fn run_epoch(
         &mut self,
         world: &dyn Provider,

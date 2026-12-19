@@ -701,6 +701,11 @@ pub trait Provider {
         limit: usize,
     ) -> Result<EventPage>;
 
+    /// Names things in the wire's label space from now on, and reads and writes typed messages by its schemas: what a
+    /// composition tells each of its parts once, at load, so that a label is the same number in all of them. The
+    /// default does nothing: a part that keeps no labels speaks text, and every typed call is made from it.
+    fn join_wire(&mut self, _wire: &crate::typed::Wire) {}
+
     /// As [`read_events`](Self::read_events), each event in labels and typed slots over `wire`
     /// ([`crate::typed`]): what an engine reads without parsing text. A provider that keeps its journal in that form
     /// answers from it; this makes the typed form from the text one, so every provider speaks both.
