@@ -690,6 +690,12 @@ pub trait Provider {
         None
     }
 
+    /// Optional: whether [`SharedQuery::EntitiesOfType`] would list the entity under `entity_type` at this frontier,
+    /// for a reader that asks about one entity. `None` is no answer, and the reader asks for the list instead.
+    fn entity_is(&self, _entity_id: &str, _entity_type: &str, _at: Option<&Frontier>, _observer: &Observer) -> Option<bool> {
+        None
+    }
+
     fn describe(&self) -> ServiceDescriptor;
     fn get_frontier(&self, scope: &str) -> Result<Frontier>;
     fn query_at(
