@@ -203,6 +203,34 @@ impl Intent {
         Value::Map(m.into())
     }
 
+    /// As `to_value`, with the parameters as the domain reads them: without the tracing fields, and the null
+    /// value normalized to an empty object, as `without_tracing` leaves them. The tracing fields are not added:
+    /// a reader that wants them asks `correlation_id` and `causation_refs`.
+    pub fn to_domain_value(&self) -> Value {
+        let mut m: BTreeMap<Text, Value> = BTreeMap::new();
+        m.insert("operation_id".into(), self.operation_id.as_str().into());
+        m.insert("issuer_id".into(), self.issuer_id.as_str().into());
+        m.insert("action_type".into(), self.action_type.as_str().into());
+        m.insert("schema_version".into(), (self.schema_version as i64).into());
+        m.insert(
+            "parameters".into(),
+            if self.parameters == Value::Null { Value::map([]) } else { self.domain_parameters() },
+        );
+        if let Some(a) = &self.actor_ref {
+            m.insert("actor_ref".into(), a.as_str().into());
+        }
+        if let Some(t) = self.effective_tick {
+            m.insert("effective_tick".into(), t.into());
+        }
+        if !self.expected_revisions.is_empty() {
+            m.insert("expected_revisions".into(), Value::Map(self.expected_revisions.iter().map(|(k, v)| (k.into(), v.as_str().into())).collect()));
+        }
+        if let Some(ep) = self.execution_epoch {
+            m.insert("execution_epoch".into(), (ep as i64).into());
+        }
+        Value::Map(m.into())
+    }
+
     pub fn from_value(v: &Value) -> Result<Intent> {
         let execution_epoch = match v.get("execution_epoch") {
             None | Some(Value::Null) => None,
