@@ -98,8 +98,10 @@ impl fmt::Debug for Label {
 #[derive(Clone, Debug, Default)]
 pub struct LabelSpace {
     names: Vec<Arc<str>>,
-    /// The names in the order of their text, each with its label.
+    /// The names in the order of their text, each with its label: what gives a new name its rank.
     index: BTreeMap<Arc<str>, Label>,
+    /// The label of each name, found by hashing the text: what a lookup at an edge costs.
+    lookup: HashMap<Arc<str>, Label, BuildHasherDefault<TextHasher>>,
     /// For each label, a number that orders it among the others as its text does. The numbers leave room between
     /// neighbours, so a new name takes one without moving any other; they are given again, all of them, only when two
     /// neighbours have no room left between them.
@@ -134,8 +136,9 @@ impl LabelSpace {
             hashed.push('\n');
         }
         let index = sorted.iter().enumerate().map(|(i, n)| (n.clone(), Label::from_index(i))).collect();
+        let lookup = sorted.iter().enumerate().map(|(i, n)| (n.clone(), Label::from_index(i))).collect();
         let ranks = (1..=sorted.len() as u64).map(|i| i * RANK_GAP).collect();
-        LabelSpace { declared: sorted.len() as u32, declared_hash: json::sha256_hex(hashed.as_bytes()), names: sorted, index, ranks }
+        LabelSpace { declared: sorted.len() as u32, declared_hash: json::sha256_hex(hashed.as_bytes()), names: sorted, index, lookup, ranks }
     }
 
     /// The space every engine that loaded `vocabulary` starts from. Declared: each symbol's name, the names of its
@@ -168,12 +171,12 @@ impl LabelSpace {
 
     /// The label of `name`, when it has one. Adds nothing.
     pub fn find(&self, name: &str) -> Option<Label> {
-        self.index.get(name).copied()
+        self.lookup.get(name).copied()
     }
 
     /// The label of `name`, given now if it had none.
     pub fn intern(&mut self, name: &str) -> Label {
-        if let Some(label) = self.index.get(name) {
+        if let Some(label) = self.lookup.get(name) {
             return *label;
         }
         assert!((self.names.len() as u64) < u64::from(Label::LIMIT), "the label space is full");
@@ -181,6 +184,7 @@ impl LabelSpace {
         let name: Arc<str> = Arc::from(name);
         let rank = self.rank_between(&name);
         self.names.push(name.clone());
+        self.lookup.insert(name.clone(), label);
         self.index.insert(name, label);
         match rank {
             Some(rank) => self.ranks.push(rank),
@@ -307,6 +311,41 @@ impl Labels {
     /// Whether `other` is this very space, so that every label of one is a label of the other.
     pub fn same_space(&self, other: &Labels) -> bool {
         Arc::ptr_eq(&self.0, &other.0)
+    }
+}
+
+/// A hasher for names: the text a word at a time, mixed as [`KeyHasher`] mixes a number. Names are short and are
+/// hashed only at an edge, where text comes in.
+#[derive(Clone, Copy, Default)]
+pub struct TextHasher(u64);
+
+impl Hasher for TextHasher {
+    fn finish(&self) -> u64 {
+        self.0
+    }
+
+    fn write(&mut self, bytes: &[u8]) {
+        let mut chunks = bytes.chunks_exact(8);
+        for chunk in &mut chunks {
+            self.mix(u64::from_le_bytes(chunk.try_into().expect("eight bytes")));
+        }
+        let rest = chunks.remainder();
+        if !rest.is_empty() {
+            let mut word = [0u8; 8];
+            word[..rest.len()].copy_from_slice(rest);
+            self.mix(u64::from_le_bytes(word) ^ ((rest.len() as u64) << 56));
+        }
+    }
+
+    fn write_u8(&mut self, n: u8) {
+        self.mix(u64::from(n));
+    }
+}
+
+impl TextHasher {
+    fn mix(&mut self, n: u64) {
+        let mixed = (self.0.rotate_left(5) ^ n).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+        self.0 = mixed ^ (mixed >> 29);
     }
 }
 
