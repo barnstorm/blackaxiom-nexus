@@ -17,6 +17,7 @@ fn sym(kind: SymbolKind, id: &str, definition: Value) -> Symbol {
 /// One symbol of every kind, each referring only to others in the set.
 fn full_set() -> Vec<Symbol> {
     vec![
+        sym(SymbolKind::Mark, "example:craft", def(&[])),
         sym(SymbolKind::Unit, "example:crate", def(&[])),
         sym(SymbolKind::TimeType, "example:week", def(&[("ticks", 1.into())])),
         sym(SymbolKind::EntityType, "example:person", def(&[])),
@@ -59,7 +60,7 @@ fn the_twelve_authoring_kinds_and_the_two_registry_kinds_have_names() {
     for k in SymbolKind::ALL {
         assert_eq!(SymbolKind::parse(k.as_str()), Some(k));
     }
-    assert_eq!(SymbolKind::ALL.len(), 14, "the twelve of the guidance, plus observer policies and transition schemas (specification 15)");
+    assert_eq!(SymbolKind::ALL.len(), 15, "authoring kinds plus policies, transitions and marks");
     assert_eq!(SymbolKind::parse("event_type"), None, "the old four-kind file's names are not kinds");
 }
 
@@ -72,7 +73,8 @@ fn a_file_with_every_kind_round_trips_with_a_stable_hash() {
     assert!(v.unresolved_in_definitions().is_empty(), "{:?}", v.unresolved_in_definitions());
     let file = v.to_file("example:pack", "1");
     assert_eq!(file.get("format").and_then(Value::as_str), Some(SYMBOLS_FORMAT));
-    assert_eq!(file.get("format_version").and_then(Value::as_int), Some(SYMBOLS_FORMAT_VERSION));
+    assert_eq!(file.get("format_version").and_then(Value::as_int), Some(3));
+    assert_eq!(Vocabulary::new().to_file("example:pack","1").get("format_version").and_then(Value::as_int), Some(SYMBOLS_FORMAT_VERSION));
 
     // A plain JSON reader can find every kind: this is all a script in a host needs to do.
     let listed: Vec<&str> = file.get("symbols").and_then(Value::as_list).unwrap().iter().map(|s| s.get("kind").and_then(Value::as_str).unwrap()).collect();

@@ -52,7 +52,8 @@ pub(crate) fn write_fields<'a>(fields: impl Iterator<Item = (&'a str, &'a Value)
     out.push('}');
 }
 
-pub(crate) fn write_str(s: &str, out: &mut String) {
+/// Append a single canonical JSON string for streaming content writers.
+pub fn write_str(s: &str, out: &mut String) {
     out.push('"');
     // Nearly every text has nothing to escape.
     if !s.bytes().any(|b| b < 0x20 || b == b'"' || b == b'\\') {

@@ -19,6 +19,8 @@ use std::collections::BTreeMap;
 pub const SYMBOLS_FORMAT: &str = "blackaxiom.symbols";
 /// Version 1 was SCRIBE's four-kind file, which nothing read.
 pub const SYMBOLS_FORMAT_VERSION: i64 = 2;
+/// Only files declaring plain marks require the newer reader.
+pub const MARKS_FORMAT_VERSION: i64 = 3;
 /// Owner of the symbols NEXUS itself defines.
 pub const OWNER: &str = "nexus:core";
 /// Version of NEXUS's built-in symbols.
@@ -90,6 +92,7 @@ pub enum SymbolKind {
     TimeType,
     ObserverPolicy,
     Transition,
+    Mark,
 }
 
 /// The twelve kinds of the authoring guidance, in its order.
@@ -109,7 +112,7 @@ pub const AUTHORING_KINDS: [SymbolKind; 12] = [
 ];
 
 impl SymbolKind {
-    pub const ALL: [SymbolKind; 14] = [
+    pub const ALL: [SymbolKind; 15] = [
         SymbolKind::EntityType,
         SymbolKind::Attribute,
         SymbolKind::Resource,
@@ -124,6 +127,7 @@ impl SymbolKind {
         SymbolKind::TimeType,
         SymbolKind::ObserverPolicy,
         SymbolKind::Transition,
+        SymbolKind::Mark,
     ];
 
     pub fn as_str(self) -> &'static str {
@@ -142,6 +146,7 @@ impl SymbolKind {
             SymbolKind::TimeType => "time_type",
             SymbolKind::ObserverPolicy => "observer_policy",
             SymbolKind::Transition => "transition",
+            SymbolKind::Mark => "mark",
         }
     }
 
@@ -206,6 +211,12 @@ impl Symbol {
         }
         if definition.as_map().is_none() {
             return Err(invalid(format!("the definition of {} {id} must be an object", kind.as_str())));
+        }
+        if kind == SymbolKind::Mark {
+            crate::QualifiedId::parse(id)?;
+            if !definition.as_map().unwrap().is_empty() || version.is_empty() {
+                return Err(invalid("a mark needs a version and an empty definition"));
+            }
         }
         if matches!(kind, SymbolKind::Attribute | SymbolKind::Predicate) {
             if let Some(ty) = definition.get("type") {
@@ -414,7 +425,7 @@ impl Vocabulary {
             return Err(invalid(format!("not a symbol file: format is not {SYMBOLS_FORMAT:?}")));
         }
         let version = req_int(file, "format_version")?;
-        if version != SYMBOLS_FORMAT_VERSION {
+        if !matches!(version, SYMBOLS_FORMAT_VERSION | MARKS_FORMAT_VERSION) {
             return Err(NexusError::new(ErrorCode::IncompatibleVersion, format!("symbol file format version {version}; this reads version {SYMBOLS_FORMAT_VERSION}")));
         }
         let package = req_str(file, "package_id")?;
@@ -422,6 +433,9 @@ impl Vocabulary {
         let mut staged = self.clone();
         for v in list {
             let symbol = Symbol::from_value(v)?;
+            if symbol.kind == SymbolKind::Mark && version < MARKS_FORMAT_VERSION {
+                return Err(invalid("marks require symbols format 3"));
+            }
             let from_owner = symbol.owner == package;
             staged.insert(symbol, from_owner, Some(&package))?;
         }
@@ -492,7 +506,9 @@ impl Vocabulary {
     pub fn to_file(&self, package: &str, version: &str) -> Value {
         Value::map([
             ("format", SYMBOLS_FORMAT.into()),
-            ("format_version", SYMBOLS_FORMAT_VERSION.into()),
+            ("format_version", if self.of_kind(SymbolKind::Mark).next().is_some() {
+                MARKS_FORMAT_VERSION
+            } else { SYMBOLS_FORMAT_VERSION }.into()),
             ("package_id", package.into()),
             ("version", version.into()),
             ("hash", self.hash().into()),

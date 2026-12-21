@@ -338,3 +338,40 @@ Expose barrier status, queue depth, oldest outstanding operation, provider lag, 
 ## 24. Definition of completion
 
 All acceptance tests shall pass. Publish versioned schemas, C headers, binding packages, adapter examples, and compatibility fixtures. Demonstrate standalone, integrated, external-world, and analysis profiles. The engines shall remain independently deployable.
+
+## 25. Optional association discovery
+
+### 25.1 Vocabulary
+
+An association relates a RecordRef to one existing (kind, id) symbol. A plain classification may be declared
+as kind `mark` with a qualified id, owner, version and the empty object as its definition. It conveys no
+action, permission, inheritance, asset resolution, world fact or relationship. Preserve the kind on the wire.
+Resolve by shared label plus kind in memory. Keep label numbers and local row numbers out of persistent content.
+
+Symbol files containing marks use `blackaxiom.symbols` format version 3. Declare all other files as version 2
+using the existing encoding. A v2 document containing a mark is invalid. Readers supporting v3 must still read
+v2. Reject unsupported required versions before activation. A Rust client matching SymbolKind exhaustively must
+handle the added Mark variant. Existing typed symbols retain their identities and definitions.
+
+### 25.2 Providers
+
+Resolve each requested service at activation. Absence is allowed only for optional services. No engine is
+required to provide or use association discovery. A provider advertises only supported capabilities.
+`association.read` covers find and labels. Return distinct active references sorted by instance, namespace
+and local id, or distinct symbols sorted by serialized kind and id. A known endpoint may have zero matches.
+Return UNKNOWN_REFERENCE for both missing and invisible endpoints. Bind access before answering, including
+diagnostics, pagination and change delivery. A player must only receive data permitted for that player.
+
+The `association.query.v1` schema accepts op find with symbol {kind,id}, labels with reference
+{instance_id,namespace,local_id}, or select with query, optional after, limit and budget. A select query
+conjoins all, any, none, instance and namespace. Any is a union and none excludes every member. An empty
+explicit union matches nothing. Exclusion alone requires an instance. Resolve all supplied terms. Return
+rows, next (null at end) and inspected. A page may have no rows and still require continuation. Reject a
+cursor reused across a changed query, grant or view. Poll a pinned frontier for `association.snapshot`.
+
+`association.write` accepts a scope-bound batch of registration, retirement, reinstatement, attach or detach
+edits with an operation id and expected revision. Validate against staged rows and commit atomically. A retry
+with identical content retrieves the original receipt. Other reuse conflicts. The registration owner controls
+lifecycle and each writer controls its own contributions. The effective pair exists while at least one visible
+contribution remains on an active registration. `association.changes` reports effective changes after a
+revision. HISTORY_GAP requires rebuilding from an authorized snapshot. No cross-provider transactions.

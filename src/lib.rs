@@ -8,6 +8,7 @@ pub mod content;
 pub mod contract;
 pub mod coordinator;
 pub mod error;
+pub mod association;
 pub mod hook;
 pub mod id;
 pub mod json;

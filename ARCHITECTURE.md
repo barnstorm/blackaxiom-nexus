@@ -230,3 +230,10 @@ A constant in the code (a search limit, a retention count, an order of iteration
 - Cross-engine work belongs to NEXUS, through the provider contract and the shared vocabulary, not to
   `blackaxiom-link` or a host binding.
 - A game's content never goes into an engine.
+
+### Optional discovery
+
+NEXUS defines the association contract in Specification §25. SIGIL supplies a replaceable catalog over existing
+references and the shared vocabulary. SCRIBE can author its inputs. A host can also supply discovery directly
+or omit it. The host resolves returned references and asks the appropriate authority whether an action can
+proceed. No engine depends on SIGIL or treats a match as a change to the world.
